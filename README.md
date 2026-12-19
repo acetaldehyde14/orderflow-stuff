@@ -1,0 +1,88 @@
+# Flowline
+
+Futures order-flow and options analytics for Databento. Flowline builds 15-second candles, a 7-day rolling volume profile, footprint imbalances, TPO / Market Profile, sweeps, absorption, options flow, and GEX.
+
+It runs immediately on a built-in ES/NQ sample tape. A Databento API key is optional.
+
+## Workspace
+
+- `flow-core` — analytics library
+- `flow-server` — `flowline` CLI, HTTP API, WebSocket feed, and web UI
+
+Agent context for the architecture, Databento conventions, formulas, API, and tests is in [`AGENTS.md`](AGENTS.md). Research notes and formulas are in [`docs/RESEARCH.md`](docs/RESEARCH.md). `CLAUDE.md` and `GEMINI.md` point at those files.
+
+## Run locally
+
+```bash
+cargo run -p flow-server -- serve --port 8080
+```
+
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080).
+
+Without `DATABENTO_API_KEY`, the server loads the built-in sample and labels it as sample data. Switch the UI between **Historical** replay and **Live** simulated ticks.
+
+The same UI is also in `public/`, with precomputed ES and NQ sample snapshots. A static host can serve that folder when the Rust server is not available. In that mode the page labels itself as a published sample view and simulates live ticks in the browser. Databento history, local DBN replay, and the live API still require `flowline serve`.
+
+### Databento
+
+```bash
+export DATABENTO_API_KEY=db-...
+cargo run -p flow-server -- serve --port 8080
+```
+
+When the key is set, historical mode requests recent `GLBX.MDP3` data (`ES.FUT`, `NQ.FUT`, `ES.OPT`) and live mode opens a Databento Live session. If the request fails, Flowline falls back to the sample tape.
+
+Force the sample even when a key is present:
+
+```bash
+cargo run -p flow-server -- serve --sample
+```
+
+### Local DBN files
+
+```bash
+cargo run -p flow-server -- serve --dbn path/to/file.dbn.zst --dbn path/to/defs.dbn
+```
+
+Both `.dbn` and `.dbn.zst` are accepted. Supported records include `trades`, `tbbo`, `mbp-1`, `mbp-10`, `mbo`, `definition`, and `statistics` (open interest).
+
+## CLI
+
+```bash
+# Historical snapshot summary
+cargo run -p flow-server -- historical --symbol ES --sample
+
+# Simulated live ticks
+cargo run -p flow-server -- live --symbol ES --sample --limit 30
+
+# Databento historical window (RFC3339, UTC)
+cargo run -p flow-server -- historical --symbol ES --dataset GLBX.MDP3 \
+  --start 2026-12-18T14:30:00Z --end 2026-12-18T16:30:00Z
+```
+
+## API
+
+- `GET /api/health`
+- `GET /api/status`
+- `GET /api/snapshot?symbol=ES&candles=180`
+- `POST /api/mode` with `{"mode":"historical"}` or `{"mode":"live"}`
+- `GET /api/ws` WebSocket snapshots
+
+## Tests
+
+```bash
+RUSTFLAGS="-D warnings" cargo test
+```
+
+## Analytics defaults
+
+| Surface | Default |
+| --- | --- |
+| Candles | 15 seconds, with buy/sell volume, delta, and CVD |
+| Volume profile | Trailing 7 days, tick bins, POC, 70% VAH/VAL |
+| Footprint | Diagonal imbalance at 300%, minimum volume 6 |
+| TPO | 30-minute RTH brackets, Initial Balance from A+B |
+| Sweeps | Same `ts_event` / `F_LAST` group, or a 5 ms burst, at least 3 levels |
+| GEX | Black-76 on `GLBX.MDP3`; dealers long calls and short puts |
+
+The dealer-positioning sign is an assumption. Open interest does not identify who holds the contract. See the research notes for Black-76, Black-Scholes, Lee-Ready, and the value-area expansion.

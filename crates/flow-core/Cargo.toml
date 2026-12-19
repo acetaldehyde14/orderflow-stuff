@@ -1,0 +1,14 @@
+[package]
+name = "flow-core"
+description = "Futures order-flow and options analytics engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+
+[dev-dependencies]
+approx = "0.5"

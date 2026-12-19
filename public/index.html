@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flowline — Futures Order Flow & Options Analytics</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
+  <link rel="stylesheet" href="/styles.css?v=3" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">FL</span>
+      <div>
+        <strong>Flowline</strong>
+        <small>Order flow · Volume profile · GEX</small>
+      </div>
+    </div>
+    <div class="controls">
+      <label>Symbol
+        <select id="symbol">
+          <option value="ES">ES</option>
+          <option value="NQ">NQ</option>
+        </select>
+      </label>
+      <div class="mode-switch" role="group" aria-label="Mode">
+        <button id="mode-hist" class="active" type="button">Historical</button>
+        <button id="mode-live" type="button">Live</button>
+      </div>
+      <label class="toggle"><input id="show-footprint" type="checkbox" checked /> Footprint</label>
+      <label class="toggle"><input id="show-markers" type="checkbox" checked /> Sweeps / absorption</label>
+    </div>
+    <div class="stats">
+      <div><span>Last</span><b id="last-price">—</b></div>
+      <div><span>CVD</span><b id="cvd">—</b></div>
+      <div><span>POC</span><b id="poc">—</b></div>
+      <div><span>Source</span><b id="source">sample</b></div>
+    </div>
+  </header>
+
+  <p id="banner" class="banner">Loading sample analytics…</p>
+
+  <main class="layout">
+    <section class="panel chart-panel">
+      <div class="panel-head">
+        <h2>15-second candles</h2>
+        <span id="candle-meta"></span>
+      </div>
+      <canvas id="chart" width="1100" height="460"></canvas>
+      <div class="panel-head footprint-head">
+        <h2>Volume imprint · latest 15s candle</h2>
+        <span id="fp-meta"></span>
+      </div>
+      <div id="footprint" class="footprint"></div>
+    </section>
+
+    <aside class="panel vp-panel">
+      <div class="panel-head">
+        <h2>7-day volume profile</h2>
+        <span id="vp-meta"></span>
+      </div>
+      <canvas id="vp" width="280" height="460"></canvas>
+    </aside>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>TPO / Market Profile</h2>
+        <span id="tpo-meta"></span>
+      </div>
+      <div class="scroll-pane" id="tpo-pane">
+        <canvas id="tpo" width="1100" height="280"></canvas>
+      </div>
+    </section>
+
+    <section class="panel feed-panel">
+      <div class="tabs">
+        <button class="tab active" data-tab="flow" type="button">Sweeps & absorption</button>
+        <button class="tab" data-tab="options" type="button">Options flow</button>
+        <button class="tab" data-tab="gex" type="button">GEX</button>
+      </div>
+      <div id="tab-flow" class="tab-body">
+        <div class="split">
+          <div>
+            <h3>Order-flow sweeps</h3>
+            <div id="sweeps" class="feed"></div>
+          </div>
+          <div>
+            <h3>Absorption</h3>
+            <div id="absorptions" class="feed"></div>
+          </div>
+          <div>
+            <h3>Big trades</h3>
+            <div id="big-trades" class="feed"></div>
+          </div>
+        </div>
+      </div>
+      <div id="tab-options" class="tab-body hidden">
+        <div id="options-tape" class="feed tall"></div>
+      </div>
+      <div id="tab-gex" class="tab-body hidden">
+        <div class="gex-head">
+          <div>Net GEX <b id="gex-total">—</b></div>
+          <div>Gamma flip <b id="gex-flip">—</b></div>
+          <div>Call wall <b id="gex-call">—</b></div>
+          <div>Put wall <b id="gex-put">—</b></div>
+        </div>
+        <p id="gex-note" class="note"></p>
+        <canvas id="gex" width="1100" height="280"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js?v=3"></script>
+</body>
+</html>
