@@ -68,6 +68,17 @@ pub struct GexProfile {
     pub call_wall: Option<f64>,
     pub put_wall: Option<f64>,
     pub strikes: Vec<StrikeGex>,
+    /// Labelled horizontal levels for the main price chart.
+    #[serde(default)]
+    pub levels: Vec<GexLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GexLevel {
+    pub kind: String,
+    pub price: f64,
+    pub net_gex: Option<f64>,
+    pub label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -134,12 +145,27 @@ impl GexEngine {
     }
 
     pub fn profile(&mut self, spot: f64, now_ns: u64) -> GexProfile {
+        self.profile_for(None, spot, now_ns)
+    }
+
+    pub fn profile_for(&mut self, root: Option<&str>, spot: f64, now_ns: u64) -> GexProfile {
         let mut by_strike: BTreeMap<i64, StrikeGex> = BTreeMap::new();
         let ids: Vec<u32> = self.options.keys().copied().collect();
         for id in ids {
             let Some(state) = self.options.get(&id).cloned() else {
                 continue;
             };
+            if let Some(root) = root {
+                let underlying_ok = state
+                    .def
+                    .underlying
+                    .as_deref()
+                    .map(|u| u.starts_with(root))
+                    .unwrap_or(false);
+                if state.def.root != root && !underlying_ok {
+                    continue;
+                }
+            }
             let Some(strike) = state.def.strike else {
                 continue;
             };
@@ -218,6 +244,7 @@ impl GexEngine {
             .max_by(|a, b| a.put_gex.abs().partial_cmp(&b.put_gex.abs()).unwrap())
             .map(|s| s.strike);
         let zero_gamma = self.zero_gamma(spot, now_ns);
+        let levels = chart_levels(&strikes, zero_gamma, call_wall, put_wall);
 
         GexProfile {
             model: self.model,
@@ -229,6 +256,7 @@ impl GexEngine {
             call_wall,
             put_wall,
             strikes,
+            levels,
         }
     }
 
@@ -290,6 +318,88 @@ impl GexEngine {
         }
         net
     }
+}
+
+fn format_gex_dollars(value: f64) -> String {
+    let sign = if value >= 0.0 { "+" } else { "-" };
+    let abs = value.abs();
+    if abs >= 1_000_000_000.0 {
+        format!("{sign}${:.1}B", abs / 1_000_000_000.0)
+    } else if abs >= 1_000_000.0 {
+        format!("{sign}${:.1}M", abs / 1_000_000.0)
+    } else if abs >= 1_000.0 {
+        format!("{sign}${:.1}K", abs / 1_000.0)
+    } else {
+        format!("{sign}${:.0}", abs)
+    }
+}
+
+fn chart_levels(
+    strikes: &[StrikeGex],
+    zero_gamma: Option<f64>,
+    call_wall: Option<f64>,
+    put_wall: Option<f64>,
+) -> Vec<GexLevel> {
+    let mut levels = Vec::new();
+    if let Some(px) = call_wall {
+        let net = strikes
+            .iter()
+            .find(|s| (s.strike - px).abs() < 1e-9)
+            .map(|s| s.call_gex)
+            .unwrap_or(0.0);
+        levels.push(GexLevel {
+            kind: "call_wall".into(),
+            price: px,
+            net_gex: Some(net),
+            label: format!("CALL WALL · {:.0} · {}", px, format_gex_dollars(net)),
+        });
+    }
+    if let Some(px) = put_wall {
+        let net = strikes
+            .iter()
+            .find(|s| (s.strike - px).abs() < 1e-9)
+            .map(|s| s.put_gex)
+            .unwrap_or(0.0);
+        levels.push(GexLevel {
+            kind: "put_wall".into(),
+            price: px,
+            net_gex: Some(net),
+            label: format!("PUT WALL · {:.0} · {}", px, format_gex_dollars(net)),
+        });
+    }
+    if let Some(px) = zero_gamma {
+        levels.push(GexLevel {
+            kind: "gamma_flip".into(),
+            price: px,
+            net_gex: Some(0.0),
+            label: format!("GAMMA FLIP · {:.0}", px),
+        });
+    }
+    let mut ranked: Vec<&StrikeGex> = strikes.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.net_gex
+            .abs()
+            .partial_cmp(&a.net_gex.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for row in ranked.into_iter().take(6) {
+        let is_wall = call_wall.map(|w| (w - row.strike).abs() < 1e-9).unwrap_or(false)
+            || put_wall.map(|w| (w - row.strike).abs() < 1e-9).unwrap_or(false);
+        if is_wall {
+            continue;
+        }
+        levels.push(GexLevel {
+            kind: "major".into(),
+            price: row.strike,
+            net_gex: Some(row.net_gex),
+            label: format!(
+                "GEX · {:.0} · {}",
+                row.strike,
+                format_gex_dollars(row.net_gex)
+            ),
+        });
+    }
+    levels
 }
 
 fn mark_price(state: &OptionState) -> Option<f64> {
@@ -389,6 +499,11 @@ mod tests {
         assert_eq!(profile.call_wall, Some(105.0));
         assert_eq!(profile.put_wall, Some(95.0));
         assert!(profile.assumption.contains("long calls"));
+        assert!(profile.levels.iter().any(|l| l.kind == "call_wall" && l.label.starts_with("CALL WALL")));
+        assert!(profile.levels.iter().any(|l| l.kind == "put_wall" && l.label.starts_with("PUT WALL")));
+        if profile.zero_gamma.is_some() {
+            assert!(profile.levels.iter().any(|l| l.kind == "gamma_flip"));
+        }
         // Call-heavy book above and put-heavy book below should produce a finite profile.
         assert!(profile.total_net_gex.is_finite());
         if let Some(flip) = profile.zero_gamma {

@@ -16,4 +16,6 @@ fn historical_cli_prints_sample_summary() {
     assert!(stdout.contains("\"symbol\": \"ESZ6\""));
     assert!(stdout.contains("\"poc\""));
     assert!(stdout.contains("\"sweeps\""));
+    assert!(stdout.contains("\"sweep_absorptions\""));
+    assert!(stdout.contains("\"gex_levels\""));
 }

@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::absorption::{AbsorptionConfig, AbsorptionDetector, AbsorptionEvent};
+use crate::absorption::{
+    AbsorptionConfig, AbsorptionDetector, AbsorptionEvent, SweepAbsorptionEvent,
+};
 use crate::big_trades::{BigTrade, BigTradeConfig, BigTradeDetector};
 use crate::book::RestingBook;
 use crate::candles::{Candle, CandleBuilder};
@@ -45,7 +47,7 @@ impl Default for EngineConfig {
             options_flow: OptionsFlowConfig::default(),
             dealer_convention: DealerConvention::CallsPositivePutsNegative,
             pricing_model: PricingModel::Black76,
-            event_capacity: 250,
+            event_capacity: 800,
         }
     }
 }
@@ -72,6 +74,7 @@ pub struct Snapshot {
     pub tpo: Option<TpoProfile>,
     pub sweeps: Vec<SweepEvent>,
     pub absorptions: Vec<AbsorptionEvent>,
+    pub sweep_absorptions: Vec<SweepAbsorptionEvent>,
     pub big_trades: Vec<BigTrade>,
     pub options_flow: Vec<OptionsPrint>,
     pub gex: GexProfile,
@@ -225,7 +228,26 @@ impl AnalyticsEngine {
                 self.gex.set_quote(trade.instrument_id, q.clone());
             }
             self.gex.set_last(trade.instrument_id, trade.price_f64());
-            self.options.on_trade(trade, &def, quote.as_ref());
+            let underlying_price = def
+                .underlying_id
+                .and_then(|id| self.futures.get(&id))
+                .and_then(|f| f.last_price)
+                .map(price_to_f64)
+                .or_else(|| {
+                    def.underlying.as_ref().and_then(|sym| {
+                        self.futures
+                            .values()
+                            .find(|f| f.def.symbol == *sym && f.last_price.is_some())
+                            .and_then(|f| f.last_price.map(price_to_f64))
+                            .or_else(|| {
+                                self.front_month_id(sym)
+                                    .and_then(|id| self.futures.get(&id))
+                                    .and_then(|f| f.last_price.map(price_to_f64))
+                            })
+                    })
+                });
+            self.options
+                .on_trade(trade, &def, quote.as_ref(), underlying_price);
             return;
         }
         if def.kind != InstrumentKind::Future {
@@ -264,7 +286,7 @@ impl AnalyticsEngine {
         }
         let last_price = fut.last_price.map(price_to_f64);
         let spot = last_price.unwrap_or(0.0);
-        let gex = self.gex.profile(spot, self.last_ts.max(1));
+        let gex = self.gex.profile_for(Some(root), spot, self.last_ts.max(1));
         let fut = self.futures.get(&fut_id)?;
         Some(Snapshot {
             symbol: fut.def.symbol.clone(),
@@ -277,6 +299,7 @@ impl AnalyticsEngine {
             tpo: fut.tpo.snapshot(),
             sweeps: fut.sweeps.events.clone(),
             absorptions: fut.absorption.events.clone(),
+            sweep_absorptions: fut.absorption.sweep_absorptions.clone(),
             big_trades: fut.big_trades.events.clone(),
             options_flow: self
                 .options
@@ -415,5 +438,35 @@ mod tests {
         assert_eq!(after.symbol, "NQZ6");
         assert_eq!(after.candles.len(), 1);
         assert_eq!(after.last_price, Some(22_140.0));
+    }
+
+    #[test]
+    fn option_print_matching_root_uses_front_month_underlying_price() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        // Deferred month is defined first and also trades, so a HashMap scan
+        // could otherwise attach the option print to the inactive contract.
+        engine.on_event(&MarketEvent::Definition(future(1, "NQZ7", 2_000)));
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        engine.on_event(&MarketEvent::Trade(trade(1, 100, 22_200.0, 1)));
+        engine.on_event(&MarketEvent::Trade(trade(2, 110, 22_140.0, 8)));
+
+        let mut opt = Instrument::future(9, "NQZ6 C22150", "NQ", 0.05, 20.0);
+        opt.kind = InstrumentKind::Call;
+        opt.strike = Some(22_150.0);
+        opt.expiration_ns = Some(3_000);
+        opt.underlying = Some("NQ".into());
+        opt.underlying_id = None;
+        engine.on_event(&MarketEvent::Definition(opt));
+        engine.on_event(&MarketEvent::Trade(trade(9, 120, 85.0, 60)));
+
+        let snap = engine.snapshot("NQ", 20).unwrap();
+        assert_eq!(snap.symbol, "NQZ6");
+        let print = snap
+            .options_flow
+            .iter()
+            .find(|p| p.instrument_id == 9)
+            .expect("option print");
+        assert_eq!(print.underlying_price, Some(22_140.0));
+        assert_ne!(print.underlying_price, Some(22_200.0));
     }
 }

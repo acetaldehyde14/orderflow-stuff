@@ -41,7 +41,7 @@ public/                    same UI plus precomputed sample snapshots for static 
 | `src/book.rs` | Resting book from MBO order updates and MBP level snapshots |
 | `src/sweeps.rs` | Multi-level sweep grouping |
 | `src/big_trades.rs` | Same-event aggregation and size thresholds |
-| `src/absorption.rs` | Book-reload absorption and TBBO rejection proxy |
+| `src/absorption.rs` | Book-reload absorption, TBBO rejection proxy, and sweep-linked absorption zones |
 | `src/options_flow.rs` | Option print classification, premium, block and sweep flags |
 | `src/greeks.rs` | Black-76, Black-Scholes, IV solver, gamma, vega |
 | `src/gex.rs` | Strike GEX, walls, zero-gamma, dealer sign convention |
@@ -68,11 +68,13 @@ Binary name: `flowline`.
 `public/` is a copy of the UI plus `sample-es.json` and `sample-nq.json`. The server looks for static files in this order: `public/`, `crates/flow-server/static/`, `static/`, then the crate `static/` directory. If you change the UI, update both `crates/flow-server/static/` and `public/`. The JSON snapshots are API responses from the sample tape; regenerate them from a running server if snapshot shape changes:
 
 ```bash
-curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=ES&candles=180' -o public/sample-es.json
-curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=NQ&candles=180' -o public/sample-nq.json
+curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=ES&candles=800' -o public/sample-es.json
+curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=NQ&candles=800' -o public/sample-nq.json
 ```
 
 The browser calls `/api/health` first. If that fails, it loads the sample JSON and simulates live ticks locally. That path is for static hosting. Databento, DBN replay, and the real analytics loop require `flowline serve`.
+
+The main 15-second chart draws optional layers: footprint delta, sweep-absorption bubbles and zones, notable options-flow markers, labelled GEX horizontals, big-trade bubbles, and POC/VAH/VAL plus TPO IB/POC references. Toolbar toggles are Footprint, Sweeps / Absorption, Options Flow, GEX Lines, Big Trades, 7D Vol Profile, and TPO. Hover tooltips read the same snapshot fields in historical and live mode. The UI requests `candles=800` so late-session sample events stay on screen. Key GEX walls and the gamma flip expand the price scale when they sit near spot; otherwise they pin as labelled edge markers.
 
 ## Data model and Databento conventions
 
@@ -186,7 +188,7 @@ If the resting book has depth, mode is `book_reload`. Displayed size is read on 
 
 If the book has no depth, mode is `tbbo_rejection`. Rejection alone is enough; reload and iceberg stay false. This is a volume-versus-rejection proxy, not a reconstructed book.
 
-`AbsorptionDetector::on_sweep` currently does not change state. Sweeps still feed absorption because their trades are clustered by `on_trade`.
+`AbsorptionDetector::on_sweep` records a pending sweep at the extreme price. If a later trade within `window_ns` rejects by `reject_ticks` without extending `reject_ticks + 1` through the extreme, the detector emits a `SweepAbsorptionEvent` and a matching `AbsorptionEvent` with `from_sweep = true`. Buyer absorption means resting bids absorbed a sell sweep; seller absorption means resting asks absorbed a buy sweep. The zone stays active (`mitigated = false`, `zone_end_ns = null`) until price trades `reject_ticks + 1` through the absorption price. Snapshot field: `sweep_absorptions`.
 
 MBO add/modify/cancel update order state and price-level size. MBO fills increment filled size on the order and do not by themselves rebuild displayed size. MBP-10 non-trade records replace the displayed book from the level snapshot.
 
@@ -201,7 +203,7 @@ Classification:
 - Strictly inside the spread and above mid is labeled `at_or_above_ask` and buy. Strictly inside and below mid is labeled `at_or_below_bid` and sell.
 - Exactly at mid, or no usable quote, uses the tick test. Unchanged price stays unclassified / `mid` or `unknown`.
 
-Premium = `price * size * contract_multiplier`. Block if size `>= 50`. Sweep if the same contract prints again within 50 ms with the same aggressor and combined size at least 20, or if a print of size at least 20 takes the displayed bid or ask size. The tape keeps the latest 250 prints. A snapshot filters the tape to prints whose underlying or symbol contains the requested root.
+Premium = `price * size * contract_multiplier`. Block if size `>= 50`. Sweep if the same contract prints again within 50 ms with the same aggressor and combined size at least 20, or if a print of size at least 20 takes the displayed bid or ask size. Each print stores `underlying_price` from the underlying future's last trade so the UI can plot it on the 15-second chart. Resolution prefers `underlying_id`, then an exact `underlying` symbol with a last price, then `front_month_id` when `underlying` is a root. `notable` is true for blocks, sweeps, or premium `>= 25_000`. The tape keeps the latest 250 prints. A snapshot filters the tape to prints whose underlying or symbol contains the requested root.
 
 ### GEX
 
@@ -231,7 +233,7 @@ GEX = gamma * open_interest * multiplier * spot² * 0.01
 
 Dealer convention, default `calls_positive_puts_negative`: call GEX is positive, put GEX is negative. Alternatives: `dealers_short_all` (both negative) and `dealers_long_all` (both positive). Open interest does not identify the holder. The snapshot includes the assumption text.
 
-Net GEX at a strike sums signed call and put contributions. Total net GEX sums strikes. Zero gamma searches spot from 90% to 110% in 80 steps, keeps the sign change closest to spot, and refines it by bisection. Call wall is the strike at or above spot with the largest absolute call GEX. Put wall is the strike at or below spot with the largest absolute put GEX.
+Net GEX at a strike sums signed call and put contributions. Total net GEX sums strikes. Zero gamma searches spot from 90% to 110% in 80 steps, keeps the sign change closest to spot, and refines it by bisection. Call wall is the strike at or above spot with the largest absolute call GEX. Put wall is the strike at or below spot with the largest absolute put GEX. Snapshot GEX is filtered to the requested root, so an NQ snapshot does not inherit ES option strikes. `GexProfile.levels` carries labelled chart lines: `call_wall`, `put_wall`, `gamma_flip`, and up to six `major` strikes ranked by absolute net GEX. Labels look like `CALL WALL · 6400 · +$1.8B`, `PUT WALL · 6300 · -$1.4B`, and `GAMMA FLIP · 6345`.
 
 ## HTTP API and WebSocket
 
@@ -239,9 +241,9 @@ Net GEX at a strike sums signed call and put contributions. Total net GEX sums s
 | --- | --- |
 | `GET /api/health` | `{"ok": true}` |
 | `GET /api/status` | `mode`, `source`, `databento_configured`, `note`, `symbols`, `last_ts` |
-| `GET /api/snapshot?symbol=ES&candles=180` | `mode`, `source`, `note`, `snapshot`. Unknown symbol returns 404. |
+| `GET /api/snapshot?symbol=ES&candles=400` | `mode`, `source`, `note`, `snapshot`. `candles` is clamped to 20..=800, default 180. Unknown symbol returns 404. |
 | `POST /api/mode` | Body `{"mode":"historical"}` or `{"mode":"live"}`, optional `symbol`. Returns the same envelope as snapshot. |
-| `GET /api/ws` | WebSocket. Server sends `{"type":"snapshot","mode","source","note","data"}`. Client may send `{"symbol":"NQ"}` to receive that symbol's snapshot. Live updates are broadcast about every 350 ms while mode is live. The broadcast snapshot is ES unless the client asked for another symbol. |
+| `GET /api/ws` | WebSocket. Server sends `{"type":"snapshot","mode","source","note","data"}`. Client may send `{"symbol":"NQ"}` to receive that symbol's snapshot. Live updates are broadcast about every 350 ms while mode is live. Snapshots include `sweep_absorptions`, options `underlying_price` / `notable`, and `gex.levels`. The broadcast snapshot is ES unless the client asked for another symbol. |
 | `/` and static files | UI |
 
 `source` is `sample`, `dbn`, or `databento`. The UI shows Source as `simulated` when mode is live and source is sample.
@@ -282,7 +284,7 @@ cargo run -p flow-server -- serve --host 127.0.0.1 --port 8080 --sample
 
 There is no separate clippy or rustfmt gate in CI. Keep `cargo test` warning-free under `RUSTFLAGS="-D warnings"`. After analytics changes, run the unit tests in `flow-core`, `tests/pipeline.rs`, and `crates/flow-server/tests/cli_sample.rs`.
 
-UI changes need a browser check of historical sample, live simulated ticks, ES and NQ, volume profile labels, TPO, options tape, and GEX. Static hosting can be checked by serving `public/` and confirming the page falls back when `/api/health` is absent.
+UI changes need a browser check of historical sample, live simulated ticks, ES and NQ, volume profile labels, TPO, options tape, GEX, and the on-chart overlays (sweep-absorption, options markers, labelled GEX lines, layer toggles, hover tooltips). Confirm labels do not overlap or clip. Static hosting can be checked by serving `public/` and confirming the page falls back when `/api/health` is absent.
 
 ## Invariants and pitfalls
 
