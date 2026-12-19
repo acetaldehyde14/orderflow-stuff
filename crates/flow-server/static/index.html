@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=3" />
+  <link rel="stylesheet" href="/styles.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -27,8 +27,15 @@
         <button id="mode-hist" class="active" type="button">Historical</button>
         <button id="mode-live" type="button">Live</button>
       </div>
-      <label class="toggle"><input id="show-footprint" type="checkbox" checked /> Footprint</label>
-      <label class="toggle"><input id="show-markers" type="checkbox" checked /> Sweeps / absorption</label>
+      <div class="layer-toggles" role="group" aria-label="Chart layers">
+        <label class="toggle"><input id="show-footprint" type="checkbox" checked /> Footprint</label>
+        <label class="toggle"><input id="show-absorption" type="checkbox" checked /> Sweeps / Absorption</label>
+        <label class="toggle"><input id="show-options" type="checkbox" checked /> Options Flow</label>
+        <label class="toggle"><input id="show-gex" type="checkbox" checked /> GEX Lines</label>
+        <label class="toggle"><input id="show-big" type="checkbox" checked /> Big Trades</label>
+        <label class="toggle"><input id="show-vp" type="checkbox" checked /> 7D Vol Profile</label>
+        <label class="toggle"><input id="show-tpo" type="checkbox" checked /> TPO</label>
+      </div>
     </div>
     <div class="stats">
       <div><span>Last</span><b id="last-price">—</b></div>
@@ -46,7 +53,19 @@
         <h2>15-second candles</h2>
         <span id="candle-meta"></span>
       </div>
-      <canvas id="chart" width="1100" height="460"></canvas>
+      <div class="chart-wrap">
+        <canvas id="chart" width="1100" height="460"></canvas>
+        <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip"></div>
+      </div>
+      <div class="legend" id="chart-legend">
+        <span><i class="swatch absorb-buy"></i> Buyer absorption</span>
+        <span><i class="swatch absorb-sell"></i> Seller absorption</span>
+        <span><i class="swatch call"></i> Call flow</span>
+        <span><i class="swatch put"></i> Put flow</span>
+        <span><i class="swatch gex-call"></i> Call wall</span>
+        <span><i class="swatch gex-put"></i> Put wall</span>
+        <span><i class="swatch gex-flip"></i> Gamma flip</span>
+      </div>
       <div class="panel-head footprint-head">
         <h2>Volume imprint · latest 15s candle</h2>
         <span id="fp-meta"></span>
@@ -54,7 +73,7 @@
       <div id="footprint" class="footprint"></div>
     </section>
 
-    <aside class="panel vp-panel">
+    <aside class="panel vp-panel" id="vp-panel">
       <div class="panel-head">
         <h2>7-day volume profile</h2>
         <span id="vp-meta"></span>
@@ -62,7 +81,7 @@
       <canvas id="vp" width="280" height="460"></canvas>
     </aside>
 
-    <section class="panel">
+    <section class="panel" id="tpo-panel">
       <div class="panel-head">
         <h2>TPO / Market Profile</h2>
         <span id="tpo-meta"></span>
@@ -110,6 +129,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=3"></script>
+  <script src="/app.js?v=4"></script>
 </body>
 </html>

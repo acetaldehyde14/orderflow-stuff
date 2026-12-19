@@ -49,6 +49,12 @@ pub struct OptionsPrint {
     pub premium: f64,
     pub block: bool,
     pub sweep: bool,
+    /// Underlying futures last price at the option print, used to plot the trade on the 15s chart.
+    #[serde(default)]
+    pub underlying_price: Option<f64>,
+    /// True for blocks, sweeps, or prints with elevated premium — the chart overlay set.
+    #[serde(default)]
+    pub notable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +89,7 @@ impl OptionsFlowEngine {
         trade: &Trade,
         def: &Instrument,
         quote: Option<&Quote>,
+        underlying_price: Option<f64>,
     ) -> Option<OptionsPrint> {
         if !def.kind.is_option() {
             return None;
@@ -149,6 +156,10 @@ impl OptionsFlowEngine {
             premium: px * trade.size as f64 * def.multiplier,
             block: trade.size >= self.cfg.block_size,
             sweep,
+            underlying_price,
+            notable: trade.size >= self.cfg.block_size
+                || sweep
+                || px * trade.size as f64 * def.multiplier >= 25_000.0,
         };
         self.tape.push(print.clone());
         if self.tape.len() > self.max_tape {
@@ -279,10 +290,12 @@ mod tests {
             ask_sz: 8,
         };
         let print = eng
-            .on_trade(&trade(10.50, 60, Side::Buy), &def(), Some(&q))
+            .on_trade(&trade(10.50, 60, Side::Buy), &def(), Some(&q), Some(6100.0))
             .unwrap();
         assert!(print.block);
         assert!(print.sweep);
+        assert!(print.notable);
+        assert_eq!(print.underlying_price, Some(6100.0));
         assert!((print.premium - 10.50 * 60.0 * 50.0).abs() < 1e-6);
         assert_eq!(print.aggressor, Side::Buy);
     }

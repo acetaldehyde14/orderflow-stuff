@@ -134,17 +134,18 @@ impl FutureSim {
                 break;
             }
             let local_min = minutes_from_open(ts);
-            if plant && !planted_sweep && local_min >= 45 {
-                self.emit_sweep(ts, out);
+            // Plant near the close so the default 15s chart window includes the events.
+            if plant && !planted_sweep && local_min >= 360 {
+                self.emit_sweep_absorption(ts, out);
                 planted_sweep = true;
                 continue;
             }
-            if plant && !planted_absorb && local_min >= 90 {
+            if plant && !planted_absorb && local_min >= 375 {
                 self.emit_absorption(ts, out);
                 planted_absorb = true;
                 continue;
             }
-            if plant && !planted_big && local_min >= 120 {
+            if plant && !planted_big && local_min >= 388 {
                 self.emit_big(ts, out);
                 planted_big = true;
                 continue;
@@ -170,15 +171,20 @@ impl FutureSim {
         self.push_trade(ts + 20_000, self.last_px, size, side, true, out);
     }
 
-    fn emit_sweep(&mut self, ts: u64, out: &mut Vec<MarketEvent>) {
+    fn emit_sweep_absorption(&mut self, ts: u64, out: &mut Vec<MarketEvent>) {
         let side = Side::Buy;
+        let start = self.last_px;
         self.push_book(ts, out);
         for i in 0..4 {
-            let px = round_tick(self.last_px + self.tick * i as f64, self.tick);
+            let px = round_tick(start + self.tick * i as f64, self.tick);
             let last = i == 3;
             self.push_trade(ts + i as u64 * 40_000, px, 6 + i as u32, side, last, out);
         }
-        self.last_px = round_tick(self.last_px + self.tick * 3.0, self.tick);
+        let extreme = round_tick(start + self.tick * 3.0, self.tick);
+        // Resting offers hold; the sweep fails to extend and price rejects one tick.
+        self.push_book_custom(ts + 180_000, extreme - self.tick, extreme, 42, 24, out);
+        self.push_trade(ts + 220_000, extreme - self.tick, 3, Side::Sell, true, out);
+        self.last_px = extreme - self.tick;
     }
 
     fn emit_absorption(&mut self, ts: u64, out: &mut Vec<MarketEvent>) {
@@ -363,6 +369,59 @@ fn emit_options_day(day: (i32, u32, u32), spot: f64, dense: bool, out: &mut Vec<
         ts += step;
         n += 1;
     }
+
+    // Notable prints near the close so the 15s chart window always has options-flow markers.
+    if dense {
+        let ts = close - 25 * 60_000_000_000;
+        for (k, strike) in strikes.iter().enumerate() {
+            if (*strike - spot).abs() > 25.0 {
+                continue;
+            }
+            for kind in [InstrumentKind::Call, InstrumentKind::Put] {
+                let id = option_id(*strike, kind);
+                let t = year_fraction(ts, exp).max(1.0 / 365.25);
+                let inp = PriceInputs {
+                    spot_or_future: spot,
+                    strike: *strike,
+                    rate: 0.04,
+                    dividend: 0.0,
+                    vol: 0.16 + ((*strike - spot).abs() / spot) * 0.8,
+                    time_years: t,
+                    is_call: kind == InstrumentKind::Call,
+                    model: PricingModel::Black76,
+                };
+                let mid = price(inp).max(0.05);
+                let bid = round_tick(mid * 0.98, 0.05).max(0.05);
+                let ask = round_tick(mid * 1.02 + 0.05, 0.05);
+                let buy = kind == InstrumentKind::Call;
+                let px = if buy { ask } else { bid };
+                out.push(MarketEvent::Quote {
+                    ts_event: ts,
+                    instrument_id: id,
+                    quote: Quote {
+                        bid_px: f64_to_price(bid),
+                        ask_px: f64_to_price(ask),
+                        bid_sz: 20,
+                        ask_sz: 18,
+                    },
+                });
+                out.push(MarketEvent::Trade(Trade {
+                    ts_event: ts + 2_000_000 + k as u64 * 10_000,
+                    ts_recv: ts + 2_001_000,
+                    instrument_id: id,
+                    price: f64_to_price(px),
+                    size: 60,
+                    side: if buy { Side::Buy } else { Side::Sell },
+                    flags: F_LAST,
+                    sequence: 9_000 + k as u32,
+                    bid_px: Some(f64_to_price(bid)),
+                    ask_px: Some(f64_to_price(ask)),
+                    bid_sz: Some(20),
+                    ask_sz: Some(18),
+                }));
+            }
+        }
+    }
 }
 
 fn one_live_future(
@@ -376,7 +435,8 @@ fn one_live_future(
     let mut px = last;
     let mut out = Vec::new();
     if seq % 37 == 0 {
-        // Live sweep
+        // Live sweep through three offer levels.
+        out.push(book_snapshot(id, px, tick, ts, rng));
         for i in 0..3 {
             let p = round_tick(px + tick * i as f64, tick);
             out.push(MarketEvent::Trade(Trade {
@@ -384,16 +444,37 @@ fn one_live_future(
                 ts_recv: ts + 500 + i * 20_000,
                 instrument_id: id,
                 price: f64_to_price(p),
-                size: 7,
+                size: 10,
                 side: Side::Buy,
                 flags: if i == 2 { F_LAST } else { 0 },
                 sequence: seq as u32,
                 bid_px: Some(f64_to_price(p - tick)),
                 ask_px: Some(f64_to_price(p)),
                 bid_sz: Some(20),
-                ask_sz: Some(20),
+                ask_sz: Some(28),
             }));
         }
+        return out;
+    }
+    if seq % 37 == 1 {
+        // Rejection one tick off the sweep extreme so live mode prints sweep-absorption.
+        let extreme = round_tick(px, tick);
+        let reject = round_tick(extreme - tick, tick);
+        out.push(book_snapshot(id, extreme, tick, ts, rng));
+        out.push(MarketEvent::Trade(Trade {
+            ts_event: ts + 15_000,
+            ts_recv: ts + 16_000,
+            instrument_id: id,
+            price: f64_to_price(reject),
+            size: 3,
+            side: Side::Sell,
+            flags: F_LAST,
+            sequence: seq as u32,
+            bid_px: Some(f64_to_price(reject)),
+            ask_px: Some(f64_to_price(extreme)),
+            bid_sz: Some(24),
+            ask_sz: Some(26),
+        }));
         return out;
     }
     let side = if rng.chance(0.5) { Side::Buy } else { Side::Sell };
@@ -588,9 +669,66 @@ mod tests {
         assert!(!snap.sweeps.is_empty(), "planted sweep missing");
         assert!(!snap.big_trades.is_empty(), "planted big trade missing");
         assert!(!snap.absorptions.is_empty(), "planted absorption missing");
+        assert!(
+            !snap.sweep_absorptions.is_empty(),
+            "planted sweep absorption missing"
+        );
         assert!(!snap.options_flow.is_empty(), "options tape missing");
+        assert!(
+            snap.options_flow.iter().any(|p| p.underlying_price.is_some()),
+            "options prints missing underlying price"
+        );
         assert!(!snap.gex.strikes.is_empty(), "GEX strikes missing");
+        assert!(
+            snap.gex.levels.iter().any(|l| l.kind == "call_wall"),
+            "GEX call wall level missing"
+        );
+        assert!(
+            snap.gex.call_wall.is_some() && snap.gex.put_wall.is_some(),
+            "GEX walls missing"
+        );
         let nq = engine.snapshot("NQ", 50).expect("NQ snapshot");
         assert!(nq.last_price.unwrap() > 10_000.0);
+        assert!(
+            !nq.sweep_absorptions.is_empty(),
+            "NQ planted sweep absorption missing"
+        );
+        assert!(
+            nq.gex.strikes.is_empty(),
+            "NQ snapshot should not inherit ES option GEX"
+        );
+    }
+
+    #[test]
+    fn live_ticks_link_sweep_rejection_to_absorption() {
+        let tape = generate_sample();
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_events(&tape.events);
+        let before = engine
+            .snapshot("ES", 20)
+            .unwrap()
+            .sweep_absorptions
+            .len();
+        let mut es = engine.snapshot("ES", 1).and_then(|s| s.last_price).unwrap();
+        let mut nq = engine.snapshot("NQ", 1).and_then(|s| s.last_price).unwrap();
+        let start = tape.end_ns + 1_000_000_000;
+        for seq in 1..=40 {
+            let ts = start + seq * 400_000_000;
+            let batch = live_tick(seq, ts, es, nq);
+            engine.on_events(&batch);
+            if let Some(px) = engine.snapshot("ES", 1).and_then(|s| s.last_price) {
+                es = px;
+            }
+            if let Some(px) = engine.snapshot("NQ", 1).and_then(|s| s.last_price) {
+                nq = px;
+            }
+        }
+        let after = engine.snapshot("ES", 40).unwrap();
+        assert!(
+            after.sweep_absorptions.len() > before,
+            "live sweep rejection should emit a linked absorption"
+        );
+        assert!(after.options_flow.iter().any(|p| p.notable));
+        assert!(!after.gex.levels.is_empty());
     }
 }

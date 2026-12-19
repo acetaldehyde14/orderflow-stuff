@@ -255,7 +255,7 @@ fn refresh_prices(rt: &mut Runtime) {
 async fn broadcast_snapshot(state: &AppState) {
     let payload = {
         let mut rt = state.inner.write().await;
-        let snap = rt.engine.snapshot("ES", 180);
+        let snap = rt.engine.snapshot("ES", 800);
         serde_json::json!({
             "type": "snapshot",
             "mode": rt.mode,
@@ -340,7 +340,7 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
     }
     let symbol = body.symbol.unwrap_or_else(|| "ES".into());
     let mut rt = state.inner.write().await;
-    let snap = rt.engine.snapshot(&symbol, 180);
+    let snap = rt.engine.snapshot(&symbol, 800);
     Json(serde_json::json!({
         "mode": rt.mode,
         "source": rt.source,
@@ -393,7 +393,7 @@ async fn client_ws(socket: WebSocket, state: AppState) {
 
 async fn current_payload(state: &AppState, symbol: &str) -> Result<String> {
     let mut rt = state.inner.write().await;
-    let snap = rt.engine.snapshot(symbol, 180);
+    let snap = rt.engine.snapshot(symbol, 800);
     Ok(serde_json::json!({
         "type": "snapshot",
         "mode": rt.mode,
@@ -477,9 +477,11 @@ fn summary(snap: &Snapshot) -> serde_json::Value {
         "val": snap.volume_profile.val,
         "sweeps": snap.sweeps.len(),
         "absorptions": snap.absorptions.len(),
+        "sweep_absorptions": snap.sweep_absorptions.len(),
         "big_trades": snap.big_trades.len(),
         "options_flow": snap.options_flow.len(),
         "gex_strikes": snap.gex.strikes.len(),
+        "gex_levels": snap.gex.levels.len(),
         "zero_gamma": snap.gex.zero_gamma,
         "call_wall": snap.gex.call_wall,
         "put_wall": snap.gex.put_wall,

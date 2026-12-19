@@ -64,7 +64,7 @@ cargo run -p flow-server -- historical --symbol ES --dataset GLBX.MDP3 \
 
 - `GET /api/health`
 - `GET /api/status`
-- `GET /api/snapshot?symbol=ES&candles=180`
+- `GET /api/snapshot?symbol=ES&candles=800`
 - `POST /api/mode` with `{"mode":"historical"}` or `{"mode":"live"}`
 - `GET /api/ws` WebSocket snapshots
 

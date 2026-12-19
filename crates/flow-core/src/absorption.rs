@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::book::RestingBook;
+use crate::f64_to_price;
 use crate::price_to_f64;
-use crate::types::{tick_index, Side, Trade};
 use crate::sweeps::SweepEvent;
+use crate::types::{tick_index, Side, Trade};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AbsorptionConfig {
@@ -39,6 +40,31 @@ pub struct AbsorptionEvent {
     pub iceberg: bool,
     pub mode: String,
     pub held: bool,
+    #[serde(default)]
+    pub from_sweep: bool,
+}
+
+/// Aggressive multi-level sweep that failed to extend and was absorbed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweepAbsorptionEvent {
+    pub ts_event: u64,
+    pub sweep_ts: u64,
+    pub instrument_id: u32,
+    pub price: f64,
+    pub start_price: f64,
+    pub end_price: f64,
+    pub levels_swept: u32,
+    pub swept_size: u32,
+    pub absorbed_contracts: u32,
+    pub aggressor: Side,
+    /// `buyer` when resting bids absorbed a sell sweep; `seller` when resting asks absorbed a buy sweep.
+    pub absorbed_side: String,
+    pub mode: String,
+    pub reloaded: bool,
+    pub iceberg: bool,
+    pub zone_start_ns: u64,
+    pub zone_end_ns: Option<u64>,
+    pub mitigated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +76,13 @@ struct Cluster {
     volume: u32,
     displayed_before: u32,
     last_ts: u64,
+    from_sweep: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSweep {
+    sweep: SweepEvent,
+    displayed_before: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +90,9 @@ pub struct AbsorptionDetector {
     cfg: AbsorptionConfig,
     tick_size: f64,
     clusters: HashMap<(u32, i64, Side), Cluster>,
+    pending_sweeps: Vec<PendingSweep>,
     pub events: Vec<AbsorptionEvent>,
+    pub sweep_absorptions: Vec<SweepAbsorptionEvent>,
     max_events: usize,
 }
 
@@ -67,7 +102,9 @@ impl AbsorptionDetector {
             cfg,
             tick_size,
             clusters: HashMap::new(),
+            pending_sweeps: Vec::new(),
             events: Vec::new(),
+            sweep_absorptions: Vec::new(),
             max_events,
         }
     }
@@ -88,19 +125,50 @@ impl AbsorptionDetector {
             volume: 0,
             displayed_before: displayed,
             last_ts: trade.ts_event,
+            from_sweep: false,
         });
         if trade.ts_event.saturating_sub(cluster.last_ts) > self.cfg.window_ns {
             cluster.ts_event = trade.ts_event;
             cluster.volume = 0;
             cluster.displayed_before = displayed;
+            cluster.from_sweep = false;
         }
         cluster.volume = cluster.volume.saturating_add(trade.size);
         cluster.last_ts = trade.ts_event;
     }
 
     pub fn on_sweep(&mut self, sweep: &SweepEvent, book: &RestingBook) {
-        // A sweep that fails to extend is evaluated by later rejection checks.
-        let _ = (sweep, book);
+        if sweep.direction == Side::None {
+            return;
+        }
+        let extreme = f64_to_price(sweep.end_price);
+        let resting = sweep.direction.opposite();
+        let displayed = book.size_at(resting, extreme);
+        let key = (sweep.instrument_id, extreme, sweep.direction);
+        let cluster = self.clusters.entry(key).or_insert(Cluster {
+            ts_event: sweep.ts_event,
+            instrument_id: sweep.instrument_id,
+            price: extreme,
+            aggressor: sweep.direction,
+            volume: 0,
+            displayed_before: displayed,
+            last_ts: sweep.ts_event,
+            from_sweep: true,
+        });
+        cluster.from_sweep = true;
+        cluster.volume = cluster.volume.max(sweep.total_size);
+        cluster.last_ts = sweep.ts_event;
+        if cluster.displayed_before == 0 {
+            cluster.displayed_before = displayed;
+        }
+        self.pending_sweeps.push(PendingSweep {
+            sweep: sweep.clone(),
+            displayed_before: displayed,
+        });
+        if self.pending_sweeps.len() > self.max_events {
+            let drop = self.pending_sweeps.len() - self.max_events;
+            self.pending_sweeps.drain(0..drop);
+        }
     }
 
     pub fn evaluate(&mut self, trade: &Trade, book: &RestingBook) {
@@ -139,6 +207,138 @@ impl AbsorptionDetector {
             if rejected {
                 self.try_emit(&cluster, trade, book, true);
                 self.clusters.remove(&key);
+            }
+        }
+        self.evaluate_sweeps(trade, book);
+        self.mitigate_zones(trade);
+    }
+
+    fn evaluate_sweeps(&mut self, trade: &Trade, book: &RestingBook) {
+        let pending = std::mem::take(&mut self.pending_sweeps);
+        for item in pending {
+            if item.sweep.instrument_id != trade.instrument_id {
+                self.pending_sweeps.push(item);
+                continue;
+            }
+            if trade.ts_event < item.sweep.ts_event {
+                self.pending_sweeps.push(item);
+                continue;
+            }
+            if trade.ts_event.saturating_sub(item.sweep.ts_event) > self.cfg.window_ns {
+                continue;
+            }
+            let extreme = f64_to_price(item.sweep.end_price);
+            let moved =
+                tick_index(trade.price, self.tick_size) - tick_index(extreme, self.tick_size);
+            let rejected = match item.sweep.direction {
+                Side::Buy => moved <= -self.cfg.reject_ticks,
+                Side::Sell => moved >= self.cfg.reject_ticks,
+                Side::None => false,
+            };
+            let broke = match item.sweep.direction {
+                Side::Buy => moved >= self.cfg.reject_ticks + 1,
+                Side::Sell => moved <= -(self.cfg.reject_ticks + 1),
+                Side::None => false,
+            };
+            if broke {
+                continue;
+            }
+            if !rejected {
+                self.pending_sweeps.push(item);
+                continue;
+            }
+            self.emit_sweep_absorption(&item, trade, book);
+        }
+    }
+
+    fn emit_sweep_absorption(&mut self, pending: &PendingSweep, trade: &Trade, book: &RestingBook) {
+        let sweep = &pending.sweep;
+        if sweep.total_size < self.cfg.min_aggressive.min(8) {
+            return;
+        }
+        let extreme = f64_to_price(sweep.end_price);
+        let resting = sweep.direction.opposite();
+        let after = book.size_at(resting, extreme);
+        let book_mode = book.has_depth();
+        let reloaded = book_mode
+            && pending.displayed_before > 0
+            && after as f64 >= pending.displayed_before as f64 * self.cfg.reload_ratio;
+        let iceberg = book_mode
+            && pending.displayed_before > 0
+            && sweep.total_size > pending.displayed_before.saturating_mul(2);
+        let held = if book_mode {
+            reloaded || after > 0 || iceberg
+        } else {
+            true
+        };
+        if !held {
+            return;
+        }
+        let absorbed_side = match sweep.direction {
+            Side::Buy => "seller",
+            Side::Sell => "buyer",
+            Side::None => "none",
+        };
+        let event = SweepAbsorptionEvent {
+            ts_event: trade.ts_event,
+            sweep_ts: sweep.ts_event,
+            instrument_id: sweep.instrument_id,
+            price: sweep.end_price,
+            start_price: sweep.start_price,
+            end_price: sweep.end_price,
+            levels_swept: sweep.levels_swept,
+            swept_size: sweep.total_size,
+            absorbed_contracts: sweep.total_size,
+            aggressor: sweep.direction,
+            absorbed_side: absorbed_side.into(),
+            mode: if book_mode {
+                "book_reload".into()
+            } else {
+                "tbbo_rejection".into()
+            },
+            reloaded,
+            iceberg,
+            zone_start_ns: sweep.ts_event,
+            zone_end_ns: None,
+            mitigated: false,
+        };
+        self.sweep_absorptions.push(event);
+        if self.sweep_absorptions.len() > self.max_events {
+            let drop = self.sweep_absorptions.len() - self.max_events;
+            self.sweep_absorptions.drain(0..drop);
+        }
+        let cluster = Cluster {
+            ts_event: sweep.ts_event,
+            instrument_id: sweep.instrument_id,
+            price: extreme,
+            aggressor: sweep.direction,
+            volume: sweep.total_size.max(self.cfg.min_aggressive),
+            displayed_before: pending.displayed_before,
+            last_ts: trade.ts_event,
+            from_sweep: true,
+        };
+        self.try_emit(&cluster, trade, book, true);
+    }
+
+    fn mitigate_zones(&mut self, trade: &Trade) {
+        for zone in &mut self.sweep_absorptions {
+            if zone.mitigated || zone.instrument_id != trade.instrument_id {
+                continue;
+            }
+            if trade.ts_event < zone.ts_event {
+                continue;
+            }
+            let extreme = f64_to_price(zone.price);
+            let moved =
+                tick_index(trade.price, self.tick_size) - tick_index(extreme, self.tick_size);
+            let broken = match zone.aggressor {
+                Side::Buy => moved >= self.cfg.reject_ticks + 1,
+                Side::Sell => moved <= -(self.cfg.reject_ticks + 1),
+                Side::None => false,
+            };
+            if broken {
+                zone.mitigated = true;
+                zone.zone_end_ns = Some(trade.ts_event);
             }
         }
     }
@@ -180,6 +380,7 @@ impl AbsorptionDetector {
                 "tbbo_rejection".into()
             },
             held,
+            from_sweep: cluster.from_sweep,
         };
         let _ = trade;
         self.events.push(event);
@@ -248,5 +449,62 @@ mod tests {
             size: 0,
             count: 0,
         };
+    }
+
+    #[test]
+    fn sweep_that_rejects_emits_linked_absorption_zone() {
+        let mut d = AbsorptionDetector::new(0.25, AbsorptionConfig::default(), 10);
+        let mut book = RestingBook::default();
+        book.asks.insert(f64_to_price(100.75), 20);
+        let sweep = SweepEvent {
+            ts_event: 1_000,
+            ts_recv: 1_200,
+            instrument_id: 1,
+            direction: Side::Buy,
+            start_price: 100.00,
+            end_price: 100.75,
+            levels_swept: 4,
+            total_size: 30,
+            duration_ns: 200,
+            grouped_by_f_last: true,
+        };
+        d.on_sweep(&sweep, &book);
+        let reject = trade(2_000, 100.50, 2, Side::Sell);
+        d.evaluate(&reject, &book);
+        assert_eq!(d.sweep_absorptions.len(), 1);
+        let ev = &d.sweep_absorptions[0];
+        assert_eq!(ev.absorbed_side, "seller");
+        assert_eq!(ev.levels_swept, 4);
+        assert_eq!(ev.absorbed_contracts, 30);
+        assert!((ev.price - 100.75).abs() < 1e-9);
+        assert!(!ev.mitigated);
+        assert!(d.events.iter().any(|e| e.from_sweep));
+
+        let through = trade(3_000, 101.25, 4, Side::Buy);
+        d.evaluate(&through, &book);
+        assert!(d.sweep_absorptions[0].mitigated);
+        assert_eq!(d.sweep_absorptions[0].zone_end_ns, Some(3_000));
+    }
+
+    #[test]
+    fn sweep_that_extends_is_not_absorption() {
+        let mut d = AbsorptionDetector::new(0.25, AbsorptionConfig::default(), 10);
+        let book = RestingBook::default();
+        let sweep = SweepEvent {
+            ts_event: 1_000,
+            ts_recv: 1_200,
+            instrument_id: 1,
+            direction: Side::Buy,
+            start_price: 100.00,
+            end_price: 100.75,
+            levels_swept: 4,
+            total_size: 30,
+            duration_ns: 200,
+            grouped_by_f_last: true,
+        };
+        d.on_sweep(&sweep, &book);
+        let extend = trade(2_000, 101.25, 6, Side::Buy);
+        d.evaluate(&extend, &book);
+        assert!(d.sweep_absorptions.is_empty());
     }
 }
