@@ -203,7 +203,7 @@ Classification:
 - Strictly inside the spread and above mid is labeled `at_or_above_ask` and buy. Strictly inside and below mid is labeled `at_or_below_bid` and sell.
 - Exactly at mid, or no usable quote, uses the tick test. Unchanged price stays unclassified / `mid` or `unknown`.
 
-Premium = `price * size * contract_multiplier`. Block if size `>= 50`. Sweep if the same contract prints again within 50 ms with the same aggressor and combined size at least 20, or if a print of size at least 20 takes the displayed bid or ask size. Each print stores `underlying_price` from the underlying future's last trade so the UI can plot it on the 15-second chart. `notable` is true for blocks, sweeps, or premium `>= 25_000`. The tape keeps the latest 250 prints. A snapshot filters the tape to prints whose underlying or symbol contains the requested root.
+Premium = `price * size * contract_multiplier`. Block if size `>= 50`. Sweep if the same contract prints again within 50 ms with the same aggressor and combined size at least 20, or if a print of size at least 20 takes the displayed bid or ask size. Each print stores `underlying_price` from the underlying future's last trade so the UI can plot it on the 15-second chart. Resolution prefers `underlying_id`, then an exact `underlying` symbol with a last price, then `front_month_id` when `underlying` is a root. `notable` is true for blocks, sweeps, or premium `>= 25_000`. The tape keeps the latest 250 prints. A snapshot filters the tape to prints whose underlying or symbol contains the requested root.
 
 ### GEX
 

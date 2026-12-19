@@ -235,8 +235,16 @@ impl AnalyticsEngine {
                 .map(price_to_f64)
                 .or_else(|| {
                     def.underlying.as_ref().and_then(|sym| {
-                        self.futures.values().find(|f| f.def.symbol == *sym || f.def.root == *sym)
-                    }).and_then(|f| f.last_price.map(price_to_f64))
+                        self.futures
+                            .values()
+                            .find(|f| f.def.symbol == *sym && f.last_price.is_some())
+                            .and_then(|f| f.last_price.map(price_to_f64))
+                            .or_else(|| {
+                                self.front_month_id(sym)
+                                    .and_then(|id| self.futures.get(&id))
+                                    .and_then(|f| f.last_price.map(price_to_f64))
+                            })
+                    })
                 });
             self.options
                 .on_trade(trade, &def, quote.as_ref(), underlying_price);
@@ -430,5 +438,35 @@ mod tests {
         assert_eq!(after.symbol, "NQZ6");
         assert_eq!(after.candles.len(), 1);
         assert_eq!(after.last_price, Some(22_140.0));
+    }
+
+    #[test]
+    fn option_print_matching_root_uses_front_month_underlying_price() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        // Deferred month is defined first and also trades, so a HashMap scan
+        // could otherwise attach the option print to the inactive contract.
+        engine.on_event(&MarketEvent::Definition(future(1, "NQZ7", 2_000)));
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        engine.on_event(&MarketEvent::Trade(trade(1, 100, 22_200.0, 1)));
+        engine.on_event(&MarketEvent::Trade(trade(2, 110, 22_140.0, 8)));
+
+        let mut opt = Instrument::future(9, "NQZ6 C22150", "NQ", 0.05, 20.0);
+        opt.kind = InstrumentKind::Call;
+        opt.strike = Some(22_150.0);
+        opt.expiration_ns = Some(3_000);
+        opt.underlying = Some("NQ".into());
+        opt.underlying_id = None;
+        engine.on_event(&MarketEvent::Definition(opt));
+        engine.on_event(&MarketEvent::Trade(trade(9, 120, 85.0, 60)));
+
+        let snap = engine.snapshot("NQ", 20).unwrap();
+        assert_eq!(snap.symbol, "NQZ6");
+        let print = snap
+            .options_flow
+            .iter()
+            .find(|p| p.instrument_id == 9)
+            .expect("option print");
+        assert_eq!(print.underlying_price, Some(22_140.0));
+        assert_ne!(print.underlying_price, Some(22_200.0));
     }
 }
