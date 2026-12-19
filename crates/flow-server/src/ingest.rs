@@ -8,7 +8,7 @@ use databento::live::Subscription;
 use databento::{HistoricalClient, LiveClient};
 use flow_core::sample::{generate_sample, live_tick, SampleTape};
 use flow_core::types::MarketEvent;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, Weekday};
 
 use crate::dbn_map::map_record;
 
@@ -78,6 +78,17 @@ pub async fn fetch_historical(
     Ok(events)
 }
 
+/// Databento definition snapshots are published at UTC midnight Monday–Friday.
+/// A historical window that starts later in the day misses those records, and
+/// trades for unknown instruments are dropped.
+pub fn definition_fetch_start(start: OffsetDateTime) -> OffsetDateTime {
+    let mut date = start.date();
+    while matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday) {
+        date = date.previous_day().expect("definition date underflow");
+    }
+    date.midnight().assume_utc()
+}
+
 pub async fn fetch_historical_bundle(
     dataset: &str,
     roots: &[String],
@@ -86,12 +97,23 @@ pub async fn fetch_historical_bundle(
 ) -> Result<Vec<MarketEvent>> {
     let fut_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.FUT")).collect();
     let opt_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.OPT")).collect();
+    let def_start = definition_fetch_start(start);
     let mut events = Vec::new();
     for schema in [Schema::Definition, Schema::Tbbo, Schema::Mbp10, Schema::Statistics] {
-        events.extend(fetch_historical(dataset, &fut_symbols, start, end, schema).await?);
+        let schema_start = if schema == Schema::Definition {
+            def_start
+        } else {
+            start
+        };
+        events.extend(fetch_historical(dataset, &fut_symbols, schema_start, end, schema).await?);
     }
     for schema in [Schema::Definition, Schema::Tbbo, Schema::Statistics] {
-        match fetch_historical(dataset, &opt_symbols, start, end, schema).await {
+        let schema_start = if schema == Schema::Definition {
+            def_start
+        } else {
+            start
+        };
+        match fetch_historical(dataset, &opt_symbols, schema_start, end, schema).await {
             Ok(mut chunk) => events.append(&mut chunk),
             Err(err) => tracing::warn!("options historical fetch skipped: {err:#}"),
         }
@@ -146,5 +168,31 @@ impl LiveFeed {
 
 pub fn simulated_live_batch(seq: u64, ts_event: u64, es_px: f64, nq_px: f64) -> Vec<MarketEvent> {
     live_tick(seq, ts_event, es_px, nq_px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::definition_fetch_start;
+    use time::macros::datetime;
+
+    #[test]
+    fn definition_start_rewinds_to_weekday_utc_midnight() {
+        assert_eq!(
+            definition_fetch_start(datetime!(2026-12-18 02:11:11 UTC)),
+            datetime!(2026-12-18 00:00:00 UTC)
+        );
+        assert_eq!(
+            definition_fetch_start(datetime!(2026-12-19 04:00:00 UTC)),
+            datetime!(2026-12-18 00:00:00 UTC)
+        );
+        assert_eq!(
+            definition_fetch_start(datetime!(2026-12-20 22:00:00 UTC)),
+            datetime!(2026-12-18 00:00:00 UTC)
+        );
+        assert_eq!(
+            definition_fetch_start(datetime!(2026-12-21 00:00:00 UTC)),
+            datetime!(2026-12-21 00:00:00 UTC)
+        );
+    }
 }
 

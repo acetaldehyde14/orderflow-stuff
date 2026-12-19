@@ -62,6 +62,11 @@ impl CandleBuilder {
         self.cvd
     }
 
+    pub fn total_volume(&self) -> u64 {
+        let finished: u64 = self.finished.iter().map(|c| c.volume).sum();
+        finished + self.current.as_ref().map(|c| c.volume).unwrap_or(0)
+    }
+
     pub fn on_trade(&mut self, trade: &Trade, side: Side) {
         let start = trade.ts_event / CANDLE_NS * CANDLE_NS;
         if let Some(cur) = &self.current {

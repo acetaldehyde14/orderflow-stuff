@@ -255,7 +255,7 @@ impl AnalyticsEngine {
     }
 
     pub fn snapshot(&mut self, root: &str, candle_limit: usize) -> Option<Snapshot> {
-        let fut_id = *self.root_to_future.get(root)?;
+        let fut_id = self.front_month_id(root)?;
         let symbols = self.symbol_infos();
         let fut = self.futures.get(&fut_id)?;
         let mut candles = fut.candles.candles();
@@ -298,19 +298,42 @@ impl AnalyticsEngine {
 
     fn symbol_infos(&self) -> Vec<SymbolInfo> {
         let mut out: Vec<SymbolInfo> = self
-            .futures
-            .values()
-            .map(|f| SymbolInfo {
-                root: f.def.root.clone(),
-                symbol: f.def.symbol.clone(),
-                instrument_id: f.def.instrument_id,
-                tick_size: f.def.tick_size,
-                last_price: f.last_price.map(price_to_f64),
-                cvd: f.candles.cvd(),
+            .roots()
+            .into_iter()
+            .filter_map(|root| {
+                let fut = self.futures.get(&self.front_month_id(&root)?)?;
+                Some(SymbolInfo {
+                    root: fut.def.root.clone(),
+                    symbol: fut.def.symbol.clone(),
+                    instrument_id: fut.def.instrument_id,
+                    tick_size: fut.def.tick_size,
+                    last_price: fut.last_price.map(price_to_f64),
+                    cvd: fut.candles.cvd(),
+                })
             })
             .collect();
         out.sort_by(|a, b| a.root.cmp(&b.root));
         out
+    }
+
+    fn front_month_id(&self, root: &str) -> Option<u32> {
+        self.futures
+            .values()
+            .filter(|fut| fut.def.root == root && !fut.def.symbol.contains('-'))
+            .max_by(|a, b| {
+                a.candles
+                    .total_volume()
+                    .cmp(&b.candles.total_volume())
+                    .then_with(|| {
+                        b.def
+                            .expiration_ns
+                            .unwrap_or(u64::MAX)
+                            .cmp(&a.def.expiration_ns.unwrap_or(u64::MAX))
+                    })
+                    .then_with(|| b.def.instrument_id.cmp(&a.def.instrument_id))
+            })
+            .map(|fut| fut.def.instrument_id)
+            .or_else(|| self.root_to_future.get(root).copied())
     }
 }
 
@@ -348,4 +371,49 @@ fn classify_future(trade: &Trade, quote: Option<&Quote>, prev: Option<i64>) -> S
 #[allow(dead_code)]
 fn _tick(price: i64, tick: f64) -> i64 {
     tick_index(price, tick)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Trade;
+    use crate::{f64_to_price, F_LAST};
+
+    fn future(id: u32, symbol: &str, expiration_ns: u64) -> Instrument {
+        let mut def = Instrument::future(id, symbol, "NQ", 0.25, 20.0);
+        def.expiration_ns = Some(expiration_ns);
+        def
+    }
+
+    fn trade(id: u32, ts: u64, price: f64, size: u32) -> Trade {
+        Trade {
+            ts_event: ts,
+            ts_recv: ts,
+            instrument_id: id,
+            price: f64_to_price(price),
+            size,
+            side: Side::Buy,
+            flags: F_LAST,
+            sequence: 1,
+            bid_px: None,
+            ask_px: None,
+            bid_sz: None,
+            ask_sz: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_selects_front_month_by_volume_then_expiration() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(1, "NQZ7", 2_000)));
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        let before = engine.snapshot("NQ", 20).unwrap();
+        assert_eq!(before.symbol, "NQZ6");
+
+        engine.on_event(&MarketEvent::Trade(trade(2, 100, 22_140.0, 4)));
+        let after = engine.snapshot("NQ", 20).unwrap();
+        assert_eq!(after.symbol, "NQZ6");
+        assert_eq!(after.candles.len(), 1);
+        assert_eq!(after.last_price, Some(22_140.0));
+    }
 }

@@ -115,13 +115,13 @@ Source selection in `serve` bootstrap, in order:
 2. Else, if `--sample` is absent and `DATABENTO_API_KEY` is non-empty, fetch recent `GLBX.MDP3` history. Source `databento`. On empty results or error, fall back to the sample.
 3. Else the built-in sample. Source `sample`.
 
-Historical Databento window used by `serve`: end = now UTC minus 30 hours, start = end minus 6 hours. Symbols are `ES.FUT`, `NQ.FUT`, and `ES.OPT`, parent symbology. Futures schemas: definition, tbbo, mbp-10, statistics. Options schemas: definition, tbbo, statistics. An options fetch error is logged and skipped.
+Historical Databento window used by `serve`: end = now UTC minus 30 hours, start = end minus 6 hours. Symbols are `ES.FUT`, `NQ.FUT`, and `ES.OPT`, parent symbology. Futures schemas: definition, tbbo, mbp-10, statistics. Options schemas: definition, tbbo, statistics. An options fetch error is logged and skipped. Definition requests start at UTC midnight of the window start date, or the previous Friday if that date is Saturday or Sunday, because Databento publishes the full definition snapshot at UTC midnight Monday through Friday. Trade, book, and statistics requests keep the original window.
 
 Live mode without a usable Databento session emits `sample::live_tick` every 350 ms. With source `databento` and a key, the live loop connects one `LiveClient` to `GLBX.MDP3` and subscribes `ES.FUT`, `NQ.FUT`, and `ES.OPT` for tbbo, mbp-10, definition, and statistics. One live client is one dataset.
 
 Switching the UI back to Historical rebuilds the engine from the tape loaded at startup. Live ticks applied after startup are discarded.
 
-Definitions must be seen before trades for that `instrument_id`. Trades for unknown instruments are dropped. The first future definition for a root wins in `root_to_future`.
+Definitions must be seen before trades for that `instrument_id`. Trades for unknown instruments are dropped. The snapshot for a root uses the outright future with the most traded volume, then the nearest expiration. Calendar spreads are ignored for that choice.
 
 Sample tape: sessions 2026-12-10, 11, 14, 15, 16, 17, 18, RTH 09:30–16:15 America/New_York. Instruments `ESZ6` (id 1001, tick 0.25, multiplier 50) and `NQZ6` (id 1002, tick 0.25, multiplier 20). The last session plants a sweep, an absorption, and a big trade. ES options definitions are re-emitted each day because spot drifts. The generator is deterministic.
 
@@ -288,8 +288,8 @@ UI changes need a browser check of historical sample, live simulated ticks, ES a
 
 - Convert prices with `price_to_f64` / `f64_to_price`. Do not treat raw DBN prices as decimals.
 - Group multi-message trades with `ts_event` and `F_LAST`. Splitting a sweep into independent prints changes sweep and big-trade results.
-- Load definitions before trades. The sample generator sorts definitions first; DBN and Databento loaders do the same.
-- `root_to_future` keeps the first future for a root. A later front-month definition with a new instrument id will not replace it.
+- Load definitions before trades. The sample generator sorts definitions first; DBN and Databento loaders do the same. Databento definition snapshots sit at UTC midnight Monday through Friday, so a historical window that starts later in the day must still request definitions from that midnight.
+- Snapshot root selection prefers the outright future with the most volume, then the nearest expiration. A Databento parent request such as `NQ.FUT` includes deferred months, so the first definition is often not the front month.
 - Volume-profile days are UTC days, not exchange session dates. TPO sessions are America/New_York dates.
 - Candle buy/sell volume ignores unclassified prints. Volume profile and footprint split unclassified size in half.
 - Historical mode after a live session replays only the startup tape.
