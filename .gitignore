@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.dbn
+*.dbn.zst
+/data
+.env

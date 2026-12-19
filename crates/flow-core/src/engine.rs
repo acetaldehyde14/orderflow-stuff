@@ -1,0 +1,351 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::absorption::{AbsorptionConfig, AbsorptionDetector, AbsorptionEvent};
+use crate::big_trades::{BigTrade, BigTradeConfig, BigTradeDetector};
+use crate::book::RestingBook;
+use crate::candles::{Candle, CandleBuilder};
+use crate::footprint::FootprintConfig;
+use crate::gex::{DealerConvention, GexEngine, GexProfile};
+use crate::options_flow::{OptionsFlowConfig, OptionsFlowEngine, OptionsPrint};
+use crate::sweeps::{SweepConfig, SweepDetector, SweepEvent};
+use crate::tpo::{TpoEngine, TpoProfile};
+use crate::types::{
+    tick_index, Instrument, InstrumentKind, MarketEvent, PricingModel, Quote, Side, Trade,
+};
+use crate::volume_profile::{RollingVolumeProfile, VolumeProfile};
+use crate::price_to_f64;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineConfig {
+    pub candle_capacity: usize,
+    pub volume_window_days: u32,
+    pub value_area_fraction: f64,
+    pub footprint: FootprintConfig,
+    pub sweeps: SweepConfig,
+    pub absorption: AbsorptionConfig,
+    pub big_trades: BigTradeConfig,
+    pub options_flow: OptionsFlowConfig,
+    pub dealer_convention: DealerConvention,
+    pub pricing_model: PricingModel,
+    pub event_capacity: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            candle_capacity: 2_400,
+            volume_window_days: 7,
+            value_area_fraction: 0.70,
+            footprint: FootprintConfig::default(),
+            sweeps: SweepConfig::default(),
+            absorption: AbsorptionConfig::default(),
+            big_trades: BigTradeConfig::default(),
+            options_flow: OptionsFlowConfig::default(),
+            dealer_convention: DealerConvention::CallsPositivePutsNegative,
+            pricing_model: PricingModel::Black76,
+            event_capacity: 250,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolInfo {
+    pub root: String,
+    pub symbol: String,
+    pub instrument_id: u32,
+    pub tick_size: f64,
+    pub last_price: Option<f64>,
+    pub cvd: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub symbol: String,
+    pub root: String,
+    pub last_price: Option<f64>,
+    pub last_ts: u64,
+    pub cvd: i64,
+    pub candles: Vec<Candle>,
+    pub volume_profile: VolumeProfile,
+    pub tpo: Option<TpoProfile>,
+    pub sweeps: Vec<SweepEvent>,
+    pub absorptions: Vec<AbsorptionEvent>,
+    pub big_trades: Vec<BigTrade>,
+    pub options_flow: Vec<OptionsPrint>,
+    pub gex: GexProfile,
+    pub symbols: Vec<SymbolInfo>,
+}
+
+struct FutureState {
+    def: Instrument,
+    candles: CandleBuilder,
+    volume: RollingVolumeProfile,
+    tpo: TpoEngine,
+    sweeps: SweepDetector,
+    absorption: AbsorptionDetector,
+    big_trades: BigTradeDetector,
+    book: RestingBook,
+    quote: Option<Quote>,
+    last_price: Option<i64>,
+    last_side_px: Option<i64>,
+    last_ts: u64,
+}
+
+impl FutureState {
+    fn new(def: Instrument, cfg: &EngineConfig) -> Self {
+        let tick = def.tick_size;
+        Self {
+            candles: CandleBuilder::new(tick, cfg.footprint, cfg.candle_capacity),
+            volume: RollingVolumeProfile::new(tick, cfg.volume_window_days, cfg.value_area_fraction),
+            tpo: TpoEngine::new(tick),
+            sweeps: SweepDetector::new(cfg.sweeps, cfg.event_capacity),
+            absorption: AbsorptionDetector::new(tick, cfg.absorption, cfg.event_capacity),
+            big_trades: BigTradeDetector::new(cfg.big_trades, cfg.event_capacity),
+            book: RestingBook::default(),
+            quote: None,
+            last_price: None,
+            last_side_px: None,
+            last_ts: 0,
+            def,
+        }
+    }
+}
+
+pub struct AnalyticsEngine {
+    cfg: EngineConfig,
+    instruments: HashMap<u32, Instrument>,
+    futures: HashMap<u32, FutureState>,
+    root_to_future: HashMap<String, u32>,
+    options: OptionsFlowEngine,
+    gex: GexEngine,
+    option_quotes: HashMap<u32, Quote>,
+    last_ts: u64,
+}
+
+impl AnalyticsEngine {
+    pub fn new(cfg: EngineConfig) -> Self {
+        let gex = GexEngine::new(cfg.pricing_model, cfg.dealer_convention);
+        let options = OptionsFlowEngine::new(cfg.options_flow, cfg.event_capacity);
+        Self {
+            cfg,
+            instruments: HashMap::new(),
+            futures: HashMap::new(),
+            root_to_future: HashMap::new(),
+            options,
+            gex,
+            option_quotes: HashMap::new(),
+            last_ts: 0,
+        }
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.cfg
+    }
+
+    pub fn last_ts(&self) -> u64 {
+        self.last_ts
+    }
+
+    pub fn on_event(&mut self, event: &MarketEvent) {
+        match event {
+            MarketEvent::Definition(def) => self.on_definition(def.clone()),
+            MarketEvent::Trade(trade) => self.on_trade(trade),
+            MarketEvent::Book(book) => {
+                self.last_ts = self.last_ts.max(book.ts_event);
+                if let Some(fut) = self.futures.get_mut(&book.instrument_id) {
+                    fut.book.apply(book);
+                    fut.last_ts = book.ts_event;
+                    if let (Some((bid, bid_sz)), Some((ask, ask_sz))) =
+                        (fut.book.best_bid(), fut.book.best_ask())
+                    {
+                        fut.quote = Some(Quote {
+                            bid_px: bid,
+                            ask_px: ask,
+                            bid_sz,
+                            ask_sz,
+                        });
+                    }
+                }
+            }
+            MarketEvent::Quote {
+                ts_event,
+                instrument_id,
+                quote,
+            } => {
+                self.last_ts = self.last_ts.max(*ts_event);
+                if let Some(fut) = self.futures.get_mut(instrument_id) {
+                    fut.quote = Some(quote.clone());
+                    fut.last_ts = *ts_event;
+                } else {
+                    self.option_quotes.insert(*instrument_id, quote.clone());
+                    self.gex.set_quote(*instrument_id, quote.clone());
+                }
+            }
+            MarketEvent::OpenInterest(oi) => {
+                self.last_ts = self.last_ts.max(oi.ts_event);
+                self.gex.set_open_interest(oi.instrument_id, oi.quantity);
+            }
+        }
+    }
+
+    pub fn on_events(&mut self, events: &[MarketEvent]) {
+        for event in events {
+            self.on_event(event);
+        }
+    }
+
+    fn on_definition(&mut self, def: Instrument) {
+        self.instruments.insert(def.instrument_id, def.clone());
+        match def.kind {
+            InstrumentKind::Future => {
+                self.root_to_future
+                    .entry(def.root.clone())
+                    .or_insert(def.instrument_id);
+                self.futures
+                    .entry(def.instrument_id)
+                    .or_insert_with(|| FutureState::new(def, &self.cfg));
+            }
+            InstrumentKind::Call | InstrumentKind::Put => {
+                self.gex.upsert_definition(def);
+            }
+            InstrumentKind::Other => {}
+        }
+    }
+
+    fn on_trade(&mut self, trade: &Trade) {
+        self.last_ts = self.last_ts.max(trade.ts_event);
+        let Some(def) = self.instruments.get(&trade.instrument_id).cloned() else {
+            return;
+        };
+        if def.kind.is_option() {
+            let quote = trade_quote(trade).or_else(|| self.option_quotes.get(&trade.instrument_id).cloned());
+            if let Some(q) = &quote {
+                self.gex.set_quote(trade.instrument_id, q.clone());
+            }
+            self.gex.set_last(trade.instrument_id, trade.price_f64());
+            self.options.on_trade(trade, &def, quote.as_ref());
+            return;
+        }
+        if def.kind != InstrumentKind::Future {
+            return;
+        }
+        let Some(fut) = self.futures.get_mut(&trade.instrument_id) else {
+            return;
+        };
+        if let Some(q) = trade_quote(trade) {
+            fut.quote = Some(q);
+        }
+        let side = classify_future(trade, fut.quote.as_ref(), fut.last_side_px);
+        if side != Side::None {
+            fut.last_side_px = Some(trade.price);
+        }
+        fut.last_price = Some(trade.price);
+        fut.last_ts = trade.ts_event;
+        fut.candles.on_trade(trade, side);
+        fut.volume.on_trade(trade, side);
+        fut.tpo.on_trade(trade);
+        fut.big_trades.on_trade(trade, side);
+        fut.absorption.on_trade(trade, side, &fut.book);
+        if let Some(sweep) = fut.sweeps.on_trade(trade, side) {
+            fut.absorption.on_sweep(&sweep, &fut.book);
+        }
+        fut.absorption.evaluate(trade, &fut.book);
+    }
+
+    pub fn snapshot(&mut self, root: &str, candle_limit: usize) -> Option<Snapshot> {
+        let fut_id = *self.root_to_future.get(root)?;
+        let symbols = self.symbol_infos();
+        let fut = self.futures.get(&fut_id)?;
+        let mut candles = fut.candles.candles();
+        if candles.len() > candle_limit {
+            candles = candles.split_off(candles.len() - candle_limit);
+        }
+        let last_price = fut.last_price.map(price_to_f64);
+        let spot = last_price.unwrap_or(0.0);
+        let gex = self.gex.profile(spot, self.last_ts.max(1));
+        let fut = self.futures.get(&fut_id)?;
+        Some(Snapshot {
+            symbol: fut.def.symbol.clone(),
+            root: fut.def.root.clone(),
+            last_price,
+            last_ts: fut.last_ts,
+            cvd: fut.candles.cvd(),
+            candles,
+            volume_profile: fut.volume.snapshot(),
+            tpo: fut.tpo.snapshot(),
+            sweeps: fut.sweeps.events.clone(),
+            absorptions: fut.absorption.events.clone(),
+            big_trades: fut.big_trades.events.clone(),
+            options_flow: self
+                .options
+                .tape
+                .iter()
+                .filter(|p| p.underlying.starts_with(root) || p.symbol.contains(root))
+                .cloned()
+                .collect(),
+            gex,
+            symbols,
+        })
+    }
+
+    pub fn roots(&self) -> Vec<String> {
+        let mut roots: Vec<String> = self.root_to_future.keys().cloned().collect();
+        roots.sort();
+        roots
+    }
+
+    fn symbol_infos(&self) -> Vec<SymbolInfo> {
+        let mut out: Vec<SymbolInfo> = self
+            .futures
+            .values()
+            .map(|f| SymbolInfo {
+                root: f.def.root.clone(),
+                symbol: f.def.symbol.clone(),
+                instrument_id: f.def.instrument_id,
+                tick_size: f.def.tick_size,
+                last_price: f.last_price.map(price_to_f64),
+                cvd: f.candles.cvd(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.root.cmp(&b.root));
+        out
+    }
+}
+
+fn trade_quote(trade: &Trade) -> Option<Quote> {
+    match (trade.bid_px, trade.ask_px) {
+        (Some(bid), Some(ask)) => Some(Quote {
+            bid_px: bid,
+            ask_px: ask,
+            bid_sz: trade.bid_sz.unwrap_or(0),
+            ask_sz: trade.ask_sz.unwrap_or(0),
+        }),
+        _ => None,
+    }
+}
+
+fn classify_future(trade: &Trade, quote: Option<&Quote>, prev: Option<i64>) -> Side {
+    if trade.side != Side::None {
+        return trade.side;
+    }
+    if let Some(q) = quote {
+        if trade.price >= q.ask_px {
+            return Side::Buy;
+        }
+        if trade.price <= q.bid_px {
+            return Side::Sell;
+        }
+    }
+    match prev {
+        Some(p) if trade.price > p => Side::Buy,
+        Some(p) if trade.price < p => Side::Sell,
+        _ => Side::None,
+    }
+}
+
+#[allow(dead_code)]
+fn _tick(price: i64, tick: f64) -> i64 {
+    tick_index(price, tick)
+}

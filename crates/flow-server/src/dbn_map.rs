@@ -1,0 +1,252 @@
+use std::ffi::c_char;
+
+use databento::dbn::{
+    InstrumentDefMsg, MboMsg, Mbp10Msg, Mbp1Msg, RecordRef, StatMsg, UNDEF_PRICE,
+};
+use flow_core::types::{
+    Action, BookLevel, BookUpdate, Instrument, InstrumentKind, MarketEvent, OpenInterest, Quote,
+    Side, Trade,
+};
+use flow_core::price_to_f64;
+
+const STAT_OPEN_INTEREST: u16 = 9;
+
+pub fn map_record(rec: RecordRef<'_>) -> Option<MarketEvent> {
+    if let Some(msg) = rec.get::<TradeMsgAlias>() {
+        return Some(MarketEvent::Trade(trade_from_trade(msg)));
+    }
+    if let Some(msg) = rec.get::<Mbp1Msg>() {
+        return Some(map_mbp1(msg));
+    }
+    if let Some(msg) = rec.get::<Mbp10Msg>() {
+        return Some(map_mbp10(msg));
+    }
+    if let Some(msg) = rec.get::<MboMsg>() {
+        return Some(map_mbo(msg));
+    }
+    if let Some(msg) = rec.get::<InstrumentDefMsg>() {
+        return Some(MarketEvent::Definition(map_definition(msg)));
+    }
+    if let Some(msg) = rec.get::<StatMsg>() {
+        return map_stat(msg);
+    }
+    None
+}
+
+type TradeMsgAlias = databento::dbn::TradeMsg;
+
+fn trade_from_trade(msg: &TradeMsgAlias) -> Trade {
+    Trade {
+        ts_event: msg.hd.ts_event,
+        ts_recv: msg.ts_recv,
+        instrument_id: msg.hd.instrument_id,
+        price: msg.price,
+        size: msg.size,
+        side: map_side(msg.side),
+        flags: msg.flags.raw(),
+        sequence: msg.sequence,
+        bid_px: None,
+        ask_px: None,
+        bid_sz: None,
+        ask_sz: None,
+    }
+}
+
+fn map_mbp1(msg: &Mbp1Msg) -> MarketEvent {
+    let level = &msg.levels[0];
+    let quote = Quote {
+        bid_px: level.bid_px,
+        ask_px: level.ask_px,
+        bid_sz: level.bid_sz,
+        ask_sz: level.ask_sz,
+    };
+    if action_char(msg.action) == 'T' {
+        MarketEvent::Trade(Trade {
+            ts_event: msg.hd.ts_event,
+            ts_recv: msg.ts_recv,
+            instrument_id: msg.hd.instrument_id,
+            price: msg.price,
+            size: msg.size,
+            side: map_side(msg.side),
+            flags: msg.flags.raw(),
+            sequence: msg.sequence,
+            bid_px: Some(level.bid_px),
+            ask_px: Some(level.ask_px),
+            bid_sz: Some(level.bid_sz),
+            ask_sz: Some(level.ask_sz),
+        })
+    } else {
+        MarketEvent::Quote {
+            ts_event: msg.hd.ts_event,
+            instrument_id: msg.hd.instrument_id,
+            quote,
+        }
+    }
+}
+
+fn map_mbp10(msg: &Mbp10Msg) -> MarketEvent {
+    let top = &msg.levels[0];
+    if action_char(msg.action) == 'T' {
+        return MarketEvent::Trade(Trade {
+            ts_event: msg.hd.ts_event,
+            ts_recv: msg.ts_recv,
+            instrument_id: msg.hd.instrument_id,
+            price: msg.price,
+            size: msg.size,
+            side: map_side(msg.side),
+            flags: msg.flags.raw(),
+            sequence: msg.sequence,
+            bid_px: Some(top.bid_px),
+            ask_px: Some(top.ask_px),
+            bid_sz: Some(top.bid_sz),
+            ask_sz: Some(top.ask_sz),
+        });
+    }
+    MarketEvent::Book(BookUpdate {
+        ts_event: msg.hd.ts_event,
+        ts_recv: msg.ts_recv,
+        instrument_id: msg.hd.instrument_id,
+        action: Action::from_databento(action_char(msg.action)),
+        side: map_side(msg.side),
+        price: msg.price,
+        size: msg.size,
+        flags: msg.flags.raw(),
+        order_id: None,
+        bids: msg
+            .levels
+            .iter()
+            .filter(|l| l.bid_px != UNDEF_PRICE)
+            .map(|l| BookLevel {
+                price: l.bid_px,
+                size: l.bid_sz,
+                count: l.bid_ct,
+            })
+            .collect(),
+        asks: msg
+            .levels
+            .iter()
+            .filter(|l| l.ask_px != UNDEF_PRICE)
+            .map(|l| BookLevel {
+                price: l.ask_px,
+                size: l.ask_sz,
+                count: l.ask_ct,
+            })
+            .collect(),
+    })
+}
+
+fn map_mbo(msg: &MboMsg) -> MarketEvent {
+    if action_char(msg.action) == 'T' {
+        return MarketEvent::Trade(Trade {
+            ts_event: msg.hd.ts_event,
+            ts_recv: msg.ts_recv,
+            instrument_id: msg.hd.instrument_id,
+            price: msg.price,
+            size: msg.size,
+            side: map_side(msg.side),
+            flags: msg.flags.raw(),
+            sequence: msg.sequence,
+            bid_px: None,
+            ask_px: None,
+            bid_sz: None,
+            ask_sz: None,
+        });
+    }
+    MarketEvent::Book(BookUpdate {
+        ts_event: msg.hd.ts_event,
+        ts_recv: msg.ts_recv,
+        instrument_id: msg.hd.instrument_id,
+        action: Action::from_databento(action_char(msg.action)),
+        side: map_side(msg.side),
+        price: msg.price,
+        size: msg.size,
+        flags: msg.flags.raw(),
+        order_id: Some(msg.order_id),
+        bids: Vec::new(),
+        asks: Vec::new(),
+    })
+}
+
+fn map_definition(msg: &InstrumentDefMsg) -> Instrument {
+    let symbol = cstr(&msg.raw_symbol);
+    let asset = cstr(&msg.asset);
+    let underlying = cstr(&msg.underlying);
+    let kind = InstrumentKind::from_class(action_char(msg.instrument_class));
+    let tick = if msg.min_price_increment == UNDEF_PRICE || msg.min_price_increment <= 0 {
+        0.25
+    } else {
+        price_to_f64(msg.min_price_increment)
+    };
+    let multiplier = if msg.contract_multiplier > 0 {
+        msg.contract_multiplier as f64
+    } else if kind.is_option() {
+        50.0
+    } else {
+        1.0
+    };
+    let root = if !asset.is_empty() {
+        asset
+    } else {
+        symbol.chars().take(2).collect()
+    };
+    Instrument {
+        instrument_id: msg.hd.instrument_id,
+        symbol,
+        root,
+        kind,
+        tick_size: tick,
+        multiplier,
+        strike: if msg.strike_price == UNDEF_PRICE {
+            None
+        } else {
+            Some(price_to_f64(msg.strike_price))
+        },
+        expiration_ns: if msg.expiration == u64::MAX {
+            None
+        } else {
+            Some(msg.expiration)
+        },
+        underlying: if underlying.is_empty() {
+            None
+        } else {
+            Some(underlying)
+        },
+        underlying_id: if msg.underlying_id == 0 {
+            None
+        } else {
+            Some(msg.underlying_id)
+        },
+    }
+}
+
+fn map_stat(msg: &StatMsg) -> Option<MarketEvent> {
+    if msg.stat_type != STAT_OPEN_INTEREST {
+        return None;
+    }
+    if msg.quantity == i64::MAX {
+        return None;
+    }
+    Some(MarketEvent::OpenInterest(OpenInterest {
+        ts_event: msg.hd.ts_event,
+        instrument_id: msg.hd.instrument_id,
+        quantity: msg.quantity,
+    }))
+}
+
+fn map_side(side: c_char) -> Side {
+    Side::from_databento(action_char(side))
+}
+
+fn action_char(value: c_char) -> char {
+    value as u8 as char
+}
+
+fn cstr(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .copied()
+        .map(|c| c as u8)
+        .take_while(|b| *b != 0)
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}

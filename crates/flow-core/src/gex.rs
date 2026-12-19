@@ -1,0 +1,398 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::greeks::{gamma, implied_vol, year_fraction, PriceInputs};
+use crate::types::{Instrument, InstrumentKind, PricingModel, Quote};
+use crate::price_to_f64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DealerConvention {
+    /// Public GEX default: dealers long calls, short puts.
+    CallsPositivePutsNegative,
+    DealersShortAll,
+    DealersLongAll,
+}
+
+impl Default for DealerConvention {
+    fn default() -> Self {
+        Self::CallsPositivePutsNegative
+    }
+}
+
+impl DealerConvention {
+    pub fn sign(self, kind: InstrumentKind) -> f64 {
+        match (self, kind) {
+            (DealerConvention::CallsPositivePutsNegative, InstrumentKind::Call) => 1.0,
+            (DealerConvention::CallsPositivePutsNegative, InstrumentKind::Put) => -1.0,
+            (DealerConvention::DealersShortAll, InstrumentKind::Call | InstrumentKind::Put) => -1.0,
+            (DealerConvention::DealersLongAll, InstrumentKind::Call | InstrumentKind::Put) => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            DealerConvention::CallsPositivePutsNegative => {
+                "Assumption: dealers are long calls and short puts. Open interest does not identify the holder; this is the standard public GEX sign convention."
+            }
+            DealerConvention::DealersShortAll => {
+                "Assumption: dealers are short both calls and puts, so every contract contributes negative gamma."
+            }
+            DealerConvention::DealersLongAll => {
+                "Assumption: dealers are long both calls and puts, so every contract contributes positive gamma."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrikeGex {
+    pub strike: f64,
+    pub call_gex: f64,
+    pub put_gex: f64,
+    pub net_gex: f64,
+    pub call_oi: i64,
+    pub put_oi: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GexProfile {
+    pub model: PricingModel,
+    pub convention: DealerConvention,
+    pub assumption: String,
+    pub spot: f64,
+    pub total_net_gex: f64,
+    pub zero_gamma: Option<f64>,
+    pub call_wall: Option<f64>,
+    pub put_wall: Option<f64>,
+    pub strikes: Vec<StrikeGex>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OptionState {
+    pub def: Instrument,
+    pub quote: Option<Quote>,
+    pub last: Option<f64>,
+    pub open_interest: i64,
+    pub iv: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GexEngine {
+    pub model: PricingModel,
+    pub convention: DealerConvention,
+    pub rate: f64,
+    pub dividend: f64,
+    pub options: BTreeMap<u32, OptionState>,
+}
+
+impl GexEngine {
+    pub fn new(model: PricingModel, convention: DealerConvention) -> Self {
+        Self {
+            model,
+            convention,
+            rate: 0.04,
+            dividend: 0.015,
+            options: BTreeMap::new(),
+        }
+    }
+
+    pub fn upsert_definition(&mut self, def: Instrument) {
+        if !def.kind.is_option() {
+            return;
+        }
+        self.options
+            .entry(def.instrument_id)
+            .and_modify(|s| s.def = def.clone())
+            .or_insert(OptionState {
+                def,
+                quote: None,
+                last: None,
+                open_interest: 0,
+                iv: None,
+            });
+    }
+
+    pub fn set_quote(&mut self, instrument_id: u32, quote: Quote) {
+        if let Some(state) = self.options.get_mut(&instrument_id) {
+            state.quote = Some(quote);
+        }
+    }
+
+    pub fn set_last(&mut self, instrument_id: u32, price: f64) {
+        if let Some(state) = self.options.get_mut(&instrument_id) {
+            state.last = Some(price);
+        }
+    }
+
+    pub fn set_open_interest(&mut self, instrument_id: u32, qty: i64) {
+        if let Some(state) = self.options.get_mut(&instrument_id) {
+            state.open_interest = qty.max(0);
+        }
+    }
+
+    pub fn profile(&mut self, spot: f64, now_ns: u64) -> GexProfile {
+        let mut by_strike: BTreeMap<i64, StrikeGex> = BTreeMap::new();
+        let ids: Vec<u32> = self.options.keys().copied().collect();
+        for id in ids {
+            let Some(state) = self.options.get(&id).cloned() else {
+                continue;
+            };
+            let Some(strike) = state.def.strike else {
+                continue;
+            };
+            let Some(exp) = state.def.expiration_ns else {
+                continue;
+            };
+            let t = year_fraction(now_ns, exp);
+            if t <= 0.0 || state.open_interest <= 0 || spot <= 0.0 {
+                continue;
+            }
+            let mark = mark_price(&state);
+            let mut iv = state.iv.unwrap_or(0.20);
+            if let Some(px) = mark {
+                let inp = PriceInputs {
+                    spot_or_future: spot,
+                    strike,
+                    rate: self.rate,
+                    dividend: self.dividend,
+                    vol: iv,
+                    time_years: t,
+                    is_call: state.def.kind == InstrumentKind::Call,
+                    model: self.model,
+                };
+                if let Some(solved) = implied_vol(px, inp) {
+                    iv = solved;
+                }
+            }
+            if let Some(s) = self.options.get_mut(&id) {
+                s.iv = Some(iv);
+            }
+            let g = gamma(PriceInputs {
+                spot_or_future: spot,
+                strike,
+                rate: self.rate,
+                dividend: self.dividend,
+                vol: iv,
+                time_years: t,
+                is_call: state.def.kind == InstrumentKind::Call,
+                model: self.model,
+            });
+            let dollar = g * state.open_interest as f64 * state.def.multiplier * spot * spot * 0.01;
+            let signed = dollar * self.convention.sign(state.def.kind);
+            let key = (strike * 100.0).round() as i64;
+            let row = by_strike.entry(key).or_insert(StrikeGex {
+                strike,
+                call_gex: 0.0,
+                put_gex: 0.0,
+                net_gex: 0.0,
+                call_oi: 0,
+                put_oi: 0,
+            });
+            match state.def.kind {
+                InstrumentKind::Call => {
+                    row.call_gex += signed;
+                    row.call_oi += state.open_interest;
+                }
+                InstrumentKind::Put => {
+                    row.put_gex += signed;
+                    row.put_oi += state.open_interest;
+                }
+                _ => {}
+            }
+            row.net_gex = row.call_gex + row.put_gex;
+        }
+
+        let strikes: Vec<StrikeGex> = by_strike.into_values().collect();
+        let total_net_gex: f64 = strikes.iter().map(|s| s.net_gex).sum();
+        let call_wall = strikes
+            .iter()
+            .filter(|s| s.strike + 1e-9 >= spot)
+            .max_by(|a, b| a.call_gex.abs().partial_cmp(&b.call_gex.abs()).unwrap())
+            .map(|s| s.strike);
+        let put_wall = strikes
+            .iter()
+            .filter(|s| s.strike <= spot + 1e-9)
+            .max_by(|a, b| a.put_gex.abs().partial_cmp(&b.put_gex.abs()).unwrap())
+            .map(|s| s.strike);
+        let zero_gamma = self.zero_gamma(spot, now_ns);
+
+        GexProfile {
+            model: self.model,
+            convention: self.convention,
+            assumption: self.convention.note().to_string(),
+            spot,
+            total_net_gex,
+            zero_gamma,
+            call_wall,
+            put_wall,
+            strikes,
+        }
+    }
+
+    fn zero_gamma(&self, spot: f64, now_ns: u64) -> Option<f64> {
+        if spot <= 0.0 || self.options.is_empty() {
+            return None;
+        }
+        let lo = spot * 0.90;
+        let hi = spot * 1.10;
+        let steps = 80;
+        let mut prev_s = lo;
+        let mut prev_g = self.net_at(lo, now_ns);
+        let mut best: Option<(f64, f64)> = None;
+        for i in 1..=steps {
+            let s = lo + (hi - lo) * (i as f64) / (steps as f64);
+            let g = self.net_at(s, now_ns);
+            if prev_g == 0.0 {
+                return Some(prev_s);
+            }
+            if prev_g.signum() != g.signum() && g != 0.0 {
+                let root = bisect_root(prev_s, s, prev_g, |x| self.net_at(x, now_ns));
+                let dist = (root - spot).abs();
+                if best.map(|(d, _)| dist < d).unwrap_or(true) {
+                    best = Some((dist, root));
+                }
+            }
+            prev_s = s;
+            prev_g = g;
+        }
+        best.map(|(_, r)| r)
+    }
+
+    fn net_at(&self, spot: f64, now_ns: u64) -> f64 {
+        let mut net = 0.0;
+        for state in self.options.values() {
+            let Some(strike) = state.def.strike else {
+                continue;
+            };
+            let Some(exp) = state.def.expiration_ns else {
+                continue;
+            };
+            let t = year_fraction(now_ns, exp);
+            if t <= 0.0 || state.open_interest <= 0 {
+                continue;
+            }
+            let iv = state.iv.unwrap_or(0.20);
+            let g = gamma(PriceInputs {
+                spot_or_future: spot,
+                strike,
+                rate: self.rate,
+                dividend: self.dividend,
+                vol: iv,
+                time_years: t,
+                is_call: state.def.kind == InstrumentKind::Call,
+                model: self.model,
+            });
+            let dollar = g * state.open_interest as f64 * state.def.multiplier * spot * spot * 0.01;
+            net += dollar * self.convention.sign(state.def.kind);
+        }
+        net
+    }
+}
+
+fn mark_price(state: &OptionState) -> Option<f64> {
+    if let Some(q) = &state.quote {
+        if let Some(mid) = q.mid() {
+            if mid > 0.0 {
+                return Some(mid);
+            }
+        }
+    }
+    state.last.filter(|p| *p > 0.0)
+}
+
+fn bisect_root(mut lo: f64, mut hi: f64, mut f_lo: f64, f: impl Fn(f64) -> f64) -> f64 {
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        let f_mid = f(mid);
+        if f_mid.abs() < 1e-6 {
+            return mid;
+        }
+        if f_lo.signum() == f_mid.signum() {
+            lo = mid;
+            f_lo = f_mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[allow(dead_code)]
+fn _px(raw: i64) -> f64 {
+    price_to_f64(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::f64_to_price;
+    use crate::greeks::{price, PriceInputs};
+    use crate::types::Quote;
+
+    fn opt(id: u32, kind: InstrumentKind, strike: f64, exp: u64) -> Instrument {
+        Instrument {
+            instrument_id: id,
+            symbol: format!("T{id}"),
+            root: "ES".into(),
+            kind,
+            tick_size: 0.05,
+            multiplier: 50.0,
+            strike: Some(strike),
+            expiration_ns: Some(exp),
+            underlying: Some("ESZ6".into()),
+            underlying_id: Some(1),
+        }
+    }
+
+    #[test]
+    fn net_gex_walls_and_flip_under_default_convention() {
+        let now = 1_700_000_000_000_000_000;
+        let exp = now + 30 * 86_400_000_000_000;
+        let mut gex = GexEngine::new(PricingModel::Black76, DealerConvention::CallsPositivePutsNegative);
+        // Heavy call OI above spot, heavy put OI below spot.
+        for (id, kind, strike, oi) in [
+            (1, InstrumentKind::Call, 105.0, 8_000),
+            (2, InstrumentKind::Call, 110.0, 2_000),
+            (3, InstrumentKind::Put, 95.0, 9_000),
+            (4, InstrumentKind::Put, 90.0, 1_000),
+            (5, InstrumentKind::Call, 100.0, 1_500),
+            (6, InstrumentKind::Put, 100.0, 1_500),
+        ] {
+            gex.upsert_definition(opt(id, kind, strike, exp));
+            let inp = PriceInputs {
+                spot_or_future: 100.0,
+                strike,
+                rate: 0.04,
+                dividend: 0.0,
+                vol: 0.20,
+                time_years: year_fraction(now, exp),
+                is_call: kind == InstrumentKind::Call,
+                model: PricingModel::Black76,
+            };
+            let px = price(inp);
+            gex.set_quote(
+                id,
+                Quote {
+                    bid_px: f64_to_price(px * 0.99),
+                    ask_px: f64_to_price(px * 1.01),
+                    bid_sz: 10,
+                    ask_sz: 10,
+                },
+            );
+            gex.set_open_interest(id, oi);
+        }
+        let profile = gex.profile(100.0, now);
+        assert!(!profile.strikes.is_empty());
+        assert_eq!(profile.call_wall, Some(105.0));
+        assert_eq!(profile.put_wall, Some(95.0));
+        assert!(profile.assumption.contains("long calls"));
+        // Call-heavy book above and put-heavy book below should produce a finite profile.
+        assert!(profile.total_net_gex.is_finite());
+        if let Some(flip) = profile.zero_gamma {
+            assert!(flip > 90.0 && flip < 110.0);
+        }
+    }
+}

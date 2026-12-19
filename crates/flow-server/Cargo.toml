@@ -1,0 +1,31 @@
+[package]
+name = "flow-server"
+description = "Flowline CLI and analytics server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "flowline"
+path = "src/main.rs"
+
+[dependencies]
+flow-core = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+tower = "0.5"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures-util = "0.3"
+databento = "0.65.1"
+time = { version = "0.3", features = ["macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
