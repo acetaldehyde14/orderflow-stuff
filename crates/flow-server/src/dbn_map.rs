@@ -180,15 +180,28 @@ fn map_definition(msg: &InstrumentDefMsg) -> Instrument {
     let multiplier = if msg.contract_multiplier > 0 {
         msg.contract_multiplier as f64
     } else if kind.is_option() {
-        50.0
+        if flow_core::roots::parent_future_root(&asset)
+            .or_else(|| flow_core::roots::parent_future_root(&underlying))
+            .or_else(|| flow_core::roots::parent_future_root(&symbol))
+            == Some("NQ")
+        {
+            20.0
+        } else {
+            50.0
+        }
     } else {
         1.0
     };
-    let root = if !asset.is_empty() {
+    let raw_root = if !asset.is_empty() {
         asset
     } else {
         symbol.chars().take(2).collect()
     };
+    let root = flow_core::roots::parent_future_root(&raw_root)
+        .or_else(|| flow_core::roots::parent_future_root(&underlying))
+        .or_else(|| flow_core::roots::parent_future_root(&symbol))
+        .map(str::to_string)
+        .unwrap_or(raw_root);
     Instrument {
         instrument_id: msg.hd.instrument_id,
         symbol,

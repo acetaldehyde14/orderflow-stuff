@@ -160,9 +160,12 @@ impl GexEngine {
                     .def
                     .underlying
                     .as_deref()
-                    .map(|u| u.starts_with(root))
+                    .map(|u| crate::roots::matches_parent_root(u, root) || u.starts_with(root))
                     .unwrap_or(false);
-                if state.def.root != root && !underlying_ok {
+                let root_ok = crate::roots::matches_parent_root(&state.def.root, root)
+                    || crate::roots::matches_parent_root(&state.def.symbol, root)
+                    || state.def.root == root;
+                if !root_ok && !underlying_ok {
                     continue;
                 }
             }

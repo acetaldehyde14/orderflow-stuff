@@ -18,6 +18,10 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::history::{
+    clamp_candles, globex_history_window, lookback_start_ns, Lookback, DEFAULT_VISIBLE_BARS,
+    MAX_CANDLES,
+};
 use crate::ingest::{
     api_key_present, fetch_historical_bundle, load_dbn_files, load_sample, simulated_live_batch,
     LiveFeed,
@@ -39,6 +43,9 @@ struct Runtime {
     nq_px: f64,
     sample_events: Vec<MarketEvent>,
     note: String,
+    lookback: Lookback,
+    loaded_lookback: Lookback,
+    loading: bool,
 }
 
 #[derive(Serialize)]
@@ -49,12 +56,23 @@ struct Status {
     note: String,
     symbols: Vec<String>,
     last_ts: u64,
+    range: String,
+    loading: bool,
+    candle_limit: usize,
 }
 
 #[derive(Deserialize)]
 struct SnapshotQuery {
     symbol: Option<String>,
     candles: Option<usize>,
+    range: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    symbol: Option<String>,
+    candles: Option<usize>,
+    range: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -63,8 +81,13 @@ struct ModeBody {
     symbol: Option<String>,
 }
 
-pub async fn serve(addr: SocketAddr, dbn: Vec<PathBuf>, force_sample: bool) -> Result<()> {
-    let runtime = bootstrap(dbn, force_sample).await?;
+pub async fn serve(
+    addr: SocketAddr,
+    dbn: Vec<PathBuf>,
+    force_sample: bool,
+    lookback: Lookback,
+) -> Result<()> {
+    let runtime = bootstrap(dbn, force_sample, lookback).await?;
     let (tx, _) = broadcast::channel(64);
     let state = AppState {
         inner: Arc::new(RwLock::new(runtime)),
@@ -79,6 +102,7 @@ pub async fn serve(addr: SocketAddr, dbn: Vec<PathBuf>, force_sample: bool) -> R
         .route("/api/health", get(health))
         .route("/api/status", get(status))
         .route("/api/snapshot", get(snapshot))
+        .route("/api/history", get(history))
         .route("/api/mode", post(set_mode))
         .route("/api/ws", get(ws_handler))
         .route_service("/", ServeFile::new(index))
@@ -92,7 +116,7 @@ pub async fn serve(addr: SocketAddr, dbn: Vec<PathBuf>, force_sample: bool) -> R
     Ok(())
 }
 
-async fn bootstrap(dbn: Vec<PathBuf>, force_sample: bool) -> Result<Runtime> {
+async fn bootstrap(dbn: Vec<PathBuf>, force_sample: bool, lookback: Lookback) -> Result<Runtime> {
     let mut engine = AnalyticsEngine::new(EngineConfig::default());
     let (source, note, events) = if !dbn.is_empty() {
         let events = load_dbn_files(&dbn)?;
@@ -102,10 +126,13 @@ async fn bootstrap(dbn: Vec<PathBuf>, force_sample: bool) -> Result<Runtime> {
             events,
         )
     } else if !force_sample && api_key_present() {
-        match load_databento_history().await {
+        match load_databento_history(lookback).await {
             Ok(events) if !events.is_empty() => (
                 "databento".to_string(),
-                "Loaded recent GLBX.MDP3 history from Databento.".to_string(),
+                format!(
+                    "Loaded {} of GLBX.MDP3 history from Databento.",
+                    lookback.label()
+                ),
                 events,
             ),
             Ok(_) => {
@@ -152,12 +179,14 @@ async fn bootstrap(dbn: Vec<PathBuf>, force_sample: bool) -> Result<Runtime> {
         nq_px,
         sample_events: events,
         note,
+        lookback,
+        loaded_lookback: lookback,
+        loading: false,
     })
 }
 
-async fn load_databento_history() -> Result<Vec<MarketEvent>> {
-    let end = OffsetDateTime::now_utc() - time::Duration::hours(30);
-    let start = end - time::Duration::hours(6);
+async fn load_databento_history(lookback: Lookback) -> Result<Vec<MarketEvent>> {
+    let (start, end) = globex_history_window(OffsetDateTime::now_utc(), lookback);
     fetch_historical_bundle(
         "GLBX.MDP3",
         &["ES".into(), "NQ".into()],
@@ -165,6 +194,28 @@ async fn load_databento_history() -> Result<Vec<MarketEvent>> {
         end,
     )
     .await
+}
+
+fn snapshot_for(rt: &mut Runtime, symbol: &str, candles: usize) -> Option<Snapshot> {
+    let mut snap = rt.engine.snapshot(symbol, MAX_CANDLES)?;
+    if rt.mode == "historical" {
+        let last = snap
+            .candles
+            .last()
+            .map(|c| c.start_ns)
+            .unwrap_or(snap.last_ts);
+        let start_ns = lookback_start_ns(last, rt.lookback);
+        snap.candles.retain(|c| c.start_ns >= start_ns);
+        snap.sweeps.retain(|e| e.ts_event >= start_ns);
+        snap.absorptions.retain(|e| e.ts_event >= start_ns);
+        snap.sweep_absorptions.retain(|e| e.ts_event >= start_ns);
+        snap.big_trades.retain(|e| e.ts_event >= start_ns);
+        snap.options_flow.retain(|p| p.ts_event >= start_ns);
+    }
+    if snap.candles.len() > candles {
+        snap.candles = snap.candles.split_off(snap.candles.len() - candles);
+    }
+    Some(snap)
 }
 
 fn spawn_live_loop(state: AppState) {
@@ -182,7 +233,12 @@ fn spawn_live_loop(state: AppState) {
                 if databento.is_none() {
                     match LiveFeed::connect(
                         "GLBX.MDP3",
-                        &["ES.FUT".into(), "NQ.FUT".into(), "ES.OPT".into()],
+                        &[
+                            "ES.FUT".into(),
+                            "NQ.FUT".into(),
+                            "ES.OPT".into(),
+                            "NQ.OPT".into(),
+                        ],
                         &[
                             databento::dbn::Schema::Tbbo,
                             databento::dbn::Schema::Mbp10,
@@ -255,7 +311,8 @@ fn refresh_prices(rt: &mut Runtime) {
 async fn broadcast_snapshot(state: &AppState) {
     let payload = {
         let mut rt = state.inner.write().await;
-        let snap = rt.engine.snapshot("ES", 800);
+        let limit = rt.lookback.candle_limit();
+        let snap = snapshot_for(&mut rt, "ES", limit);
         serde_json::json!({
             "type": "snapshot",
             "mode": rt.mode,
@@ -281,18 +338,32 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         note: rt.note.clone(),
         symbols: rt.engine.roots(),
         last_ts: rt.engine.last_ts(),
+        range: rt.lookback.label(),
+        loading: rt.loading,
+        candle_limit: rt.lookback.candle_limit(),
     })
 }
 
 async fn snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQuery>) -> impl IntoResponse {
     let symbol = q.symbol.unwrap_or_else(|| "ES".into());
-    let candles = q.candles.unwrap_or(180).clamp(20, 800);
+    if let Some(range) = q.range.as_deref().and_then(Lookback::parse) {
+        if let Err(err) = ensure_lookback(&state, range).await {
+            tracing::warn!("history range expand failed: {err:#}");
+        }
+    }
     let mut rt = state.inner.write().await;
-    match rt.engine.snapshot(&symbol, candles) {
+    if let Some(range) = q.range.as_deref().and_then(Lookback::parse) {
+        rt.lookback = range;
+    }
+    let candles = clamp_candles(q.candles, rt.lookback);
+    match snapshot_for(&mut rt, &symbol, candles) {
         Some(snap) => Json(serde_json::json!({
             "mode": rt.mode,
             "source": rt.source,
             "note": rt.note,
+            "range": rt.lookback.label(),
+            "loading": rt.loading,
+            "visible_bars": DEFAULT_VISIBLE_BARS,
             "snapshot": snap,
         }))
         .into_response(),
@@ -340,13 +411,92 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
     }
     let symbol = body.symbol.unwrap_or_else(|| "ES".into());
     let mut rt = state.inner.write().await;
-    let snap = rt.engine.snapshot(&symbol, 800);
+    let limit = rt.lookback.candle_limit();
+    let snap = snapshot_for(&mut rt, &symbol, limit);
     Json(serde_json::json!({
         "mode": rt.mode,
         "source": rt.source,
         "note": rt.note,
+        "range": rt.lookback.label(),
         "snapshot": snap,
     }))
+}
+
+async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
+    let lookback = q
+        .range
+        .as_deref()
+        .and_then(Lookback::parse)
+        .unwrap_or(Lookback::default_serve());
+    if let Err(err) = ensure_lookback(&state, lookback).await {
+        return (
+            axum::http::StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": format!("history load failed: {err:#}")})),
+        )
+            .into_response();
+    }
+    let symbol = q.symbol.unwrap_or_else(|| "ES".into());
+    let mut rt = state.inner.write().await;
+    rt.lookback = lookback;
+    let candles = clamp_candles(q.candles, rt.lookback);
+    match snapshot_for(&mut rt, &symbol, candles) {
+        Some(snap) => Json(serde_json::json!({
+            "mode": rt.mode,
+            "source": rt.source,
+            "note": rt.note,
+            "range": rt.lookback.label(),
+            "loading": rt.loading,
+            "visible_bars": DEFAULT_VISIBLE_BARS,
+            "snapshot": snap,
+        }))
+        .into_response(),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("unknown symbol {symbol}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn ensure_lookback(state: &AppState, lookback: Lookback) -> Result<()> {
+    let lookback = lookback.clamp();
+    let (source, loaded) = {
+        let rt = state.inner.read().await;
+        (rt.source.clone(), rt.loaded_lookback)
+    };
+    if source != "databento" || lookback.hours <= loaded.hours {
+        let mut rt = state.inner.write().await;
+        rt.lookback = lookback;
+        return Ok(());
+    }
+    {
+        let mut rt = state.inner.write().await;
+        rt.loading = true;
+        rt.note = format!("Loading {} of GLBX.MDP3 history from Databento…", lookback.label());
+    }
+    let fetched = load_databento_history(lookback).await;
+    let mut rt = state.inner.write().await;
+    rt.loading = false;
+    match fetched {
+        Ok(events) if !events.is_empty() => {
+            rt.engine = AnalyticsEngine::new(EngineConfig::default());
+            rt.engine.on_events(&events);
+            rt.sample_events = events;
+            rt.loaded_lookback = lookback;
+            rt.lookback = lookback;
+            rt.note = format!("Loaded {} of GLBX.MDP3 history from Databento.", lookback.label());
+            refresh_prices(&mut rt);
+            Ok(())
+        }
+        Ok(_) => {
+            rt.note = "Databento returned no rows for the requested range.".into();
+            Ok(())
+        }
+        Err(err) => {
+            rt.note = format!("Databento history fetch failed ({err}).");
+            Err(err)
+        }
+    }
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -393,7 +543,8 @@ async fn client_ws(socket: WebSocket, state: AppState) {
 
 async fn current_payload(state: &AppState, symbol: &str) -> Result<String> {
     let mut rt = state.inner.write().await;
-    let snap = rt.engine.snapshot(symbol, 800);
+    let limit = rt.lookback.candle_limit();
+    let snap = snapshot_for(&mut rt, symbol, limit);
     Ok(serde_json::json!({
         "type": "snapshot",
         "mode": rt.mode,
@@ -411,20 +562,27 @@ pub async fn run_historical(
     start: Option<String>,
     end: Option<String>,
     sample: bool,
+    lookback: Lookback,
 ) -> Result<()> {
     let mut engine = AnalyticsEngine::new(EngineConfig::default());
     let events = if !dbn.is_empty() {
         load_dbn_files(&dbn)?
     } else if !sample && api_key_present() {
-        let end_ts = parse_time(end.as_deref())?.unwrap_or_else(OffsetDateTime::now_utc);
-        let start_ts = parse_time(start.as_deref())?.unwrap_or(end_ts - time::Duration::hours(2));
+        let end_raw = parse_time(end.as_deref())?.unwrap_or_else(OffsetDateTime::now_utc);
+        let end_ts = if end.is_some() {
+            end_raw
+        } else {
+            crate::history::snap_globex_end(end_raw)
+        };
+        let start_ts = parse_time(start.as_deref())?
+            .unwrap_or(end_ts - time::Duration::hours(i64::from(lookback.clamp().hours)));
         fetch_historical_bundle(&dataset, &[symbol.clone(), "NQ".into()], start_ts, end_ts).await?
     } else {
         load_sample().events
     };
     engine.on_events(&events);
     let snap = engine
-        .snapshot(&symbol, 40)
+        .snapshot(&symbol, lookback.candle_limit())
         .with_context(|| format!("no analytics for {symbol}"))?;
     println!("{}", serde_json::to_string_pretty(&summary(&snap))?);
     Ok(())

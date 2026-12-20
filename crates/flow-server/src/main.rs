@@ -1,4 +1,5 @@
 mod dbn_map;
+mod history;
 mod ingest;
 mod server;
 
@@ -30,6 +31,12 @@ enum Command {
         /// Force sample data even when DATABENTO_API_KEY is set.
         #[arg(long)]
         sample: bool,
+        /// Historical lookback in days, up to 7. Default 1.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Historical lookback in hours, up to 168. Overrides --days when set.
+        #[arg(long)]
+        hours: Option<u32>,
     },
     /// Load historical data, print a JSON snapshot, and exit.
     Historical {
@@ -45,6 +52,12 @@ enum Command {
         end: Option<String>,
         #[arg(long)]
         sample: bool,
+        /// Historical lookback in days, up to 7.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Historical lookback in hours, up to 168. Overrides --days when set.
+        #[arg(long)]
+        hours: Option<u32>,
     },
     /// Stream live or simulated ticks to stdout.
     Live {
@@ -71,9 +84,11 @@ async fn main() -> Result<()> {
             port,
             dbn,
             sample,
+            days,
+            hours,
         } => {
             let addr: SocketAddr = format!("{host}:{port}").parse()?;
-            server::serve(addr, dbn, sample).await
+            server::serve(addr, dbn, sample, history::lookback_from_flags(days, hours)).await
         }
         Command::Historical {
             symbol,
@@ -82,7 +97,20 @@ async fn main() -> Result<()> {
             start,
             end,
             sample,
-        } => server::run_historical(symbol, dbn, dataset, start, end, sample).await,
+            days,
+            hours,
+        } => {
+            server::run_historical(
+                symbol,
+                dbn,
+                dataset,
+                start,
+                end,
+                sample,
+                history::lookback_from_flags(days, hours),
+            )
+            .await
+        }
         Command::Live {
             symbol,
             dataset,

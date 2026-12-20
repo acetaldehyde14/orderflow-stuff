@@ -10,6 +10,7 @@ pub mod gex;
 pub mod greeks;
 pub mod options_flow;
 pub mod profile;
+pub mod roots;
 pub mod sample;
 pub mod sweeps;
 pub mod tpo;
