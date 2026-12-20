@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=4" />
+  <link rel="stylesheet" href="/styles.css?v=6" />
 </head>
 <body>
   <header class="topbar">
@@ -51,10 +51,17 @@
     <section class="panel chart-panel">
       <div class="panel-head">
         <h2>15-second candles</h2>
+        <div class="chart-tools" role="group" aria-label="Chart navigation">
+          <button id="zoom-in" type="button" title="Zoom in">+</button>
+          <button id="zoom-out" type="button" title="Zoom out">−</button>
+          <button id="zoom-reset" type="button" title="Reset zoom and price scale">Reset</button>
+          <button id="zoom-follow" type="button" class="hidden" title="Jump to latest candles">Follow</button>
+        </div>
         <span id="candle-meta"></span>
       </div>
+      <div id="chart-ohlc" class="chart-ohlc">Hover a candle for OHLCV</div>
       <div class="chart-wrap">
-        <canvas id="chart" width="1100" height="460"></canvas>
+        <canvas id="chart" width="1100" height="500"></canvas>
         <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip"></div>
       </div>
       <div class="legend" id="chart-legend">
@@ -129,6 +136,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=4"></script>
+  <script src="/app.js?v=6"></script>
 </body>
 </html>

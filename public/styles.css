@@ -57,10 +57,23 @@ select, .mode-switch button, .tab {
 .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .panel-head h2, h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .panel-head span, .note { color: var(--muted); }
+.chart-tools { display: flex; gap: 4px; align-items: center; }
+.chart-tools button {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+  min-width: 32px; padding: 4px 8px; cursor: pointer;
+}
+.chart-tools button:hover { border-color: #3a4d66; }
+.chart-tools button.hidden { display: none; }
+.chart-ohlc {
+  min-height: 18px; margin: -2px 0 8px; color: var(--muted);
+  font-variant-numeric: tabular-nums; font-size: 12px;
+}
+.chart-ohlc b { color: var(--text); font-weight: 600; }
 canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
-#chart, #vp { height: 460px; }
+#chart { height: 500px; cursor: crosshair; touch-action: none; }
+#vp { height: 460px; }
 #gex { height: 280px; }
-.chart-wrap { position: relative; }
+.chart-wrap { position: relative; user-select: none; }
 .chart-tooltip {
   position: absolute; z-index: 3; pointer-events: none; max-width: 280px;
   background: #101820; border: 1px solid #3a4d66; border-radius: 8px;
@@ -120,5 +133,6 @@ canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
   .topbar { position: static; padding: 8px 10px; gap: 8px; }
   .brand small { display: none; }
   .stats { width: 100%; justify-content: space-between; }
-  #chart, #vp { height: 320px; }
+  #chart { height: 360px; }
+  #vp { height: 320px; }
 }
