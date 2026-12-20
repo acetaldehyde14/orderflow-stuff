@@ -81,6 +81,28 @@ pub async fn fetch_historical(
 /// Databento definition snapshots are published at UTC midnight Monday–Friday.
 /// A historical window that starts later in the day misses those records, and
 /// trades for unknown instruments are dropped.
+fn day_chunks(start: OffsetDateTime, end: OffsetDateTime) -> Vec<(OffsetDateTime, OffsetDateTime)> {
+    let mut chunks = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let next_midnight = (cursor.date().next_day().unwrap_or(cursor.date()))
+            .midnight()
+            .assume_utc();
+        let chunk_end = next_midnight.min(end);
+        if chunk_end > cursor {
+            chunks.push((cursor, chunk_end));
+        }
+        cursor = chunk_end;
+        if chunks.len() > 16 {
+            break;
+        }
+    }
+    if chunks.is_empty() {
+        chunks.push((start, end));
+    }
+    chunks
+}
+
 pub fn definition_fetch_start(start: OffsetDateTime) -> OffsetDateTime {
     let mut date = start.date();
     while matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday) {
@@ -99,23 +121,21 @@ pub async fn fetch_historical_bundle(
     let opt_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.OPT")).collect();
     let def_start = definition_fetch_start(start);
     let mut events = Vec::new();
-    for schema in [Schema::Definition, Schema::Tbbo, Schema::Mbp10, Schema::Statistics] {
-        let schema_start = if schema == Schema::Definition {
-            def_start
-        } else {
-            start
-        };
-        events.extend(fetch_historical(dataset, &fut_symbols, schema_start, end, schema).await?);
+    events.extend(fetch_historical(dataset, &fut_symbols, def_start, end, Schema::Definition).await?);
+    match fetch_historical(dataset, &opt_symbols, def_start, end, Schema::Definition).await {
+        Ok(mut chunk) => events.append(&mut chunk),
+        Err(err) => tracing::warn!("options definition fetch skipped: {err:#}"),
     }
-    for schema in [Schema::Definition, Schema::Tbbo, Schema::Statistics] {
-        let schema_start = if schema == Schema::Definition {
-            def_start
-        } else {
-            start
-        };
-        match fetch_historical(dataset, &opt_symbols, schema_start, end, schema).await {
-            Ok(mut chunk) => events.append(&mut chunk),
-            Err(err) => tracing::warn!("options historical fetch skipped: {err:#}"),
+    for (chunk_start, chunk_end) in day_chunks(start, end) {
+        tracing::info!("fetching GLBX history {chunk_start} .. {chunk_end}");
+        for schema in [Schema::Tbbo, Schema::Mbp10, Schema::Statistics] {
+            events.extend(fetch_historical(dataset, &fut_symbols, chunk_start, chunk_end, schema).await?);
+        }
+        for schema in [Schema::Tbbo, Schema::Statistics] {
+            match fetch_historical(dataset, &opt_symbols, chunk_start, chunk_end, schema).await {
+                Ok(mut chunk) => events.append(&mut chunk),
+                Err(err) => tracing::warn!("options historical fetch skipped: {err:#}"),
+            }
         }
     }
     events.sort_by_key(|e| match e {

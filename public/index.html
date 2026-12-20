@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=6" />
+  <link rel="stylesheet" href="/styles.css?v=7" />
 </head>
 <body>
   <header class="topbar">
@@ -26,6 +26,12 @@
       <div class="mode-switch" role="group" aria-label="Mode">
         <button id="mode-hist" class="active" type="button">Historical</button>
         <button id="mode-live" type="button">Live</button>
+      </div>
+      <div class="mode-switch range-switch" role="group" aria-label="Lookback range">
+        <button id="range-6h" type="button" data-range="6h">6H</button>
+        <button id="range-1d" class="active" type="button" data-range="1d">1D</button>
+        <button id="range-3d" type="button" data-range="3d">3D</button>
+        <button id="range-7d" type="button" data-range="7d">7D</button>
       </div>
       <div class="layer-toggles" role="group" aria-label="Chart layers">
         <label class="toggle"><input id="show-footprint" type="checkbox" checked /> Footprint</label>
@@ -55,6 +61,9 @@
           <button id="zoom-in" type="button" title="Zoom in">+</button>
           <button id="zoom-out" type="button" title="Zoom out">−</button>
           <button id="zoom-reset" type="button" title="Reset zoom and price scale">Reset</button>
+          <button id="zoom-autoy" class="active" type="button" title="Auto-fit the price scale">Auto Y</button>
+          <button id="pan-up" type="button" title="Scroll price up">↑</button>
+          <button id="pan-down" type="button" title="Scroll price down">↓</button>
           <button id="zoom-follow" type="button" class="hidden" title="Jump to latest candles">Follow</button>
         </div>
         <span id="candle-meta"></span>
@@ -136,6 +145,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=6"></script>
+  <script src="/app.js?v=7"></script>
 </body>
 </html>

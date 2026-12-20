@@ -70,7 +70,34 @@ pub fn generate_sample() -> SampleTape {
         let last = i + 1 == sessions.len();
         es.session(*day, last, &mut events);
         nq.session(*day, last, &mut events);
-        emit_options_day(*day, es.last_px, last, &mut events);
+        emit_options_day(
+            *day,
+            OptionChain {
+                future_id: ES_ID,
+                future_symbol: "ESZ6",
+                root: "ES",
+                multiplier: 50.0,
+                strike_step: 25.0,
+                id_base: 10_000,
+            },
+            es.last_px,
+            last,
+            &mut events,
+        );
+        emit_options_day(
+            *day,
+            OptionChain {
+                future_id: NQ_ID,
+                future_symbol: "NQZ6",
+                root: "NQ",
+                multiplier: 20.0,
+                strike_step: 50.0,
+                id_base: 200_000,
+            },
+            nq.last_px,
+            last,
+            &mut events,
+        );
     }
 
     events.sort_by_key(|e| event_sort_key(e));
@@ -95,7 +122,34 @@ pub fn live_tick(seq: u64, ts_event: u64, es_px: f64, nq_px: f64) -> Vec<MarketE
         &mut rng,
     ));
     if seq % 8 == 0 {
-        out.extend(one_live_option(ts_event + 80_000, es_px, seq, &mut rng));
+        out.extend(one_live_option(
+            ts_event + 80_000,
+            es_px,
+            seq,
+            &mut rng,
+            OptionChain {
+                future_id: ES_ID,
+                future_symbol: "ESZ6",
+                root: "ES",
+                multiplier: 50.0,
+                strike_step: 25.0,
+                id_base: 10_000,
+            },
+        ));
+        out.extend(one_live_option(
+            ts_event + 90_000,
+            nq_px,
+            seq,
+            &mut rng,
+            OptionChain {
+                future_id: NQ_ID,
+                future_symbol: "NQZ6",
+                root: "NQ",
+                multiplier: 20.0,
+                strike_step: 50.0,
+                id_base: 200_000,
+            },
+        ));
     }
     out
 }
@@ -279,29 +333,46 @@ impl FutureSim {
     }
 }
 
-fn emit_options_day(day: (i32, u32, u32), spot: f64, dense: bool, out: &mut Vec<MarketEvent>) {
+#[derive(Clone, Copy)]
+struct OptionChain {
+    future_id: u32,
+    future_symbol: &'static str,
+    root: &'static str,
+    multiplier: f64,
+    strike_step: f64,
+    id_base: u32,
+}
+
+fn emit_options_day(
+    day: (i32, u32, u32),
+    chain: OptionChain,
+    spot: f64,
+    dense: bool,
+    out: &mut Vec<MarketEvent>,
+) {
     let exp = option_expiry(day);
-    let strikes = option_strikes(spot);
+    let strikes = option_strikes(spot, chain.strike_step);
     let open = rth_open(day);
     // Definitions cover a fixed ladder so later sessions still join after spot drifts.
     for (i, strike) in strikes.iter().enumerate() {
         for (j, kind) in [InstrumentKind::Call, InstrumentKind::Put].iter().enumerate() {
-            let id = option_id(*strike, *kind);
+            let id = option_id(*strike, *kind, chain.id_base);
             out.push(MarketEvent::Definition(Instrument {
                 instrument_id: id,
                 symbol: format!(
-                    "ESZ6 {}{:.0}",
+                    "{} {}{:.0}",
+                    chain.future_symbol,
                     if *kind == InstrumentKind::Call { "C" } else { "P" },
                     strike
                 ),
-                root: "ES".into(),
+                root: chain.root.into(),
                 kind: *kind,
                 tick_size: 0.05,
-                multiplier: 50.0,
+                multiplier: chain.multiplier,
                 strike: Some(*strike),
                 expiration_ns: Some(exp),
-                underlying: Some("ESZ6".into()),
-                underlying_id: Some(ES_ID),
+                underlying: Some(chain.future_symbol.into()),
+                underlying_id: Some(chain.future_id),
             }));
             let oi = 800 + ((i * 137 + j * 91) % 4200) as i64 + if (*strike - spot).abs() < 15.0 { 2500 } else { 0 };
             out.push(MarketEvent::OpenInterest(OpenInterest {
@@ -319,7 +390,7 @@ fn emit_options_day(day: (i32, u32, u32), spot: f64, dense: bool, out: &mut Vec<
     while ts < close {
         for strike in &strikes {
             for kind in [InstrumentKind::Call, InstrumentKind::Put] {
-                let id = option_id(*strike, kind);
+                let id = option_id(*strike, kind, chain.id_base);
                 let t = year_fraction(ts, exp).max(1.0 / 365.25);
                 let inp = PriceInputs {
                     spot_or_future: spot,
@@ -345,7 +416,7 @@ fn emit_options_day(day: (i32, u32, u32), spot: f64, dense: bool, out: &mut Vec<
                     },
                 });
                 // A few classified prints on the dense last session.
-                if dense && n % 3 == 0 && (*strike - spot).abs() <= 25.0 {
+                if dense && n % 3 == 0 && (*strike - spot).abs() <= chain.strike_step {
                     let buy = n % 2 == 0;
                     let px = if buy { ask } else { bid };
                     let size = if n % 11 == 0 { 60 } else { 4 + (n % 7) as u32 };
@@ -374,11 +445,11 @@ fn emit_options_day(day: (i32, u32, u32), spot: f64, dense: bool, out: &mut Vec<
     if dense {
         let ts = close - 25 * 60_000_000_000;
         for (k, strike) in strikes.iter().enumerate() {
-            if (*strike - spot).abs() > 25.0 {
+            if (*strike - spot).abs() > chain.strike_step {
                 continue;
             }
             for kind in [InstrumentKind::Call, InstrumentKind::Put] {
-                let id = option_id(*strike, kind);
+                let id = option_id(*strike, kind, chain.id_base);
                 let t = year_fraction(ts, exp).max(1.0 / 365.25);
                 let inp = PriceInputs {
                     spot_or_future: spot,
@@ -502,14 +573,14 @@ fn one_live_future(
     out
 }
 
-fn one_live_option(ts: u64, spot: f64, seq: u64, rng: &mut Rng) -> Vec<MarketEvent> {
-    let strike = (spot / 25.0).round() * 25.0;
+fn one_live_option(ts: u64, spot: f64, seq: u64, rng: &mut Rng, chain: OptionChain) -> Vec<MarketEvent> {
+    let strike = (spot / chain.strike_step).round() * chain.strike_step;
     let kind = if rng.chance(0.5) {
         InstrumentKind::Call
     } else {
         InstrumentKind::Put
     };
-    let id = option_id(strike, kind);
+    let id = option_id(strike, kind, chain.id_base);
     let mid: f64 = 12.0 + rng.f64() * 8.0;
     let bid = round_tick(mid - 0.25, 0.05);
     let ask = round_tick(mid + 0.25, 0.05);
@@ -574,9 +645,9 @@ fn book_snapshot(id: u32, px: f64, tick: f64, ts: u64, rng: &mut Rng) -> MarketE
     })
 }
 
-fn option_id(strike: f64, kind: InstrumentKind) -> u32 {
+fn option_id(strike: f64, kind: InstrumentKind, id_base: u32) -> u32 {
     let k = strike.round() as u32;
-    let base = 10_000 + k;
+    let base = id_base + k;
     if kind == InstrumentKind::Call {
         base
     } else {
@@ -584,9 +655,9 @@ fn option_id(strike: f64, kind: InstrumentKind) -> u32 {
     }
 }
 
-fn option_strikes(spot: f64) -> Vec<f64> {
-    let atm = (spot / 25.0).round() * 25.0;
-    (-8..=8).map(|i| atm + i as f64 * 25.0).collect()
+fn option_strikes(spot: f64, step: f64) -> Vec<f64> {
+    let atm = (spot / step).round() * step;
+    (-8..=8).map(|i| atm + i as f64 * step).collect()
 }
 
 fn option_expiry(day: (i32, u32, u32)) -> u64 {
@@ -661,8 +732,8 @@ mod tests {
         assert!(tape.events.len() > 5_000);
         let mut engine = AnalyticsEngine::new(EngineConfig::default());
         engine.on_events(&tape.events);
-        let snap = engine.snapshot("ES", 400).expect("ES snapshot");
-        assert!(snap.candles.len() > 50);
+        let snap = engine.snapshot("ES", 45_000).expect("ES snapshot");
+        assert!(snap.candles.len() > 8_000, "7-day sample should expose every RTH session");
         assert!(snap.volume_profile.total_volume > 0);
         assert!(snap.volume_profile.poc > 0.0);
         assert!(snap.tpo.is_some());
@@ -687,14 +758,20 @@ mod tests {
             snap.gex.call_wall.is_some() && snap.gex.put_wall.is_some(),
             "GEX walls missing"
         );
-        let nq = engine.snapshot("NQ", 50).expect("NQ snapshot");
+        let nq = engine.snapshot("NQ", 45_000).expect("NQ snapshot");
         assert!(nq.last_price.unwrap() > 10_000.0);
         assert!(
             !nq.sweep_absorptions.is_empty(),
             "NQ planted sweep absorption missing"
         );
+        assert!(!nq.options_flow.is_empty(), "NQ options tape missing");
         assert!(
-            nq.gex.strikes.is_empty(),
+            nq.options_flow.iter().any(|p| p.underlying_price.is_some()),
+            "NQ options prints missing underlying price"
+        );
+        assert!(!nq.gex.strikes.is_empty(), "NQ GEX strikes missing");
+        assert!(
+            nq.gex.strikes.iter().all(|s| s.strike > 10_000.0),
             "NQ snapshot should not inherit ES option GEX"
         );
     }

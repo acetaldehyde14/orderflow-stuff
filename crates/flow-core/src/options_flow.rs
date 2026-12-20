@@ -37,6 +37,9 @@ pub struct OptionsPrint {
     pub instrument_id: u32,
     pub symbol: String,
     pub underlying: String,
+    /// Parent future root (`ES` / `NQ`) after CME weekly/EOM mapping.
+    #[serde(default)]
+    pub parent_root: String,
     pub kind: InstrumentKind,
     pub strike: f64,
     pub expiration_ns: u64,
@@ -132,6 +135,13 @@ impl OptionsFlowEngine {
             instrument_id: trade.instrument_id,
             symbol: def.symbol.clone(),
             underlying: def.underlying.clone().unwrap_or_else(|| def.root.clone()),
+            parent_root: crate::roots::parent_future_root(
+                def.underlying.as_deref().unwrap_or(""),
+            )
+            .or_else(|| crate::roots::parent_future_root(&def.root))
+            .or_else(|| crate::roots::parent_future_root(&def.symbol))
+            .unwrap_or(def.root.as_str())
+            .to_string(),
             kind: def.kind,
             strike: def.strike.unwrap_or(0.0),
             expiration_ns: def.expiration_ns.unwrap_or(0),

@@ -30,7 +30,7 @@ export DATABENTO_API_KEY=db-...
 cargo run -p flow-server -- serve --port 8080
 ```
 
-When the key is set, historical mode requests recent `GLBX.MDP3` data (`ES.FUT`, `NQ.FUT`, `ES.OPT`) and live mode opens a Databento Live session. If the request fails, Flowline falls back to the sample tape.
+When the key is set, historical mode requests recent `GLBX.MDP3` data (`ES.FUT`, `NQ.FUT`, `ES.OPT`, `NQ.OPT`) for the selected lookback (`6H` / `1D` / `3D` / `7D`, default `1D`) and live mode opens a Databento Live session. Weekend requests snap back to Friday's Globex close so the window is not empty. If the request fails, Flowline falls back to the sample tape.
 
 Force the sample even when a key is present:
 
@@ -64,7 +64,8 @@ cargo run -p flow-server -- historical --symbol ES --dataset GLBX.MDP3 \
 
 - `GET /api/health`
 - `GET /api/status`
-- `GET /api/snapshot?symbol=ES&candles=800`
+- `GET /api/snapshot?symbol=ES&candles=8000&range=1d`
+- `GET /api/history?symbol=ES&range=7d`
 - `POST /api/mode` with `{"mode":"historical"}` or `{"mode":"live"}`
 - `GET /api/ws` WebSocket snapshots
 

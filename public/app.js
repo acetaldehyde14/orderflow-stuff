@@ -1,13 +1,18 @@
 const MIN_VISIBLE_BARS = 12;
+const DEFAULT_VISIBLE_BARS = 240;
 const CANDLE_NS = 15e9;
 const NY_TZ = "America/New_York";
+const RANGE_CANDLES = { "6h": 2000, "1d": 8000, "3d": 24000, "7d": 45000 };
+const RANGE_HOURS = { "6h": 6, "1d": 24, "3d": 72, "7d": 168 };
 
 const state = {
   symbol: "ES",
   mode: "historical",
+  range: "1d",
   snapshot: null,
   source: "sample",
   staticMode: false,
+  loading: false,
   bases: {},
   liveSnap: null,
   liveStep: 0,
@@ -148,14 +153,47 @@ async function detectBackend() {
   }
 }
 
+function rangeCandleLimit(range = state.range) {
+  return RANGE_CANDLES[range] || 8000;
+}
+
+function filterSnapshotRange(snap, range = state.range) {
+  if (!snap || state.mode === "live") return snap;
+  const candles = snap.candles || [];
+  if (!candles.length) return snap;
+  const hours = RANGE_HOURS[range] || 24;
+  const last = candles.at(-1).start_ns;
+  const startNs = last - hours * 3600e9;
+  const next = { ...snap, candles: candles.filter((c) => c.start_ns >= startNs) };
+  const keep = (ts) => ts >= startNs;
+  next.sweeps = (snap.sweeps || []).filter((e) => keep(e.ts_event));
+  next.absorptions = (snap.absorptions || []).filter((e) => keep(e.ts_event));
+  next.sweep_absorptions = (snap.sweep_absorptions || []).filter((e) => keep(e.ts_event));
+  next.big_trades = (snap.big_trades || []).filter((e) => keep(e.ts_event));
+  next.options_flow = (snap.options_flow || []).filter((e) => keep(e.ts_event));
+  return next;
+}
+
+function setLoading(on, message) {
+  state.loading = on;
+  const banner = $("banner");
+  banner.classList.toggle("loading", on);
+  if (message) banner.textContent = message;
+  document.querySelectorAll(".range-switch button").forEach((btn) => {
+    btn.disabled = on;
+  });
+}
+
 async function loadSnapshot() {
   const seq = ++snapshotSeq;
   const symbol = state.symbol;
   if (!state.staticMode) {
-    const body = await readJson(`/api/snapshot?symbol=${symbol}&candles=800`);
+    const candles = rangeCandleLimit();
+    const body = await readJson(`/api/snapshot?symbol=${symbol}&candles=${candles}&range=${state.range}`);
     if (seq !== snapshotSeq || symbol !== state.symbol) return;
     state.mode = body.mode;
     state.source = body.source;
+    if (body.range) state.range = body.range;
     applySnapshot(body.snapshot, body.note);
     return;
   }
@@ -168,7 +206,31 @@ async function loadSnapshot() {
     return;
   }
   state.liveSnap = null;
-  applySnapshot(structuredClone(body.snapshot), staticNote());
+  applySnapshot(filterSnapshotRange(structuredClone(body.snapshot)), staticNote());
+}
+
+async function loadHistory(range) {
+  state.range = range;
+  document.querySelectorAll(".range-switch button").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.range === range);
+  });
+  state.view = defaultView();
+  if (state.staticMode) {
+    await loadSnapshot();
+    return;
+  }
+  setLoading(true, `Loading ${range.toUpperCase()} history…`);
+  try {
+    const candles = rangeCandleLimit(range);
+    const body = await readJson(`/api/history?symbol=${state.symbol}&candles=${candles}&range=${range}`);
+    state.mode = body.mode;
+    state.source = body.source;
+    applySnapshot(body.snapshot, body.note);
+  } catch (err) {
+    $("banner").textContent = String(err);
+  } finally {
+    setLoading(false);
+  }
 }
 
 function staticNote() {
@@ -191,6 +253,11 @@ function applySnapshot(snap, note) {
   $("banner").textContent = note || bannerText();
   $("mode-hist").classList.toggle("active", state.mode === "historical");
   $("mode-live").classList.toggle("active", state.mode === "live");
+  document.querySelectorAll(".range-switch button").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.range === state.range);
+  });
+  const autoY = $("zoom-autoy");
+  if (autoY) autoY.classList.toggle("active", state.view.yAuto);
   $("vp-meta").textContent = `7-day range · VA ${fmt(snap.volume_profile.val)} – ${fmt(snap.volume_profile.vah)}`;
   $("vp-panel").classList.toggle("hidden-panel", !layerOn("show-vp"));
   $("tpo-panel").classList.toggle("hidden-panel", !layerOn("show-tpo"));
@@ -218,7 +285,7 @@ function clamp(n, lo, hi) {
 function visibleCount(candles) {
   const n = candles.length;
   const minCount = Math.min(MIN_VISIBLE_BARS, n);
-  const count = state.view.count == null ? n : state.view.count;
+  const count = state.view.count == null ? Math.min(DEFAULT_VISIBLE_BARS, n) : state.view.count;
   return clamp(count, minCount, n);
 }
 
@@ -267,7 +334,7 @@ function updateFollowButton() {
 
 function resetChartView() {
   const candles = state.snapshot?.candles || [];
-  state.view.count = candles.length || null;
+  state.view.count = candles.length ? Math.min(DEFAULT_VISIBLE_BARS, candles.length) : null;
   state.view.autoFollow = true;
   state.view.yAuto = true;
   state.view.yLo = null;
@@ -275,6 +342,8 @@ function resetChartView() {
   state.view.start = Math.max(0, candles.length - (state.view.count || 0));
   state.view.startNs = candles[Math.floor(state.view.start)]?.start_ns ?? null;
   updateFollowButton();
+  const autoY = $("zoom-autoy");
+  if (autoY) autoY.classList.add("active");
   if (state.snapshot) drawChart(state.snapshot);
 }
 
@@ -355,7 +424,22 @@ function candleIndex(candles, ts) {
   if (ts < candles[0].start_ns) return -1;
   const lastEnd = candles.at(-1).start_ns + CANDLE_NS;
   if (ts > lastEnd) return candles.length - 1;
-  return candles.findIndex((c, i) => ts >= c.start_ns && (i === candles.length - 1 || ts < candles[i + 1].start_ns));
+  let lo = 0;
+  let hi = candles.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const start = candles[mid].start_ns;
+    const next = mid === candles.length - 1 ? start + CANDLE_NS : candles[mid + 1].start_ns;
+    if (ts < start) hi = mid - 1;
+    else if (ts >= next) lo = mid + 1;
+    else return mid;
+  }
+  return Math.max(0, Math.min(candles.length - 1, lo));
+}
+
+function nearestCandleClose(candles, ts) {
+  const idx = candleIndex(candles, ts);
+  return idx >= 0 ? candles[idx].close : null;
 }
 
 function bubbleRadius(size, minSize, maxSize) {
@@ -520,13 +604,17 @@ function buildTimeTicks(candles, geom) {
     stepSec = 300;
   } else if (spanNs <= 2 * 3600e9) {
     stepSec = 900;
-  } else {
+  } else if (spanNs <= 18 * 3600e9) {
     stepSec = 1800;
+  } else if (spanNs <= 3 * 86400e9) {
+    stepSec = 4 * 3600;
+  } else {
+    stepSec = 12 * 3600;
   }
   if (pxPerSec * stepSec < 52) {
     const needed = 52 / Math.max(pxPerSec, 0.01);
-    const choices = [15, 30, 60, 120, 300, 600, 900, 1800, 3600];
-    stepSec = choices.find((s) => s >= needed) || 3600;
+    const choices = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400];
+    stepSec = choices.find((s) => s >= needed) || 86400;
     withSeconds = stepSec < 60 || slot >= 10;
   }
 
@@ -884,12 +972,23 @@ function drawAbsorptionLayer(ctx, snap, geom) {
   });
 }
 
+function isNotablePrint(p) {
+  return Boolean(p.notable || p.block || p.sweep || (p.premium || 0) >= 25000);
+}
+
+function visibleOptionPrints(snap, start, end) {
+  const inWindow = (snap.options_flow || []).filter((p) => p.ts_event >= start && p.ts_event <= end);
+  const notable = inWindow.filter(isNotablePrint);
+  const regular = inWindow.filter((p) => !isNotablePrint(p)).sort((a, b) => (b.premium || 0) - (a.premium || 0));
+  if (inWindow.length <= 160) return inWindow;
+  return [...notable, ...regular.slice(0, Math.max(24, 160 - notable.length))];
+}
+
 function drawOptionsLayer(ctx, snap, geom) {
   const { candles, start, end, xAt, y, left, right } = geom;
-  const prints = (snap.options_flow || []).filter((p) => p.notable !== false && (p.notable || p.block || p.sweep || (p.premium || 0) >= 25000));
+  const prints = visibleOptionPrints(snap, start, end);
   prints.forEach((p) => {
-    if (p.ts_event < start || p.ts_event > end) return;
-    const px = p.underlying_price ?? snap.last_price;
+    const px = p.underlying_price ?? nearestCandleClose(candles, p.ts_event) ?? snap.last_price;
     if (px == null) return;
     const idx = candleIndex(candles, p.ts_event);
     if (idx < 0) return;
@@ -897,21 +996,24 @@ function drawOptionsLayer(ctx, snap, geom) {
     if (x < left - 10 || x > right + 10) return;
     const yy = y(px);
     const isCall = p.kind === "call";
+    const notable = isNotablePrint(p);
     const bullish = (isCall && p.aggressor === "buy") || (!isCall && p.aggressor === "sell");
+    const scale = notable ? 1 : 0.62;
     ctx.save();
     ctx.translate(x, yy);
+    ctx.globalAlpha = notable ? 1 : 0.78;
     ctx.fillStyle = isCall ? "#4fd2c2" : "#d28cff";
     ctx.strokeStyle = bullish ? "#3dd68c" : "#ff6b7a";
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = notable ? 1.6 : 1.1;
     ctx.beginPath();
     if (isCall) {
-      ctx.moveTo(0, -7);
-      ctx.lineTo(6, 5);
-      ctx.lineTo(-6, 5);
+      ctx.moveTo(0, -7 * scale);
+      ctx.lineTo(6 * scale, 5 * scale);
+      ctx.lineTo(-6 * scale, 5 * scale);
     } else {
-      ctx.moveTo(0, 7);
-      ctx.lineTo(6, -5);
-      ctx.lineTo(-6, -5);
+      ctx.moveTo(0, 7 * scale);
+      ctx.lineTo(6 * scale, -5 * scale);
+      ctx.lineTo(-6 * scale, -5 * scale);
     }
     ctx.closePath();
     ctx.fill();
@@ -923,12 +1025,12 @@ function drawOptionsLayer(ctx, snap, geom) {
     ctx.restore();
     const cp = isCall ? "C" : "P";
     state.hits.push({
-      x, y: yy, r: 10, kind: "option", strike: p.strike,
+      x, y: yy, r: notable ? 10 : 7, kind: "option", strike: p.strike,
       title: `${p.symbol} · ${p.sweep ? "sweep" : p.block ? "block" : "print"}`,
       lines: [
         `${fmt(p.strike, 0)}${cp} · ${fmtExpiry(p.expiration_ns)} · ${p.size} lots`,
         `${p.aggressor} · ${p.classification} · prem ${fmt(p.premium, 0)}`,
-        `Underlying ${fmt(px)} · ${fmtTs(p.ts_event)}`,
+        `Underlying ${fmt(px)} · ${fmtNyDate(p.ts_event)} ${fmtNyTime(p.ts_event, true)} NY`,
       ],
     });
   });
@@ -1007,10 +1109,53 @@ function zoomAt(mx, factor) {
   drawChart(state.snapshot);
 }
 
+function currentYSpan() {
+  const geom = state.chartGeom;
+  if (!geom) return 1;
+  return Math.max(geom.hi - geom.lo, 1e-6);
+}
+
+function panPriceByPixels(dy) {
+  const geom = state.chartGeom;
+  if (!geom || !state.snapshot) return;
+  const span = currentYSpan();
+  const shift = (-dy / Math.max(1, geom.bottom - geom.top)) * span;
+  state.view.yAuto = false;
+  state.view.yLo = geom.lo + shift;
+  state.view.yHi = geom.hi + shift;
+  const autoY = $("zoom-autoy");
+  if (autoY) autoY.classList.remove("active");
+  drawChart(state.snapshot);
+}
+
+function panTimeByPixels(dx) {
+  const geom = state.chartGeom;
+  const candles = state.snapshot?.candles || [];
+  if (!geom || !candles.length) return;
+  const slot = geom.slot || 1;
+  state.view.start = state.view.start - dx / slot;
+  syncFollowFromStart(candles);
+  drawChart(state.snapshot);
+}
+
 function onChartWheel(ev) {
   if (!state.snapshot) return;
   ev.preventDefault();
   const { mx } = canvasPoint(ev);
+  if (ev.shiftKey || ev.altKey) {
+    panPriceByPixels(ev.deltaY);
+    return;
+  }
+  if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) && Math.abs(ev.deltaX) > 0.5) {
+    panTimeByPixels(-ev.deltaX);
+    if (Math.abs(ev.deltaY) > 0.5) panPriceByPixels(ev.deltaY);
+    return;
+  }
+  if (Math.abs(ev.deltaX) > 0.5 && Math.abs(ev.deltaY) > 0.5) {
+    panTimeByPixels(-ev.deltaX);
+    panPriceByPixels(ev.deltaY);
+    return;
+  }
   const pinch = ev.ctrlKey || ev.metaKey;
   const intensity = pinch ? 0.01 : 0.0018;
   const factor = Math.exp(ev.deltaY * intensity);
@@ -1093,6 +1238,15 @@ function onPointerMove(ev) {
   }
   const slot = state.chartGeom.slot || 1;
   state.view.start = state.view.dragStart - dx / slot;
+  if (Math.abs(dy) > 0) {
+    const span = state.view.dragYHi - state.view.dragYLo;
+    const shift = (-dy / Math.max(1, state.chartGeom.bottom - state.chartGeom.top)) * span;
+    state.view.yAuto = false;
+    state.view.yLo = state.view.dragYLo + shift;
+    state.view.yHi = state.view.dragYHi + shift;
+    const autoY = $("zoom-autoy");
+    if (autoY) autoY.classList.remove("active");
+  }
   syncFollowFromStart(candles);
   drawChart(state.snapshot);
 }
@@ -1333,7 +1487,7 @@ function advanceSample(snap, stepIndex) {
       trade_count: 1,
       footprint: { levels: [{ price, bid_volume: buy ? 0 : 1, ask_volume: buy ? 1 : 0, delta: buy ? 1 : -1, buy_imbalance: false, sell_imbalance: false, high_volume_node: false }], unfinished_high: false, unfinished_low: false },
     });
-    if (snap.candles.length > 800) snap.candles.shift();
+    if (snap.candles.length > 45000) snap.candles.shift();
   } else {
     candle.close = price;
     candle.high = Math.max(candle.high, price);
@@ -1387,6 +1541,7 @@ async function setMode(mode) {
       state.mode = body.mode;
       state.source = body.source;
       applySnapshot(body.snapshot, body.note);
+      if (mode === "historical") await loadHistory(state.range);
       return;
     } catch {
       state.staticMode = true;
@@ -1432,7 +1587,7 @@ $("symbol").onchange = async (e) => {
   state.liveSnap = null;
   state.liveStep = 0;
   state.view = defaultView();
-  await loadSnapshot();
+  await loadHistory(state.range);
   if (state.staticMode && state.mode === "live") startStaticLive();
 };
 setInterval(() => {
@@ -1457,6 +1612,18 @@ $("zoom-out").onclick = () => {
 };
 $("zoom-reset").onclick = () => resetChartView();
 $("zoom-follow").onclick = () => followLatest();
+$("zoom-autoy").onclick = () => {
+  state.view.yAuto = true;
+  state.view.yLo = null;
+  state.view.yHi = null;
+  $("zoom-autoy").classList.add("active");
+  if (state.snapshot) drawChart(state.snapshot);
+};
+$("pan-up").onclick = () => panPriceByPixels(-48);
+$("pan-down").onclick = () => panPriceByPixels(48);
+document.querySelectorAll(".range-switch button").forEach((btn) => {
+  btn.onclick = () => loadHistory(btn.dataset.range);
+});
 $("chart").addEventListener("wheel", onChartWheel, { passive: false });
 $("chart").addEventListener("pointerdown", onPointerDown);
 $("chart").addEventListener("pointermove", onPointerMove);
@@ -1487,7 +1654,7 @@ window.addEventListener("resize", () => {
 });
 
 detectBackend()
-  .then(() => loadSnapshot())
+  .then(() => loadHistory(state.range))
   .then(() => connectWs())
   .catch((err) => { $("banner").textContent = String(err); });
 setInterval(() => {

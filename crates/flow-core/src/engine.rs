@@ -11,6 +11,7 @@ use crate::candles::{Candle, CandleBuilder};
 use crate::footprint::FootprintConfig;
 use crate::gex::{DealerConvention, GexEngine, GexProfile};
 use crate::options_flow::{OptionsFlowConfig, OptionsFlowEngine, OptionsPrint};
+use crate::roots::{matches_parent_root, parent_future_root};
 use crate::sweeps::{SweepConfig, SweepDetector, SweepEvent};
 use crate::tpo::{TpoEngine, TpoProfile};
 use crate::types::{
@@ -32,12 +33,13 @@ pub struct EngineConfig {
     pub dealer_convention: DealerConvention,
     pub pricing_model: PricingModel,
     pub event_capacity: usize,
+    pub options_tape_capacity: usize,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            candle_capacity: 2_400,
+            candle_capacity: 45_000,
             volume_window_days: 7,
             value_area_fraction: 0.70,
             footprint: FootprintConfig::default(),
@@ -47,7 +49,8 @@ impl Default for EngineConfig {
             options_flow: OptionsFlowConfig::default(),
             dealer_convention: DealerConvention::CallsPositivePutsNegative,
             pricing_model: PricingModel::Black76,
-            event_capacity: 800,
+            event_capacity: 20_000,
+            options_tape_capacity: 50_000,
         }
     }
 }
@@ -130,7 +133,7 @@ pub struct AnalyticsEngine {
 impl AnalyticsEngine {
     pub fn new(cfg: EngineConfig) -> Self {
         let gex = GexEngine::new(cfg.pricing_model, cfg.dealer_convention);
-        let options = OptionsFlowEngine::new(cfg.options_flow, cfg.event_capacity);
+        let options = OptionsFlowEngine::new(cfg.options_flow, cfg.options_tape_capacity);
         Self {
             cfg,
             instruments: HashMap::new(),
@@ -228,24 +231,7 @@ impl AnalyticsEngine {
                 self.gex.set_quote(trade.instrument_id, q.clone());
             }
             self.gex.set_last(trade.instrument_id, trade.price_f64());
-            let underlying_price = def
-                .underlying_id
-                .and_then(|id| self.futures.get(&id))
-                .and_then(|f| f.last_price)
-                .map(price_to_f64)
-                .or_else(|| {
-                    def.underlying.as_ref().and_then(|sym| {
-                        self.futures
-                            .values()
-                            .find(|f| f.def.symbol == *sym && f.last_price.is_some())
-                            .and_then(|f| f.last_price.map(price_to_f64))
-                            .or_else(|| {
-                                self.front_month_id(sym)
-                                    .and_then(|id| self.futures.get(&id))
-                                    .and_then(|f| f.last_price.map(price_to_f64))
-                            })
-                    })
-                });
+            let underlying_price = self.resolve_underlying_price(&def);
             self.options
                 .on_trade(trade, &def, quote.as_ref(), underlying_price);
             return;
@@ -305,7 +291,7 @@ impl AnalyticsEngine {
                 .options
                 .tape
                 .iter()
-                .filter(|p| p.underlying.starts_with(root) || p.symbol.contains(root))
+                .filter(|p| print_matches_root(p, root))
                 .cloned()
                 .collect(),
             gex,
@@ -358,6 +344,52 @@ impl AnalyticsEngine {
             .map(|fut| fut.def.instrument_id)
             .or_else(|| self.root_to_future.get(root).copied())
     }
+
+    fn resolve_underlying_price(&self, def: &Instrument) -> Option<f64> {
+        if let Some(px) = def
+            .underlying_id
+            .and_then(|id| self.futures.get(&id))
+            .and_then(|f| f.last_price)
+            .map(price_to_f64)
+        {
+            return Some(px);
+        }
+        if let Some(sym) = def.underlying.as_deref() {
+            if let Some(px) = self
+                .futures
+                .values()
+                .find(|f| f.def.symbol.eq_ignore_ascii_case(sym) && f.last_price.is_some())
+                .and_then(|f| f.last_price.map(price_to_f64))
+            {
+                return Some(px);
+            }
+            if let Some(px) = self.front_month_price(sym) {
+                return Some(px);
+            }
+            if let Some(parent) = parent_future_root(sym) {
+                if let Some(px) = self.front_month_price(parent) {
+                    return Some(px);
+                }
+            }
+        }
+        parent_future_root(&def.root)
+            .or_else(|| parent_future_root(&def.symbol))
+            .and_then(|parent| self.front_month_price(parent))
+    }
+
+    fn front_month_price(&self, root: &str) -> Option<f64> {
+        self.front_month_id(root)
+            .and_then(|id| self.futures.get(&id))
+            .and_then(|f| f.last_price.map(price_to_f64))
+    }
+}
+
+fn print_matches_root(print: &OptionsPrint, root: &str) -> bool {
+    matches_parent_root(&print.parent_root, root)
+        || matches_parent_root(&print.underlying, root)
+        || matches_parent_root(&print.symbol, root)
+        || print.underlying.starts_with(root)
+        || print.symbol.contains(root)
 }
 
 fn trade_quote(trade: &Trade) -> Option<Quote> {
@@ -468,5 +500,73 @@ mod tests {
             .expect("option print");
         assert_eq!(print.underlying_price, Some(22_140.0));
         assert_ne!(print.underlying_price, Some(22_200.0));
+    }
+
+    #[test]
+    fn weekly_cme_option_roots_map_to_parent_future_and_resolve_price() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        engine.on_event(&MarketEvent::Trade(trade(2, 110, 22_140.0, 8)));
+
+        let mut weekly = Instrument::future(11, "QN1Z6 C22150", "QN1", 0.05, 20.0);
+        weekly.kind = InstrumentKind::Call;
+        weekly.strike = Some(22_150.0);
+        weekly.expiration_ns = Some(3_000);
+        weekly.underlying = Some("QN1".into());
+        weekly.underlying_id = None;
+        engine.on_event(&MarketEvent::Definition(weekly));
+        engine.on_event(&MarketEvent::Trade(trade(11, 120, 42.0, 3)));
+
+        let mut eom = Instrument::future(12, "QNEZ6 P22000", "QNE", 0.05, 20.0);
+        eom.kind = InstrumentKind::Put;
+        eom.strike = Some(22_000.0);
+        eom.expiration_ns = Some(3_000);
+        eom.underlying = Some("NQZ6".into());
+        eom.underlying_id = None;
+        engine.on_event(&MarketEvent::Definition(eom));
+        engine.on_event(&MarketEvent::Trade(trade(12, 130, 18.0, 2)));
+
+        let snap = engine.snapshot("NQ", 20).unwrap();
+        let weekly_print = snap
+            .options_flow
+            .iter()
+            .find(|p| p.instrument_id == 11)
+            .expect("QN1 weekly print should appear on the NQ snapshot");
+        assert_eq!(weekly_print.underlying_price, Some(22_140.0));
+        let eom_print = snap
+            .options_flow
+            .iter()
+            .find(|p| p.instrument_id == 12)
+            .expect("QNE print with NQZ6 underlying should appear on the NQ snapshot");
+        assert_eq!(eom_print.underlying_price, Some(22_140.0));
+
+        let es = engine.snapshot("ES", 20);
+        assert!(es.is_none() || es.unwrap().options_flow.iter().all(|p| p.instrument_id != 11 && p.instrument_id != 12));
+    }
+
+    #[test]
+    fn es_weekly_option_root_ew1_resolves_front_month_price() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        let mut es = Instrument::future(1, "ESZ6", "ES", 0.25, 50.0);
+        es.expiration_ns = Some(1_000);
+        engine.on_event(&MarketEvent::Definition(es));
+        engine.on_event(&MarketEvent::Trade(trade(1, 100, 6_125.0, 5)));
+
+        let mut opt = Instrument::future(21, "EW1Z6 C6125", "EW1", 0.05, 50.0);
+        opt.kind = InstrumentKind::Call;
+        opt.strike = Some(6_125.0);
+        opt.expiration_ns = Some(3_000);
+        opt.underlying = Some("EW1".into());
+        opt.underlying_id = None;
+        engine.on_event(&MarketEvent::Definition(opt));
+        engine.on_event(&MarketEvent::Trade(trade(21, 120, 12.5, 4)));
+
+        let snap = engine.snapshot("ES", 20).unwrap();
+        let print = snap
+            .options_flow
+            .iter()
+            .find(|p| p.instrument_id == 21)
+            .expect("EW1 weekly print should appear on the ES snapshot");
+        assert_eq!(print.underlying_price, Some(6_125.0));
     }
 }

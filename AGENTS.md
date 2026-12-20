@@ -68,15 +68,15 @@ Binary name: `flowline`.
 `public/` is a copy of the UI plus `sample-es.json` and `sample-nq.json`. The server looks for static files in this order: `public/`, `crates/flow-server/static/`, `static/`, then the crate `static/` directory. If you change the UI, update both `crates/flow-server/static/` and `public/`. The JSON snapshots are API responses from the sample tape; regenerate them from a running server if snapshot shape changes:
 
 ```bash
-curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=ES&candles=800' -o public/sample-es.json
-curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=NQ&candles=800' -o public/sample-nq.json
+curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=ES&candles=45000&range=7d' -o public/sample-es.json
+curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=NQ&candles=45000&range=7d' -o public/sample-nq.json
 ```
 
 The browser calls `/api/health` first. If that fails, it loads the sample JSON and simulates live ticks locally. That path is for static hosting. Databento, DBN replay, and the real analytics loop require `flowline serve`.
 
-The main 15-second chart draws optional layers: footprint delta, sweep-absorption bubbles and zones, notable options-flow markers, labelled GEX horizontals, big-trade bubbles, and POC/VAH/VAL plus TPO IB/POC references. Toolbar toggles are Footprint, Sweeps / Absorption, Options Flow, GEX Lines, Big Trades, 7D Vol Profile, and TPO. Hover tooltips read the same snapshot fields in historical and live mode. The UI requests `candles=800` so late-session sample events stay on screen.
+The main 15-second chart draws optional layers: footprint delta, sweep-absorption bubbles and zones, options-flow markers, labelled GEX horizontals, big-trade bubbles, and POC/VAH/VAL plus TPO IB/POC references. Toolbar toggles are Footprint, Sweeps / Absorption, Options Flow, GEX Lines, Big Trades, 7D Vol Profile, and TPO. A lookback selector next to Historical / Live chooses `6H`, `1D`, `3D`, or `7D`. Hover tooltips read the same snapshot fields in historical and live mode. The UI requests enough candles for the selected range (up to 45,000) so a 7-day window stays on screen. The chart opens on the latest ~240 bars and can zoom out or pan across the full loaded window.
 
-Chart navigation is client-side and survives the 350 ms live redraw. Wheel or pinch zooms horizontally around the cursor from the full ~800-bar window down to about 12 bars. Dragging the plot pans. Dragging the right price-axis gutter stretches or compresses Y; double-clicking that gutter or Reset restores auto-fit to the visible candles plus nearby key GEX levels. A dashed crosshair shows a price pill, a New York time pill, and an OHLCV + delta readout. `+` / `−` / Reset sit in the chart header; Follow appears after the viewport leaves the right edge. Double-clicking the plot resets zoom and pan. If `autoFollow` is on, new candles advance the window; if the user panned into history, the viewport stays anchored by candle `start_ns`.
+Chart navigation is client-side and survives the 350 ms live redraw. Wheel or pinch zooms horizontally around the cursor from the full loaded window down to about 12 bars. Dragging the plot pans both time and price. A vertical drag disengages Y auto-fit so Call Walls, the gamma flip, and Put Walls can be inspected off-screen. `Shift`+wheel or `Alt`+wheel scrolls price; a two-finger trackpad pan uses `deltaX` / `deltaY`. `↑` / `↓` nudge price, and `Auto Y` restores the automatic scale. Dragging the right price-axis gutter stretches or compresses Y; double-clicking that gutter, `Auto Y`, or Reset restores auto-fit to the visible candles plus nearby key GEX levels. A dashed crosshair shows a price pill, a New York time pill, and an OHLCV + delta readout. `+` / `−` / Reset sit in the chart header; Follow appears after the viewport leaves the right edge. Double-clicking the plot resets zoom and pan. If `autoFollow` is on, new candles advance the window; if the user panned into history, the viewport stays anchored by candle `start_ns`. Canvas drawing slices to the visible bar index range so 10,000–40,000 loaded bars stay responsive.
 
 The chart has a bottom timescale in America/New_York. Tick density follows zoom: `HH:MM:SS` when tightly zoomed, `HH:MM` at session scale, and a bold date label on day boundaries. Subtle vertical gridlines align to those ticks.
 
@@ -123,15 +123,15 @@ Source selection in `serve` bootstrap, in order:
 2. Else, if `--sample` is absent and `DATABENTO_API_KEY` is non-empty, fetch recent `GLBX.MDP3` history. Source `databento`. On empty results or error, fall back to the sample.
 3. Else the built-in sample. Source `sample`.
 
-Historical Databento window used by `serve`: end = now UTC minus 30 hours, start = end minus 6 hours. Symbols are `ES.FUT`, `NQ.FUT`, and `ES.OPT`, parent symbology. Futures schemas: definition, tbbo, mbp-10, statistics. Options schemas: definition, tbbo, statistics. An options fetch error is logged and skipped. Definition requests start at UTC midnight of the window start date, or the previous Friday if that date is Saturday or Sunday, because Databento publishes the full definition snapshot at UTC midnight Monday through Friday. Trade, book, and statistics requests keep the original window.
+Historical Databento window used by `serve`: snap `end` to the latest active CME Globex session (if `end` falls in the Friday 17:00–Sunday 18:00 America/New_York weekend closure, rewind `end` to Friday 17:00 New York), then set `start = end - lookback`. Default lookback is 1 day; CLI `--days` / `--hours` and the UI range selector can request up to 7 days. Symbols are `ES.FUT`, `NQ.FUT`, `ES.OPT`, and `NQ.OPT`, parent symbology. Futures schemas: definition, tbbo, mbp-10, statistics. Options schemas: definition, tbbo, statistics. An options fetch error is logged and skipped. Definition requests start at UTC midnight of the window start date, or the previous Friday if that date is Saturday or Sunday, because Databento publishes the full definition snapshot at UTC midnight Monday through Friday. Trade, book, and statistics requests are fetched in day-sized chunks. Expanding the UI range re-fetches Databento only when the requested lookback is longer than the range already loaded.
 
-Live mode without a usable Databento session emits `sample::live_tick` every 350 ms. With source `databento` and a key, the live loop connects one `LiveClient` to `GLBX.MDP3` and subscribes `ES.FUT`, `NQ.FUT`, and `ES.OPT` for tbbo, mbp-10, definition, and statistics. One live client is one dataset.
+Live mode without a usable Databento session emits `sample::live_tick` every 350 ms. With source `databento` and a key, the live loop connects one `LiveClient` to `GLBX.MDP3` and subscribes `ES.FUT`, `NQ.FUT`, `ES.OPT`, and `NQ.OPT` for tbbo, mbp-10, definition, and statistics. One live client is one dataset.
 
 Switching the UI back to Historical rebuilds the engine from the tape loaded at startup. Live ticks applied after startup are discarded.
 
 Definitions must be seen before trades for that `instrument_id`. Trades for unknown instruments are dropped. The snapshot for a root uses the outright future with the most traded volume, then the nearest expiration. Calendar spreads are ignored for that choice.
 
-Sample tape: sessions 2026-12-10, 11, 14, 15, 16, 17, 18, RTH 09:30–16:15 America/New_York. Instruments `ESZ6` (id 1001, tick 0.25, multiplier 50) and `NQZ6` (id 1002, tick 0.25, multiplier 20). The last session plants a sweep, an absorption, and a big trade. ES options definitions are re-emitted each day because spot drifts. The generator is deterministic.
+Sample tape: sessions 2026-12-10, 11, 14, 15, 16, 17, 18, RTH 09:30–16:15 America/New_York. Instruments `ESZ6` (id 1001, tick 0.25, multiplier 50) and `NQZ6` (id 1002, tick 0.25, multiplier 20). The last session plants a sweep, an absorption, and a big trade. ES and NQ options definitions are re-emitted each day because spot drifts. The generator is deterministic.
 
 ## Analytics implemented
 
@@ -145,7 +145,7 @@ If the trade `side` is buy or sell, that side is used. Otherwise, at or above th
 
 `CANDLE_NS = 15_000_000_000`. Bucket start is `ts_event / CANDLE_NS * CANDLE_NS` (UTC epoch alignment).
 
-Each candle stores open, high, low, close, volume, buy volume, sell volume, `delta = buy_volume - sell_volume`, trade count, running CVD, and a footprint. Buy aggressor adds size to buy volume and CVD. Sell aggressor adds size to sell volume and subtracts from CVD. Unclassified prints add to volume and trade count only. The open candle is included in snapshots. At most `candle_capacity` (2400) finished candles are kept. The HTTP snapshot returns the latest `candles` query value, clamped to 20..=800, default 180.
+Each candle stores open, high, low, close, volume, buy volume, sell volume, `delta = buy_volume - sell_volume`, trade count, running CVD, and a footprint. Buy aggressor adds size to buy volume and CVD. Sell aggressor adds size to sell volume and subtracts from CVD. Unclassified prints add to volume and trade count only. The open candle is included in snapshots. At most `candle_capacity` (45,000) finished candles are kept. The HTTP snapshot returns the latest `candles` query value, clamped to 20..=45,000. When `candles` is omitted, the limit follows the lookback range: 2,000 for 6H, 8,000 for 1D, 24,000 for 3D, and 45,000 for 7D.
 
 ### Volume profile
 
@@ -209,7 +209,7 @@ Classification:
 - Strictly inside the spread and above mid is labeled `at_or_above_ask` and buy. Strictly inside and below mid is labeled `at_or_below_bid` and sell.
 - Exactly at mid, or no usable quote, uses the tick test. Unchanged price stays unclassified / `mid` or `unknown`.
 
-Premium = `price * size * contract_multiplier`. Block if size `>= 50`. Sweep if the same contract prints again within 50 ms with the same aggressor and combined size at least 20, or if a print of size at least 20 takes the displayed bid or ask size. Each print stores `underlying_price` from the underlying future's last trade so the UI can plot it on the 15-second chart. Resolution prefers `underlying_id`, then an exact `underlying` symbol with a last price, then `front_month_id` when `underlying` is a root. `notable` is true for blocks, sweeps, or premium `>= 25_000`. The tape keeps the latest 250 prints. A snapshot filters the tape to prints whose underlying or symbol contains the requested root.
+Premium = `price * size * contract_multiplier`. Block if size `>= 50`. Sweep if the same contract prints again within 50 ms with the same aggressor and combined size at least 20, or if a print of size at least 20 takes the displayed bid or ask size. Each print stores `underlying_price` from the underlying future's last trade so the UI can plot it on the 15-second chart. Resolution prefers `underlying_id`, then an exact `underlying` symbol with a last price, then the front month of the mapped parent root. CME weekly / EOM / serial option codes (`EW`, `EW1`–`EW4`, `E1A`–`E5D`, `QN`, `QNE`, `QN1`–`QN5`, `Q1A`–`Q5D`) map to parent futures `ES` or `NQ`, as do underlyings such as `ESZ6` / `NQZ6`. `notable` is true for blocks, sweeps, or premium `>= 25_000`. The tape keeps the latest 50,000 prints so a multi-day window is not truncated to a short tail. A snapshot filters the tape to prints whose parent root, underlying, or symbol maps to the requested root. On the chart, notable prints draw larger; other prints in the visible window still draw as smaller markers. If `underlying_price` is missing, the UI uses the close of the nearest 15-second candle.
 
 ### GEX
 
@@ -246,8 +246,9 @@ Net GEX at a strike sums signed call and put contributions. Total net GEX sums s
 | Route | Behavior |
 | --- | --- |
 | `GET /api/health` | `{"ok": true}` |
-| `GET /api/status` | `mode`, `source`, `databento_configured`, `note`, `symbols`, `last_ts` |
-| `GET /api/snapshot?symbol=ES&candles=400` | `mode`, `source`, `note`, `snapshot`. `candles` is clamped to 20..=800, default 180. Unknown symbol returns 404. |
+| `GET /api/status` | `mode`, `source`, `databento_configured`, `note`, `symbols`, `last_ts`, `range`, `loading`, `candle_limit` |
+| `GET /api/snapshot?symbol=ES&candles=400&range=1d` | `mode`, `source`, `note`, `range`, `snapshot`. `candles` is clamped to 20..=45,000. `range` is `6h`, `1d`, `3d`, or `7d`. Unknown symbol returns 404. |
+| `GET /api/history?symbol=ES&range=7d` | Loads the requested lookback (Databento re-fetch when needed) and returns the snapshot envelope. The UI shows a loading banner while this request is in flight. |
 | `POST /api/mode` | Body `{"mode":"historical"}` or `{"mode":"live"}`, optional `symbol`. Returns the same envelope as snapshot. |
 | `GET /api/ws` | WebSocket. Server sends `{"type":"snapshot","mode","source","note","data"}`. Client may send `{"symbol":"NQ"}` to receive that symbol's snapshot. Live updates are broadcast about every 350 ms while mode is live. Snapshots include `sweep_absorptions`, options `underlying_price` / `notable`, and `gex.levels`. The broadcast snapshot is ES unless the client asked for another symbol. |
 | `/` and static files | UI |
@@ -260,14 +261,14 @@ CORS is permissive. There is no authentication.
 
 ```bash
 cargo run -p flow-server -- serve --host 127.0.0.1 --port 8080
-cargo run -p flow-server -- serve --sample
+cargo run -p flow-server -- serve --sample --days 7
 cargo run -p flow-server -- serve --dbn path/to/file.dbn.zst --dbn path/to/defs.dbn
 cargo run -p flow-server -- historical --symbol ES --sample
 cargo run -p flow-server -- historical --symbol ES --dataset GLBX.MDP3 --start 2026-12-18T14:30:00Z --end 2026-12-18T16:30:00Z
 cargo run -p flow-server -- live --symbol ES --sample --limit 30
 ```
 
-`serve` defaults: host `0.0.0.0`, port `8080`. `historical` defaults: symbol `ES`, dataset `GLBX.MDP3`. If start/end are omitted and Databento is used, the window is the last 2 hours. `live` defaults: symbol `ES`, dataset `GLBX.MDP3`, limit 20. Both `historical` and `live` print a JSON summary and exit.
+`serve` defaults: host `0.0.0.0`, port `8080`, lookback 1 day. `--days` / `--hours` set the historical lookback up to 7 days. `historical` defaults: symbol `ES`, dataset `GLBX.MDP3`. If start/end are omitted and Databento is used, the window is the selected lookback ending at the latest active Globex session. `live` defaults: symbol `ES`, dataset `GLBX.MDP3`, limit 20. Both `historical` and `live` print a JSON summary and exit.
 
 Environment:
 
