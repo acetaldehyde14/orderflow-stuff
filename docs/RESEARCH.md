@@ -233,7 +233,7 @@ GEX platforms that overlay futures or index charts — including labelled-line t
 - **Put wall:** strike with the largest negative (put-side) GEX, treated as gamma support below or near spot.
 - **Gamma flip / zero gamma:** spot where net dealer gamma changes sign. Above the flip, hedging tends to dampen moves; below it, hedging tends to amplify them.
 
-Each line needs a non-overlapping label (`CALL WALL · 6400 · +$1.8B`, `GAMMA FLIP · 6345`, `PUT WALL · 6300 · -$1.4B`) and a distinct stroke so the trader can read regime without opening a separate GEX panel. Secondary major strikes inside the visible price range are thinner, quieter lines.
+Each line needs a non-overlapping label (`CALL WALL · 6400 · +$1.8B`, `GAMMA FLIP · 6345`, `PUT WALL · 6300 · -$1.4B`) and a distinct stroke so the trader can read regime without opening a separate GEX panel. Secondary strikes inside the visible price range are thinner dashed lines, colored by the sign of net GEX, and labelled `GEX · 6375 · +$42.5M` when the label does not collide.
 
 ### Flowline on-chart mapping
 
@@ -242,7 +242,8 @@ Each line needs a non-overlapping label (`CALL WALL · 6400 · +$1.8B`, `GAMMA F
 | Sweep absorbed | Bubble at the absorption price and bar, colored by buyer vs seller absorption, radius scaled by absorbed contracts. Optional translucent zone from the event until mitigation. Tooltip: swept levels, absorbed contracts, side, timestamp. |
 | Cluster absorption | Same bubble/zone language when the event is not already represented by a linked sweep. |
 | Options flow | Distinct call/put markers at the underlying timestamp and price. Tooltip: strike, expiry, C/P, size, aggression, premium. Hover can emphasize the strike. |
-| GEX | Full-width labelled horizontals for gamma flip, call wall, put wall, plus major strikes in view. |
+| GEX | Full-width labelled horizontals for gamma flip, call wall, put wall, plus every active strike in the visible price range. Lines stay edge-to-edge under zoom and pan. |
+| Chart navigation | Wheel/pinch zoom, drag pan, price-axis Y stretch, crosshair with OHLCV readout, Reset/Follow, and a bottom America/New_York timescale. Live ticks keep the user's viewport unless auto-follow is pinned to the right edge. |
 | Big trades | Size-scaled bubbles, buy vs sell color. |
 | Footprint | Latest-candle imprint remains available; candle delta can be read with the overlay stack. |
 | 7-day volume profile / TPO | Pane toggles plus POC / VAH / VAL and TPO IB / POC references on the main chart. |

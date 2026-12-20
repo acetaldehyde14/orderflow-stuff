@@ -375,14 +375,17 @@ fn chart_levels(
             label: format!("GAMMA FLIP · {:.0}", px),
         });
     }
-    let mut ranked: Vec<&StrikeGex> = strikes.iter().collect();
+    let mut ranked: Vec<&StrikeGex> = strikes
+        .iter()
+        .filter(|row| row.net_gex.abs() > 0.0)
+        .collect();
     ranked.sort_by(|a, b| {
         b.net_gex
             .abs()
             .partial_cmp(&a.net_gex.abs())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    for row in ranked.into_iter().take(6) {
+    for row in ranked {
         let is_wall = call_wall.map(|w| (w - row.strike).abs() < 1e-9).unwrap_or(false)
             || put_wall.map(|w| (w - row.strike).abs() < 1e-9).unwrap_or(false);
         if is_wall {
@@ -508,6 +511,66 @@ mod tests {
         assert!(profile.total_net_gex.is_finite());
         if let Some(flip) = profile.zero_gamma {
             assert!(flip > 90.0 && flip < 110.0);
+        }
+        let major_count = profile.levels.iter().filter(|l| l.kind == "major").count();
+        let wall_strikes = [profile.call_wall, profile.put_wall]
+            .into_iter()
+            .flatten()
+            .count();
+        assert_eq!(
+            major_count + wall_strikes,
+            profile.strikes.iter().filter(|s| s.net_gex.abs() > 0.0).count(),
+            "chart levels should include every strike with net GEX, not a six-strike cap"
+        );
+    }
+
+    #[test]
+    fn chart_levels_are_not_capped_at_six_majors() {
+        let now = 1_700_000_000_000_000_000;
+        let exp = now + 30 * 86_400_000_000_000;
+        let mut gex = GexEngine::new(PricingModel::Black76, DealerConvention::CallsPositivePutsNegative);
+        for i in 0..12 {
+            let strike = 90.0 + i as f64 * 5.0;
+            let call_id = 100 + i;
+            let put_id = 200 + i;
+            for (id, kind, oi) in [
+                (call_id, InstrumentKind::Call, 2_000 + i as i64 * 50),
+                (put_id, InstrumentKind::Put, 1_800 + i as i64 * 40),
+            ] {
+                gex.upsert_definition(opt(id, kind, strike, exp));
+                let inp = PriceInputs {
+                    spot_or_future: 115.0,
+                    strike,
+                    rate: 0.04,
+                    dividend: 0.0,
+                    vol: 0.20,
+                    time_years: year_fraction(now, exp),
+                    is_call: kind == InstrumentKind::Call,
+                    model: PricingModel::Black76,
+                };
+                let px = price(inp);
+                gex.set_quote(
+                    id,
+                    Quote {
+                        bid_px: f64_to_price(px * 0.99),
+                        ask_px: f64_to_price(px * 1.01),
+                        bid_sz: 10,
+                        ask_sz: 10,
+                    },
+                );
+                gex.set_open_interest(id, oi);
+            }
+        }
+        let profile = gex.profile(115.0, now);
+        assert!(profile.strikes.len() >= 12);
+        let majors = profile.levels.iter().filter(|l| l.kind == "major").count();
+        assert!(
+            majors > 6,
+            "expected more than six major GEX strikes, got {majors}"
+        );
+        for strike in &profile.strikes {
+            let listed = profile.levels.iter().any(|lvl| (lvl.price - strike.strike).abs() < 1e-9);
+            assert!(listed, "missing chart level for strike {}", strike.strike);
         }
     }
 }

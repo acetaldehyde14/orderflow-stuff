@@ -1,3 +1,7 @@
+const MIN_VISIBLE_BARS = 12;
+const CANDLE_NS = 15e9;
+const NY_TZ = "America/New_York";
+
 const state = {
   symbol: "ES",
   mode: "historical",
@@ -10,10 +14,37 @@ const state = {
   hits: [],
   hoverStrike: null,
   chartGeom: null,
+  view: defaultView(),
 };
 
 const $ = (id) => document.getElementById(id);
 let staticLiveTimer = null;
+let snapshotSeq = 0;
+
+function defaultView() {
+  return {
+    start: 0,
+    count: null,
+    startNs: null,
+    autoFollow: true,
+    yAuto: true,
+    yLo: null,
+    yHi: null,
+    hoverX: null,
+    hoverY: null,
+    dragging: false,
+    dragMode: null,
+    dragOriginX: 0,
+    dragOriginY: 0,
+    dragStart: 0,
+    dragYLo: 0,
+    dragYHi: 0,
+    moved: false,
+    pointers: new Map(),
+    pinchDist: 0,
+    pinchCount: 0,
+  };
+}
 
 function fmt(n, d = 2) {
   if (n === null || n === undefined || Number.isNaN(n)) return "—";
@@ -23,6 +54,39 @@ function fmt(n, d = 2) {
 function fmtTs(ns) {
   if (!ns) return "—";
   return new Date(ns / 1e6).toLocaleTimeString();
+}
+
+function nyParts(ns) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: NY_TZ,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(ns / 1e6));
+  const get = (type) => parts.find((p) => p.type === type)?.value || "";
+  return {
+    year: get("year"),
+    month: get("month"),
+    day: get("day"),
+    hour: get("hour").padStart(2, "0"),
+    minute: get("minute").padStart(2, "0"),
+    second: get("second").padStart(2, "0"),
+    dateKey: `${get("year")}-${get("month")}-${get("day")}`,
+  };
+}
+
+function fmtNyTime(ns, withSeconds) {
+  const p = nyParts(ns);
+  return withSeconds ? `${p.hour}:${p.minute}:${p.second}` : `${p.hour}:${p.minute}`;
+}
+
+function fmtNyDate(ns) {
+  const p = nyParts(ns);
+  return `${p.month} ${p.day}`;
 }
 
 function fmtExpiry(ns) {
@@ -46,7 +110,7 @@ function layerOn(id) {
 }
 
 function chartHeight() {
-  return window.innerWidth <= 640 ? 320 : 460;
+  return window.innerWidth <= 640 ? 360 : 500;
 }
 
 function prepareCanvas(canvas, cssHeight) {
@@ -85,15 +149,19 @@ async function detectBackend() {
 }
 
 async function loadSnapshot() {
+  const seq = ++snapshotSeq;
+  const symbol = state.symbol;
   if (!state.staticMode) {
-    const body = await readJson(`/api/snapshot?symbol=${state.symbol}&candles=800`);
+    const body = await readJson(`/api/snapshot?symbol=${symbol}&candles=800`);
+    if (seq !== snapshotSeq || symbol !== state.symbol) return;
     state.mode = body.mode;
     state.source = body.source;
     applySnapshot(body.snapshot, body.note);
     return;
   }
   state.source = "sample";
-  const body = await loadStaticBody(state.symbol);
+  const body = await loadStaticBody(symbol);
+  if (seq !== snapshotSeq || symbol !== state.symbol) return;
   if (state.mode === "live") {
     if (!state.liveSnap) state.liveSnap = structuredClone(body.snapshot);
     applySnapshot(state.liveSnap, staticNote());
@@ -112,7 +180,9 @@ function staticNote() {
 
 function applySnapshot(snap, note) {
   if (!snap) return;
+  const prev = state.snapshot?.candles || [];
   state.snapshot = snap;
+  reanchorView(prev, snap.candles || []);
   $("last-price").textContent = fmt(snap.last_price);
   $("cvd").textContent = snap.cvd;
   $("cvd").style.color = snap.cvd >= 0 ? "var(--green)" : "var(--red)";
@@ -121,7 +191,6 @@ function applySnapshot(snap, note) {
   $("banner").textContent = note || bannerText();
   $("mode-hist").classList.toggle("active", state.mode === "historical");
   $("mode-live").classList.toggle("active", state.mode === "live");
-  $("candle-meta").textContent = `${snap.candles.length} bars · delta ${snap.candles.at(-1)?.delta ?? 0}`;
   $("vp-meta").textContent = `7-day range · VA ${fmt(snap.volume_profile.val)} – ${fmt(snap.volume_profile.vah)}`;
   $("vp-panel").classList.toggle("hidden-panel", !layerOn("show-vp"));
   $("tpo-panel").classList.toggle("hidden-panel", !layerOn("show-tpo"));
@@ -142,35 +211,125 @@ function bannerText() {
   return `${state.mode} · ${state.source}`;
 }
 
-function gexLevelBelongs(lvl, last) {
-  if (!last || !lvl?.price) return false;
-  return Math.abs(lvl.price - last) / Math.abs(last) <= 0.08;
+function clamp(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, n));
 }
 
-function visibleGexLevels(snap, lo, hi) {
-  const last = snap.last_price;
-  const levels = snap.gex?.levels || [];
-  return levels.filter((lvl) => gexLevelBelongs(lvl, last) && lvl.price >= lo && lvl.price <= hi);
+function visibleCount(candles) {
+  const n = candles.length;
+  const minCount = Math.min(MIN_VISIBLE_BARS, n);
+  const count = state.view.count == null ? n : state.view.count;
+  return clamp(count, minCount, n);
+}
+
+function reanchorView(prevCandles, nextCandles) {
+  const n = nextCandles.length;
+  if (!n) return;
+  const count = visibleCount(nextCandles);
+  state.view.count = count;
+  if (state.view.autoFollow || state.view.startNs == null || !prevCandles.length) {
+    state.view.start = Math.max(0, n - count);
+    state.view.startNs = nextCandles[Math.floor(state.view.start)]?.start_ns ?? nextCandles[0].start_ns;
+    updateFollowButton();
+    return;
+  }
+  const frac = state.view.start - Math.floor(state.view.start);
+  let idx = nextCandles.findIndex((c) => c.start_ns === state.view.startNs);
+  if (idx < 0) idx = nextCandles.findIndex((c) => c.start_ns >= state.view.startNs);
+  if (idx < 0) idx = Math.max(0, n - count);
+  state.view.start = clamp(idx + frac, 0, Math.max(0, n - count));
+  const edge = nextCandles[Math.floor(state.view.start)];
+  state.view.startNs = edge ? edge.start_ns : nextCandles[0].start_ns;
+  if (state.view.start + count >= n - 0.35) {
+    state.view.autoFollow = true;
+    state.view.start = Math.max(0, n - count);
+  }
+  updateFollowButton();
+}
+
+function syncFollowFromStart(candles) {
+  const n = candles.length;
+  const count = visibleCount(candles);
+  state.view.count = count;
+  state.view.start = clamp(state.view.start, 0, Math.max(0, n - count));
+  const nearRight = state.view.start + count >= n - 0.35;
+  state.view.autoFollow = nearRight;
+  if (nearRight) state.view.start = Math.max(0, n - count);
+  const edge = candles[Math.floor(state.view.start)];
+  state.view.startNs = edge ? edge.start_ns : null;
+  updateFollowButton();
+}
+
+function updateFollowButton() {
+  const btn = $("zoom-follow");
+  if (btn) btn.classList.toggle("hidden", state.view.autoFollow);
+}
+
+function resetChartView() {
+  const candles = state.snapshot?.candles || [];
+  state.view.count = candles.length || null;
+  state.view.autoFollow = true;
+  state.view.yAuto = true;
+  state.view.yLo = null;
+  state.view.yHi = null;
+  state.view.start = Math.max(0, candles.length - (state.view.count || 0));
+  state.view.startNs = candles[Math.floor(state.view.start)]?.start_ns ?? null;
+  updateFollowButton();
+  if (state.snapshot) drawChart(state.snapshot);
+}
+
+function followLatest() {
+  const candles = state.snapshot?.candles || [];
+  const count = visibleCount(candles);
+  state.view.autoFollow = true;
+  state.view.count = count;
+  state.view.start = Math.max(0, candles.length - count);
+  state.view.startNs = candles[Math.floor(state.view.start)]?.start_ns ?? null;
+  updateFollowButton();
+  if (state.snapshot) drawChart(state.snapshot);
 }
 
 function keyGexLevels(snap) {
-  const last = snap.last_price;
-  return (snap.gex?.levels || []).filter((lvl) => gexLevelBelongs(lvl, last) && (lvl.kind === "call_wall" || lvl.kind === "put_wall" || lvl.kind === "gamma_flip"));
+  return (snap.gex?.levels || []).filter((lvl) => lvl.kind === "call_wall" || lvl.kind === "put_wall" || lvl.kind === "gamma_flip");
 }
 
-function priceRange(snap) {
-  const candles = snap.candles || [];
+function gexChartLevels(snap) {
+  const levels = [...(snap.gex?.levels || [])];
+  const seen = new Set(levels.map((lvl) => `${lvl.kind}:${Math.round((lvl.price || 0) * 100)}`));
+  const wallPrices = new Set(
+    levels.filter((lvl) => lvl.kind === "call_wall" || lvl.kind === "put_wall").map((lvl) => Math.round(lvl.price * 100))
+  );
+  for (const strike of snap.gex?.strikes || []) {
+    if (!strike || strike.net_gex == null || Math.abs(strike.net_gex) <= 0) continue;
+    const key = Math.round(strike.strike * 100);
+    if (wallPrices.has(key)) continue;
+    const id = `major:${key}`;
+    if (seen.has(id) || levels.some((lvl) => Math.abs(lvl.price - strike.strike) < 1e-9 && lvl.kind === "major")) continue;
+    levels.push({
+      kind: "major",
+      price: strike.strike,
+      net_gex: strike.net_gex,
+      label: `GEX · ${Math.round(strike.strike)} · ${fmtGex(strike.net_gex)}`,
+    });
+    seen.add(id);
+  }
+  return levels;
+}
+
+function autoPriceRange(snap, candles, start, count) {
+  const n = candles.length;
+  const i0 = Math.max(0, Math.floor(start));
+  const i1 = Math.min(n - 1, Math.ceil(start + count) - 1);
   let lo = Infinity, hi = -Infinity;
-  for (const c of candles) {
-    lo = Math.min(lo, c.low);
-    hi = Math.max(hi, c.high);
+  for (let i = i0; i <= i1; i++) {
+    lo = Math.min(lo, candles[i].low);
+    hi = Math.max(hi, candles[i].high);
   }
   if (!Number.isFinite(lo)) return { lo: 0, hi: 1 };
   if (layerOn("show-gex")) {
     const last = snap.last_price || ((lo + hi) / 2);
     const reach = Math.max((hi - lo) * 1.8, Math.abs(last) * 0.008, 8);
     for (const lvl of keyGexLevels(snap)) {
-      if (!gexLevelBelongs(lvl, last)) continue;
       if (Math.abs(lvl.price - last) <= reach) {
         lo = Math.min(lo, lvl.price);
         hi = Math.max(hi, lvl.price);
@@ -181,10 +340,20 @@ function priceRange(snap) {
   return { lo: lo - pad, hi: hi + pad };
 }
 
+function currentPriceRange(snap, candles, start, count) {
+  if (!state.view.yAuto && state.view.yLo != null && state.view.yHi != null && state.view.yHi > state.view.yLo) {
+    return { lo: state.view.yLo, hi: state.view.yHi };
+  }
+  const range = autoPriceRange(snap, candles, start, count);
+  state.view.yLo = range.lo;
+  state.view.yHi = range.hi;
+  return range;
+}
+
 function candleIndex(candles, ts) {
   if (!candles.length) return -1;
   if (ts < candles[0].start_ns) return -1;
-  const lastEnd = candles.at(-1).start_ns + 15e9;
+  const lastEnd = candles.at(-1).start_ns + CANDLE_NS;
   if (ts > lastEnd) return candles.length - 1;
   return candles.findIndex((c, i) => ts >= c.start_ns && (i === candles.length - 1 || ts < candles[i + 1].start_ns));
 }
@@ -194,34 +363,63 @@ function bubbleRadius(size, minSize, maxSize) {
   return 5 + t * 9;
 }
 
+function layoutChart(w, h, candles) {
+  const left = 8;
+  const right = w - 86;
+  const top = 16;
+  const axisH = 28;
+  const bottom = h - axisH;
+  const n = candles.length;
+  const count = visibleCount(candles);
+  let start = state.view.autoFollow ? Math.max(0, n - count) : state.view.start;
+  start = clamp(start, 0, Math.max(0, n - count));
+  state.view.start = start;
+  state.view.count = count;
+  const slot = (right - left) / Math.max(count, 1);
+  const xAt = (idx) => left + (idx - start + 0.5) * slot;
+  return { left, right, top, bottom, axisH, start, count, slot, xAt, n };
+}
+
 function drawChart(snap) {
   const canvas = $("chart");
   const { ctx, w, h } = prepareCanvas(canvas, chartHeight());
   const candles = snap.candles || [];
   state.hits = [];
   if (!candles.length) return;
-  const { lo, hi } = priceRange(snap);
-  const left = 8, right = w - 86, top = 16, bottom = h - 24;
+  const geom = layoutChart(w, h, candles);
+  const { left, right, top, bottom, start, count, slot, xAt } = geom;
+  const { lo, hi } = currentPriceRange(snap, candles, start, count);
   const y = (px) => top + (hi - px) / (hi - lo) * (bottom - top);
-  const slot = (right - left) / candles.length;
-  const xAt = (idx) => left + idx * slot + slot / 2;
-  state.chartGeom = { left, right, top, bottom, lo, hi, slot, candles };
+  state.chartGeom = { left, right, top, bottom, lo, hi, slot, start, count, candles, w, h, xAt };
 
   ctx.strokeStyle = "#223044";
   ctx.fillStyle = "#8ea0b5";
   ctx.font = "11px sans-serif";
+  const yTicks = [];
   for (let i = 0; i <= 4; i++) {
     const px = lo + (hi - lo) * i / 4;
     const yy = y(px);
+    yTicks.push(yy);
     ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(right, yy); ctx.stroke();
     ctx.fillText(fmt(px), right + 6, yy + 3);
   }
 
-  if (layerOn("show-gex")) drawGexLines(ctx, snap, { left, right, y, lo, hi, bottom });
+  const timeTicks = buildTimeTicks(candles, geom);
+  drawTimescale(ctx, geom, timeTicks, h);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, right - left, bottom - top);
+  ctx.clip();
+
+  if (layerOn("show-gex")) drawGexLines(ctx, snap, { left, right, y, lo, hi, bottom, yTicks });
   if (layerOn("show-vp")) drawProfileRefs(ctx, snap, { left, right, y, lo, hi });
   if (layerOn("show-tpo")) drawTpoRefs(ctx, snap, { left, right, y, lo, hi });
 
-  candles.forEach((c, i) => {
+  const i0 = Math.max(0, Math.floor(start) - 1);
+  const i1 = Math.min(candles.length - 1, Math.ceil(start + count) + 1);
+  for (let i = i0; i <= i1; i++) {
+    const c = candles[i];
     const x = xAt(i);
     const up = c.close >= c.open;
     ctx.strokeStyle = up ? "#3dd68c" : "#ff6b7a";
@@ -234,26 +432,23 @@ function drawChart(snap) {
     const botBody = y(Math.min(c.open, c.close));
     const bw = Math.max(2, slot * 0.55);
     ctx.fillRect(x - bw / 2, topBody, bw, Math.max(1, botBody - topBody));
-    if (layerOn("show-footprint") && slot >= 7) {
-      ctx.fillStyle = c.delta >= 0 ? "#7ddeb0" : "#f0a0a8";
-      ctx.font = "9px sans-serif";
-      const label = String(c.delta);
-      ctx.fillText(label, x - ctx.measureText(label).width / 2, Math.min(bottom - 2, y(c.low) + 11));
-    }
-  });
+    drawFootprintOnCandle(ctx, c, { x, y, slot, bottom, bw });
+  }
 
-  const start = candles[0].start_ns;
-  const end = candles.at(-1).start_ns + 15e9;
+  const visStartTs = candles[Math.max(0, Math.floor(start))].start_ns;
+  const visEndIdx = Math.min(candles.length - 1, Math.ceil(start + count) - 1);
+  const visEndTs = candles[visEndIdx].start_ns + CANDLE_NS;
 
   if (layerOn("show-absorption")) {
-    drawAbsorptionLayer(ctx, snap, { candles, start, end, xAt, y, right, left });
+    drawAbsorptionLayer(ctx, snap, { candles, start: visStartTs, end: visEndTs, xAt, y, right, left });
   }
   if (layerOn("show-big")) {
     (snap.big_trades || []).forEach((trade) => {
-      if (trade.ts_event < start || trade.ts_event > end) return;
+      if (trade.ts_event < visStartTs || trade.ts_event > visEndTs) return;
       const idx = candleIndex(candles, trade.ts_event);
       if (idx < 0) return;
       const x = xAt(idx);
+      if (x < left - 12 || x > right + 12) return;
       const yy = y(trade.price);
       const r = bubbleRadius(trade.size, 40, 80);
       ctx.beginPath();
@@ -272,38 +467,205 @@ function drawChart(snap) {
     });
   }
   if (layerOn("show-options")) {
-    drawOptionsLayer(ctx, snap, { candles, start, end, xAt, y });
+    drawOptionsLayer(ctx, snap, { candles, start: visStartTs, end: visEndTs, xAt, y, left, right });
+  }
+  ctx.restore();
+
+  if (layerOn("show-gex")) drawGexEdgeMarkers(ctx, snap, { left, right, lo, hi, bottom });
+  drawCrosshair(ctx, snap, { ...geom, lo, hi, y, h, timeTicks, candles });
+  updateChartMeta(snap, candles, start, count);
+}
+
+function drawFootprintOnCandle(ctx, candle, geom) {
+  if (!layerOn("show-footprint")) return;
+  const { x, y, slot, bottom, bw } = geom;
+  if (slot >= 28) {
+    const levels = [...(candle.footprint?.levels || [])].sort((a, b) => b.price - a.price);
+    ctx.font = slot >= 46 ? "10px sans-serif" : "9px sans-serif";
+    levels.forEach((lvl) => {
+      const yy = y(lvl.price);
+      const text = `${lvl.bid_volume}×${lvl.ask_volume}`;
+      ctx.fillStyle = lvl.buy_imbalance ? "#3dd68c" : lvl.sell_imbalance ? "#ff6b7a" : "#c5d4e6";
+      ctx.fillText(text, x - Math.min(bw * 0.9, ctx.measureText(text).width / 2), yy + 3);
+    });
+    return;
+  }
+  if (slot >= 7) {
+    ctx.fillStyle = candle.delta >= 0 ? "#7ddeb0" : "#f0a0a8";
+    ctx.font = "9px sans-serif";
+    const label = String(candle.delta);
+    ctx.fillText(label, x - ctx.measureText(label).width / 2, Math.min(bottom - 2, y(candle.low) + 11));
   }
 }
 
-function drawGexLines(ctx, snap, geom) {
-  const { left, right, y, lo, hi } = geom;
-  const inView = visibleGexLevels(snap, lo, hi);
-  const offscreen = keyGexLevels(snap).filter((lvl) => lvl.price < lo || lvl.price > hi);
-  const levels = inView.slice().sort((a, b) => b.price - a.price);
-  const placed = [];
-  offscreen.forEach((lvl) => {
-    const above = lvl.price > hi;
-    const yy = above ? 12 : (geom.bottom ? geom.bottom - 4 : 12);
-    const style = gexStyle(lvl.kind);
-    const text = `${lvl.label} ${above ? "↑" : "↓"}`;
-    ctx.font = "10px sans-serif";
-    const tw = ctx.measureText(text).width;
-    const tx = Math.max(left + 4, right - tw - 8);
-    ctx.fillStyle = "rgba(13,20,28,.9)";
-    ctx.fillRect(tx - 3, yy - 10, tw + 6, 13);
-    ctx.fillStyle = style.color;
-    ctx.fillText(text, tx, yy);
-    placed.push(yy);
+function buildTimeTicks(candles, geom) {
+  const { start, count, slot, left } = geom;
+  const i0 = Math.max(0, Math.floor(start));
+  const i1 = Math.min(candles.length - 1, Math.ceil(start + count) - 1);
+  if (i1 < i0) return [];
+  const spanNs = Math.max(CANDLE_NS, candles[i1].start_ns - candles[i0].start_ns + CANDLE_NS);
+  const pxPerSec = slot / 15;
+  let stepSec = 1800;
+  let withSeconds = false;
+  if (slot >= 22) {
+    stepSec = 15;
+    withSeconds = true;
+  } else if (slot >= 12) {
+    stepSec = 30;
+    withSeconds = true;
+  } else if (slot >= 6) {
+    stepSec = 60;
+    withSeconds = true;
+  } else if (spanNs <= 45 * 60e9) {
+    stepSec = 300;
+  } else if (spanNs <= 2 * 3600e9) {
+    stepSec = 900;
+  } else {
+    stepSec = 1800;
+  }
+  if (pxPerSec * stepSec < 52) {
+    const needed = 52 / Math.max(pxPerSec, 0.01);
+    const choices = [15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+    stepSec = choices.find((s) => s >= needed) || 3600;
+    withSeconds = stepSec < 60 || slot >= 10;
+  }
+
+  const ticks = [];
+  let lastLabelX = -Infinity;
+  let prevDate = null;
+  for (let i = i0; i <= i1; i++) {
+    const ts = candles[i].start_ns;
+    const parts = nyParts(ts);
+    const secOfDay = Number(parts.hour) * 3600 + Number(parts.minute) * 60 + Number(parts.second);
+    const dateChanged = prevDate && parts.dateKey !== prevDate;
+    prevDate = parts.dateKey;
+    const onStep = secOfDay % stepSec === 0;
+    if (!onStep && !dateChanged && i !== i0) continue;
+    const x = left + (i - start + 0.5) * slot;
+    const label = dateChanged || (i === i0 && ticks.length === 0 && slot < 8)
+      ? `${fmtNyDate(ts)} ${fmtNyTime(ts, withSeconds)}`
+      : fmtNyTime(ts, withSeconds);
+    const width = Math.max(36, label.length * 6.2);
+    if (x - lastLabelX < width && !dateChanged) continue;
+    ticks.push({ i, x, ts, label, dateChanged: Boolean(dateChanged || (i === i0 && slot < 8)), withSeconds });
+    lastLabelX = x;
+  }
+  return ticks;
+}
+
+function drawTimescale(ctx, geom, ticks, h) {
+  const { left, right, bottom } = geom;
+  ctx.strokeStyle = "#2a3b50";
+  ctx.beginPath();
+  ctx.moveTo(left, bottom + 0.5);
+  ctx.lineTo(right, bottom + 0.5);
+  ctx.stroke();
+  ticks.forEach((tick) => {
+    ctx.strokeStyle = tick.dateChanged ? "rgba(90,167,255,.35)" : "rgba(34,48,68,.9)";
+    ctx.beginPath();
+    ctx.moveTo(tick.x, geom.top);
+    ctx.lineTo(tick.x, bottom);
+    ctx.stroke();
+    ctx.font = tick.dateChanged ? "bold 11px sans-serif" : "11px sans-serif";
+    ctx.fillStyle = tick.dateChanged ? "#9ad0ff" : "#8ea0b5";
+    const tw = ctx.measureText(tick.label).width;
+    const tx = clamp(tick.x - tw / 2, left, right - tw);
+    ctx.fillText(tick.label, tx, h - 8);
   });
+}
+
+function drawCrosshair(ctx, snap, geom) {
+  if (state.view.dragging || state.view.hoverX == null || state.view.hoverY == null) return;
+  const candles = geom.candles || snap.candles || [];
+  if (!candles.length) return;
+  const { left, right, top, bottom, start, slot } = geom;
+  const mx = state.view.hoverX;
+  const my = state.view.hoverY;
+  if (mx < left || mx > right || my < top || my > bottom) return;
+  const idx = clamp(Math.round(start + (mx - left) / slot - 0.5), 0, candles.length - 1);
+  const candle = candles[idx];
+  const x = geom.xAt(idx);
+  ctx.save();
+  ctx.strokeStyle = "rgba(197,212,230,.7)";
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(x, top);
+  ctx.lineTo(x, bottom);
+  ctx.moveTo(left, my);
+  ctx.lineTo(right, my);
+  ctx.stroke();
+  ctx.restore();
+
+  const price = geom.hi - (my - top) / (bottom - top) * (geom.hi - geom.lo);
+  drawAxisPill(ctx, fmt(price), right + 4, my, "#1f6feb", "#e7eef7", "left");
+  const timeLabel = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)}`;
+  drawAxisPill(ctx, timeLabel, x, bottom + 14, "#1f6feb", "#e7eef7", "center");
+
+  const ohlc = $("chart-ohlc");
+  if (ohlc) {
+    const deltaColor = candle.delta >= 0 ? "var(--green)" : "var(--red)";
+    ohlc.innerHTML = `<b>${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)}</b> · O ${fmt(candle.open)} H ${fmt(candle.high)} L ${fmt(candle.low)} C ${fmt(candle.close)} · Vol ${candle.volume} · Δ <span style="color:${deltaColor}">${candle.delta}</span>`;
+  }
+}
+
+function drawAxisPill(ctx, text, x, y, bg, fg, align) {
+  ctx.font = "11px sans-serif";
+  const tw = ctx.measureText(text).width;
+  const padX = 6;
+  const w = tw + padX * 2;
+  const h = 16;
+  let left = align === "center" ? x - w / 2 : x;
+  if (align === "center") {
+    const geom = state.chartGeom;
+    if (geom) left = clamp(left, geom.left, geom.right - w);
+  }
+  const top = y - h / 2;
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(left, top, w, h, 4);
+  else ctx.rect(left, top, w, h);
+  ctx.fill();
+  ctx.fillStyle = fg;
+  ctx.fillText(text, left + padX, y + 4);
+}
+
+function updateChartMeta(snap, candles, start, count) {
+  const n = candles.length;
+  const shown = Math.min(n, Math.round(count));
+  $("candle-meta").textContent = `${shown}/${n} bars · delta ${candles.at(-1)?.delta ?? 0}`;
+  if (state.view.hoverX == null) {
+    const ohlc = $("chart-ohlc");
+    if (ohlc) ohlc.textContent = state.view.autoFollow ? "Hover a candle for OHLCV" : "Panned history · Follow jumps to latest";
+  }
+}
+
+function gexStyle(kind, net) {
+  if (kind === "call_wall") return { color: "#3dd68c", width: 1.7, dash: [], alpha: 0.95 };
+  if (kind === "put_wall") return { color: "#ff6b7a", width: 1.7, dash: [], alpha: 0.95 };
+  if (kind === "gamma_flip") return { color: "#f5d76e", width: 1.5, dash: [6, 4], alpha: 0.95 };
+  const positive = (net || 0) >= 0;
+  return { color: positive ? "#4fd2c2" : "#ff8aa0", width: 1, dash: [2, 4], alpha: 0.72 };
+}
+
+function drawGexLines(ctx, snap, geom) {
+  const { left, right, y, lo, hi, yTicks } = geom;
+  const levels = gexChartLevels(snap)
+    .filter((lvl) => lvl.price >= lo && lvl.price <= hi)
+    .sort((a, b) => {
+      const rank = (k) => (k === "call_wall" || k === "put_wall" || k === "gamma_flip" ? 0 : 1);
+      return rank(a.kind) - rank(b.kind) || b.price - a.price;
+    });
+  const placed = [];
+  const tickYs = yTicks || [];
+
   levels.forEach((lvl) => {
     const yy = y(lvl.price);
-    const style = gexStyle(lvl.kind);
+    const style = gexStyle(lvl.kind, lvl.net_gex);
     ctx.save();
     ctx.strokeStyle = style.color;
     ctx.lineWidth = style.width;
     ctx.setLineDash(style.dash);
-    ctx.globalAlpha = lvl.kind === "major" ? 0.7 : 0.95;
+    ctx.globalAlpha = style.alpha;
     ctx.beginPath();
     ctx.moveTo(left, yy);
     ctx.lineTo(right, yy);
@@ -311,11 +673,22 @@ function drawGexLines(ctx, snap, geom) {
     ctx.restore();
 
     const text = lvl.label || `${lvl.kind} · ${fmt(lvl.price, 0)}`;
-    ctx.font = "10px sans-serif";
+    ctx.font = lvl.kind === "major" ? "10px sans-serif" : "bold 10px sans-serif";
     const tw = ctx.measureText(text).width;
     let labelY = yy - 3;
-    for (const prev of placed) {
-      if (Math.abs(labelY - prev) < 13) labelY = prev + 13;
+    const collide = (yPos) => placed.some((prev) => Math.abs(yPos - prev) < 13) || tickYs.some((ty) => Math.abs(yPos - ty) < 10);
+    let guard = 0;
+    while (collide(labelY) && guard < 8) {
+      labelY += 13;
+      guard += 1;
+    }
+    if (collide(labelY) && lvl.kind === "major") {
+      state.hits.push({
+        x: (left + right) / 2, y: yy, r: 8, kind: "gex", wide: true, left, right,
+        title: text,
+        lines: [`Price ${fmt(lvl.price)}`, lvl.net_gex != null ? `Net ${fmtGex(lvl.net_gex)}` : "Zero-gamma regime line"],
+      });
+      return;
     }
     placed.push(labelY);
     const tx = Math.max(left + 4, right - tw - 8);
@@ -343,11 +716,21 @@ function drawGexLines(ctx, snap, geom) {
   }
 }
 
-function gexStyle(kind) {
-  if (kind === "call_wall") return { color: "#3dd68c", width: 1.6, dash: [] };
-  if (kind === "put_wall") return { color: "#ff6b7a", width: 1.6, dash: [] };
-  if (kind === "gamma_flip") return { color: "#f5d76e", width: 1.4, dash: [6, 4] };
-  return { color: "#7f93ab", width: 1, dash: [2, 4] };
+function drawGexEdgeMarkers(ctx, snap, geom) {
+  const { left, right, lo, hi, bottom } = geom;
+  keyGexLevels(snap).filter((lvl) => lvl.price < lo || lvl.price > hi).forEach((lvl) => {
+    const above = lvl.price > hi;
+    const yy = above ? 12 : bottom - 6;
+    const style = gexStyle(lvl.kind, lvl.net_gex);
+    const text = `${lvl.label} ${above ? "↑" : "↓"}`;
+    ctx.font = "10px sans-serif";
+    const tw = ctx.measureText(text).width;
+    const tx = left + 6;
+    ctx.fillStyle = "rgba(13,20,28,.9)";
+    ctx.fillRect(tx - 3, yy - 10, tw + 6, 13);
+    ctx.fillStyle = style.color;
+    ctx.fillText(text, tx, yy);
+  });
 }
 
 function placeLeftLabels(items) {
@@ -422,19 +805,19 @@ function drawTpoRefs(ctx, snap, geom) {
 }
 
 function drawAbsorptionLayer(ctx, snap, geom) {
-  const { candles, start, end, xAt, y, right } = geom;
+  const { candles, start, end, xAt, y, right, left } = geom;
   const linked = snap.sweep_absorptions || [];
   const linkedKeys = new Set(linked.map((e) => `${Math.round(e.price * 100)}:${e.aggressor}`));
 
   linked.forEach((ev) => {
-    if (ev.ts_event < start - 15e9 || ev.sweep_ts > end) return;
+    if (ev.ts_event < start - CANDLE_NS || ev.sweep_ts > end) return;
     const idx = candleIndex(candles, ev.ts_event);
     if (idx < 0) return;
     const x = xAt(idx);
     const yy = y(ev.price);
     const buyer = ev.absorbed_side === "buyer";
     const color = buyer ? "#3dd68c" : "#ff6b7a";
-    const zoneEndTs = ev.mitigated && ev.zone_end_ns ? ev.zone_end_ns : candles.at(-1).start_ns + 15e9;
+    const zoneEndTs = ev.mitigated && ev.zone_end_ns ? ev.zone_end_ns : candles.at(-1).start_ns + CANDLE_NS;
     const endIdx = Math.max(idx, candleIndex(candles, Math.min(zoneEndTs, end)));
     const x2 = xAt(Math.max(idx, endIdx));
     ctx.fillStyle = buyer ? "rgba(61,214,140,.10)" : "rgba(255,107,122,.10)";
@@ -458,16 +841,18 @@ function drawAbsorptionLayer(ctx, snap, geom) {
     ctx.font = "9px sans-serif";
     const txt = String(ev.absorbed_contracts);
     ctx.fillText(txt, x - ctx.measureText(txt).width / 2, yy + 3);
-    state.hits.push({
-      x, y: yy, r: r + 4, kind: "sweep-absorb",
-      title: `${buyer ? "Buyer" : "Seller"} absorption`,
-      lines: [
-        `Swept ${fmt(ev.start_price)} → ${fmt(ev.end_price)} · ${ev.levels_swept} levels`,
-        `Absorbed ${ev.absorbed_contracts} contracts · ${ev.aggressor} aggressor`,
-        `${ev.mode}${ev.reloaded ? " · reload" : ""}${ev.iceberg ? " · iceberg" : ""}`,
-        `${fmtTs(ev.sweep_ts)} → ${fmtTs(ev.ts_event)}${ev.mitigated ? " · mitigated" : " · zone active"}`,
-      ],
-    });
+    if (x >= left - 8 && x <= right + 8) {
+      state.hits.push({
+        x, y: yy, r: r + 4, kind: "sweep-absorb",
+        title: `${buyer ? "Buyer" : "Seller"} absorption`,
+        lines: [
+          `Swept ${fmt(ev.start_price)} → ${fmt(ev.end_price)} · ${ev.levels_swept} levels`,
+          `Absorbed ${ev.absorbed_contracts} contracts · ${ev.aggressor} aggressor`,
+          `${ev.mode}${ev.reloaded ? " · reload" : ""}${ev.iceberg ? " · iceberg" : ""}`,
+          `${fmtTs(ev.sweep_ts)} → ${fmtTs(ev.ts_event)}${ev.mitigated ? " · mitigated" : " · zone active"}`,
+        ],
+      });
+    }
   });
 
   (snap.absorptions || []).forEach((ev) => {
@@ -478,6 +863,7 @@ function drawAbsorptionLayer(ctx, snap, geom) {
     const idx = candleIndex(candles, ev.ts_event);
     if (idx < 0) return;
     const x = xAt(idx);
+    if (x < left - 8 || x > right + 8) return;
     const yy = y(ev.price);
     const buyer = ev.aggressor === "sell";
     const color = buyer ? "#3dd68c" : "#ff6b7a";
@@ -499,7 +885,7 @@ function drawAbsorptionLayer(ctx, snap, geom) {
 }
 
 function drawOptionsLayer(ctx, snap, geom) {
-  const { candles, start, end, xAt, y } = geom;
+  const { candles, start, end, xAt, y, left, right } = geom;
   const prints = (snap.options_flow || []).filter((p) => p.notable !== false && (p.notable || p.block || p.sweep || (p.premium || 0) >= 25000));
   prints.forEach((p) => {
     if (p.ts_event < start || p.ts_event > end) return;
@@ -508,6 +894,7 @@ function drawOptionsLayer(ctx, snap, geom) {
     const idx = candleIndex(candles, p.ts_event);
     if (idx < 0) return;
     const x = xAt(idx);
+    if (x < left - 10 || x > right + 10) return;
     const yy = y(px);
     const isCall = p.kind === "call";
     const bullish = (isCall && p.aggressor === "buy") || (!isCall && p.aggressor === "sell");
@@ -565,19 +952,26 @@ function hitAt(mx, my) {
   return null;
 }
 
-function onChartMove(ev) {
+function canvasPoint(ev) {
   const canvas = $("chart");
-  const tip = $("chart-tooltip");
-  if (!state.snapshot) return;
   const rect = canvas.getBoundingClientRect();
-  const mx = ev.clientX - rect.left;
-  const my = ev.clientY - rect.top;
+  return { mx: ev.clientX - rect.left, my: ev.clientY - rect.top, rect };
+}
+
+function onChartMove(ev) {
+  const tip = $("chart-tooltip");
+  if (!state.snapshot || !state.chartGeom) return;
+  const { mx, my, rect } = canvasPoint(ev);
+  state.view.hoverX = mx;
+  state.view.hoverY = my;
+  if (state.view.dragging) {
+    tip.classList.add("hidden");
+    return;
+  }
   const hit = hitAt(mx, my);
   const nextStrike = hit?.kind === "option" ? hit.strike : null;
-  if (nextStrike !== state.hoverStrike) {
-    state.hoverStrike = nextStrike;
-    drawChart(state.snapshot);
-  }
+  if (nextStrike !== state.hoverStrike) state.hoverStrike = nextStrike;
+  drawChart(state.snapshot);
   if (!hit) {
     tip.classList.add("hidden");
     return;
@@ -588,6 +982,143 @@ function onChartMove(ev) {
   const top = Math.min(rect.height - 90, Math.max(8, my + 12));
   tip.style.left = `${left}px`;
   tip.style.top = `${top}px`;
+}
+
+function zoomAt(mx, factor) {
+  const candles = state.snapshot?.candles || [];
+  const geom = state.chartGeom;
+  if (!candles.length || !geom) return;
+  const n = candles.length;
+  const minCount = Math.min(MIN_VISIBLE_BARS, n);
+  const oldCount = visibleCount(candles);
+  const nextCount = clamp(oldCount * factor, minCount, n);
+  const frac = clamp((mx - geom.left) / Math.max(1, geom.right - geom.left), 0, 1);
+  const idxAtCursor = state.view.start + frac * oldCount;
+  const keepFollow = state.view.autoFollow && frac >= 0.92;
+  state.view.count = nextCount;
+  state.view.start = idxAtCursor - frac * nextCount;
+  syncFollowFromStart(candles);
+  if (keepFollow) {
+    state.view.autoFollow = true;
+    state.view.start = Math.max(0, n - nextCount);
+    state.view.startNs = candles[Math.floor(state.view.start)]?.start_ns ?? null;
+    updateFollowButton();
+  }
+  drawChart(state.snapshot);
+}
+
+function onChartWheel(ev) {
+  if (!state.snapshot) return;
+  ev.preventDefault();
+  const { mx } = canvasPoint(ev);
+  const pinch = ev.ctrlKey || ev.metaKey;
+  const intensity = pinch ? 0.01 : 0.0018;
+  const factor = Math.exp(ev.deltaY * intensity);
+  zoomAt(mx, factor);
+}
+
+function onPointerDown(ev) {
+  if (!state.chartGeom) return;
+  const canvas = $("chart");
+  canvas.setPointerCapture?.(ev.pointerId);
+  state.view.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  if (state.view.pointers.size === 2) {
+    const pts = [...state.view.pointers.values()];
+    state.view.pinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    state.view.pinchCount = visibleCount(state.snapshot?.candles || []);
+    state.view.dragging = true;
+    state.view.dragMode = "pinch";
+    $("chart-tooltip").classList.add("hidden");
+    return;
+  }
+  const { mx, my } = canvasPoint(ev);
+  const geom = state.chartGeom;
+  state.view.dragging = true;
+  state.view.moved = false;
+  state.view.dragOriginX = mx;
+  state.view.dragOriginY = my;
+  state.view.dragStart = state.view.start;
+  state.view.dragYLo = geom.lo;
+  state.view.dragYHi = geom.hi;
+  state.view.dragMode = mx >= geom.right ? "y" : "pan";
+  canvas.style.cursor = state.view.dragMode === "y" ? "ns-resize" : "grabbing";
+  $("chart-tooltip").classList.add("hidden");
+}
+
+function onPointerMove(ev) {
+  if (state.view.pointers.has(ev.pointerId)) {
+    state.view.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  }
+  if (state.view.dragMode === "pinch" && state.view.pointers.size === 2) {
+    const pts = [...state.view.pointers.values()];
+    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    if (state.view.pinchDist > 8 && dist > 8) {
+      const candles = state.snapshot?.candles || [];
+      const geom = state.chartGeom;
+      const rect = $("chart").getBoundingClientRect();
+      const midX = ((pts[0].x + pts[1].x) / 2) - rect.left;
+      const factor = state.view.pinchDist / dist;
+      const n = candles.length;
+      const minCount = Math.min(MIN_VISIBLE_BARS, n);
+      const nextCount = clamp(state.view.pinchCount * factor, minCount, n);
+      const oldCount = visibleCount(candles);
+      const frac = clamp((midX - geom.left) / Math.max(1, geom.right - geom.left), 0, 1);
+      const idxAtCursor = state.view.start + frac * oldCount;
+      state.view.count = nextCount;
+      state.view.start = idxAtCursor - frac * nextCount;
+      syncFollowFromStart(candles);
+      drawChart(state.snapshot);
+    }
+    return;
+  }
+  if (!state.view.dragging || !state.chartGeom || !state.snapshot) {
+    onChartMove(ev);
+    return;
+  }
+  const { mx, my } = canvasPoint(ev);
+  const dx = mx - state.view.dragOriginX;
+  const dy = my - state.view.dragOriginY;
+  if (Math.hypot(dx, dy) > 3) state.view.moved = true;
+  const candles = state.snapshot.candles || [];
+  if (state.view.dragMode === "y") {
+    const span = state.view.dragYHi - state.view.dragYLo;
+    const scale = Math.exp(dy / 180);
+    const mid = (state.view.dragYLo + state.view.dragYHi) / 2;
+    const nextSpan = Math.max(span * 0.08, span * scale);
+    state.view.yAuto = false;
+    state.view.yLo = mid - nextSpan / 2;
+    state.view.yHi = mid + nextSpan / 2;
+    drawChart(state.snapshot);
+    return;
+  }
+  const slot = state.chartGeom.slot || 1;
+  state.view.start = state.view.dragStart - dx / slot;
+  syncFollowFromStart(candles);
+  drawChart(state.snapshot);
+}
+
+function onPointerUp(ev) {
+  state.view.pointers.delete(ev.pointerId);
+  if (state.view.pointers.size < 2 && state.view.dragMode === "pinch") {
+    state.view.dragging = false;
+    state.view.dragMode = null;
+  }
+  if (state.view.pointers.size === 0) {
+    state.view.dragging = false;
+    state.view.dragMode = null;
+    $("chart").style.cursor = "crosshair";
+  }
+}
+
+function onChartDblClick(ev) {
+  if (!state.chartGeom) return;
+  const { mx } = canvasPoint(ev);
+  if (mx >= state.chartGeom.right) {
+    state.view.yAuto = true;
+    if (state.snapshot) drawChart(state.snapshot);
+    return;
+  }
+  resetChartView();
 }
 
 function drawProfile(snap) {
@@ -845,6 +1376,7 @@ function startStaticLive() {
 }
 
 async function setMode(mode) {
+  snapshotSeq += 1;
   if (!state.staticMode) {
     try {
       const body = await readJson("/api/mode", {
@@ -895,9 +1427,11 @@ function redraw() {
 }
 
 $("symbol").onchange = async (e) => {
+  snapshotSeq += 1;
   state.symbol = e.target.value;
   state.liveSnap = null;
   state.liveStep = 0;
+  state.view = defaultView();
   await loadSnapshot();
   if (state.staticMode && state.mode === "live") startStaticLive();
 };
@@ -909,13 +1443,32 @@ $("mode-live").onclick = () => setMode("live");
 ["show-footprint", "show-absorption", "show-options", "show-gex", "show-big", "show-vp", "show-tpo"].forEach((id) => {
   $(id).onchange = redraw;
 });
-$("chart").addEventListener("mousemove", onChartMove);
+$("zoom-in").onclick = () => {
+  const geom = state.chartGeom;
+  if (!geom) return;
+  const anchor = state.view.autoFollow ? geom.right - 8 : (geom.left + geom.right) / 2;
+  zoomAt(anchor, 0.7);
+};
+$("zoom-out").onclick = () => {
+  const geom = state.chartGeom;
+  if (!geom) return;
+  const anchor = state.view.autoFollow ? geom.right - 8 : (geom.left + geom.right) / 2;
+  zoomAt(anchor, 1.4);
+};
+$("zoom-reset").onclick = () => resetChartView();
+$("zoom-follow").onclick = () => followLatest();
+$("chart").addEventListener("wheel", onChartWheel, { passive: false });
+$("chart").addEventListener("pointerdown", onPointerDown);
+$("chart").addEventListener("pointermove", onPointerMove);
+$("chart").addEventListener("pointerup", onPointerUp);
+$("chart").addEventListener("pointercancel", onPointerUp);
+$("chart").addEventListener("dblclick", onChartDblClick);
 $("chart").addEventListener("mouseleave", () => {
   $("chart-tooltip").classList.add("hidden");
-  if (state.hoverStrike != null) {
-    state.hoverStrike = null;
-    if (state.snapshot) drawChart(state.snapshot);
-  }
+  state.view.hoverX = null;
+  state.view.hoverY = null;
+  if (state.hoverStrike != null) state.hoverStrike = null;
+  if (state.snapshot) drawChart(state.snapshot);
 });
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.onclick = () => {
