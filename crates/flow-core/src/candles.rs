@@ -19,6 +19,12 @@ pub struct Candle {
     pub delta: i64,
     pub trade_count: u32,
     pub cvd: i64,
+    /// Lowest running delta reached while the bar was open.
+    #[serde(default)]
+    pub min_delta: i64,
+    /// Highest running delta reached while the bar was open.
+    #[serde(default)]
+    pub max_delta: i64,
     pub footprint: FootprintBar,
 }
 
@@ -43,6 +49,9 @@ struct WorkingCandle {
     buy_volume: u64,
     sell_volume: u64,
     trade_count: u32,
+    running_delta: i64,
+    min_delta: i64,
+    max_delta: i64,
     footprint: FootprintBar,
 }
 
@@ -86,6 +95,9 @@ impl CandleBuilder {
                 buy_volume: 0,
                 sell_volume: 0,
                 trade_count: 0,
+                running_delta: 0,
+                min_delta: 0,
+                max_delta: 0,
                 footprint: FootprintBar::new(self.tick_size, self.footprint_cfg),
             });
         }
@@ -100,14 +112,18 @@ impl CandleBuilder {
         match side {
             Side::Buy => {
                 cur.buy_volume += size;
+                cur.running_delta += size as i64;
                 self.cvd += size as i64;
             }
             Side::Sell => {
                 cur.sell_volume += size;
+                cur.running_delta -= size as i64;
                 self.cvd -= size as i64;
             }
             Side::None => {}
         }
+        cur.min_delta = cur.min_delta.min(cur.running_delta);
+        cur.max_delta = cur.max_delta.max(cur.running_delta);
         cur.footprint
             .add(tick_index(trade.price, self.tick_size), side, trade.size);
     }
@@ -132,6 +148,8 @@ impl CandleBuilder {
                 delta: cur.buy_volume as i64 - cur.sell_volume as i64,
                 trade_count: cur.trade_count,
                 cvd: self.cvd,
+                min_delta: cur.min_delta,
+                max_delta: cur.max_delta,
                 footprint,
             };
             self.finished.push(candle);
@@ -159,6 +177,8 @@ impl CandleBuilder {
                 delta: cur.buy_volume as i64 - cur.sell_volume as i64,
                 trade_count: cur.trade_count,
                 cvd: self.cvd,
+                min_delta: cur.min_delta,
+                max_delta: cur.max_delta,
                 footprint,
             });
         }
@@ -228,7 +248,30 @@ mod tests {
         assert_eq!(bars[0].delta, 0);
         assert_eq!(bars[0].cvd, 0);
         assert_eq!(bars[0].trade_count, 3);
+        assert_eq!(bars[0].min_delta, -1);
+        assert_eq!(bars[0].max_delta, 2);
+        assert_eq!(bars[0].footprint.levels.len(), 3);
+        assert_eq!(bars[0].footprint.rows.len(), 3);
         assert_eq!(bars[1].volume, 4);
         assert_eq!(bars[1].cvd, 4);
+        assert_eq!(bars[1].min_delta, 0);
+        assert_eq!(bars[1].max_delta, 4);
+    }
+
+    #[test]
+    fn candle_json_round_trip_keeps_footprint_rows_and_delta_extremes() {
+        let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 100);
+        let t0 = 1_700_000_000_000_000_000;
+        b.on_trade(&trade(t0, 100.00, 5, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 + 1, 100.25, 2, Side::Sell), Side::Sell);
+        let candle = b.candles().pop().unwrap();
+        let json = serde_json::to_string(&candle).unwrap();
+        let restored: Candle = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.min_delta, candle.min_delta);
+        assert_eq!(restored.max_delta, candle.max_delta);
+        assert_eq!(restored.footprint.rows, candle.footprint.rows);
+        assert_eq!(restored.footprint.levels.len(), 2);
+        assert!(json.contains("\"rows\""));
+        assert!(json.contains("\"min_delta\""));
     }
 }

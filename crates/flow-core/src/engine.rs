@@ -8,7 +8,7 @@ use crate::absorption::{
 use crate::big_trades::{BigTrade, BigTradeConfig, BigTradeDetector};
 use crate::book::RestingBook;
 use crate::candles::{Candle, CandleBuilder};
-use crate::footprint::FootprintConfig;
+use crate::footprint::{FootprintConfig, FOOTPRINT_SCHEMA_VERSION};
 use crate::gex::{DealerConvention, GexEngine, GexProfile};
 use crate::options_flow::{OptionsFlowConfig, OptionsFlowEngine, OptionsPrint};
 use crate::roots::{matches_parent_root, parent_future_root};
@@ -67,6 +67,9 @@ pub struct SymbolInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Footprint/cache schema. Version 2 adds compact rows plus min/max delta.
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub symbol: String,
     pub root: String,
     pub last_price: Option<f64>,
@@ -82,6 +85,10 @@ pub struct Snapshot {
     pub options_flow: Vec<OptionsPrint>,
     pub gex: GexProfile,
     pub symbols: Vec<SymbolInfo>,
+}
+
+fn default_schema_version() -> u32 {
+    FOOTPRINT_SCHEMA_VERSION
 }
 
 struct FutureState {
@@ -270,11 +277,15 @@ impl AnalyticsEngine {
         if candles.len() > candle_limit {
             candles = candles.split_off(candles.len() - candle_limit);
         }
+        for candle in &mut candles {
+            candle.footprint.hydrate_from_rows();
+        }
         let last_price = fut.last_price.map(price_to_f64);
         let spot = last_price.unwrap_or(0.0);
         let gex = self.gex.profile_for(Some(root), spot, self.last_ts.max(1));
         let fut = self.futures.get(&fut_id)?;
         Some(Snapshot {
+            schema_version: FOOTPRINT_SCHEMA_VERSION,
             symbol: fut.def.symbol.clone(),
             root: fut.def.root.clone(),
             last_price,
