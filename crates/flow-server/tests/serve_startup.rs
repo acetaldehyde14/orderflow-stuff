@@ -1,0 +1,130 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn http_get(port: u16, path: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).unwrap();
+    buf
+}
+
+struct KillOnDrop(Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serve_binds_before_slow_history_finishes() {
+    let port = free_port();
+    let exe = env!("CARGO_BIN_EXE_flowline");
+    let child = Command::new(exe)
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--sample",
+        ])
+        .env("FLOWLINE_SIMULATE_FETCH_MS", "2500")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start flowline serve");
+    let _guard = KillOnDrop(child);
+
+    let started = Instant::now();
+    let mut health = String::new();
+    while started.elapsed() < Duration::from_secs(2) {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+            let _ = write!(
+                stream,
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            );
+            let mut buf = String::new();
+            if stream.read_to_string(&mut buf).is_ok() && buf.contains("\"ok\":true") {
+                health = buf;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        health.contains("\"ok\":true"),
+        "health should respond before the simulated fetch delay"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "startup should bind in under 2s even with a 2.5s simulated fetch"
+    );
+
+    let status = http_get(port, "/api/status");
+    assert!(status.contains("\"loading\":true") || status.contains("\"loading\": true"));
+}
+
+#[test]
+fn history_refresh_and_cache_endpoints_exist() {
+    let port = free_port();
+    let exe = env!("CARGO_BIN_EXE_flowline");
+    let cache_dir = std::env::temp_dir().join(format!("flowline-serve-cache-{}", port));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let child = Command::new(exe)
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--sample",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start flowline serve");
+    let _guard = KillOnDrop(child);
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            let status = http_get(port, "/api/status");
+            if (status.contains("\"loading\":false") || status.contains("\"loading\": false"))
+                && (status.contains("\"source\":\"sample\"") || status.contains("\"source\": \"sample\""))
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let cache = http_get(port, "/api/cache");
+    assert!(cache.contains("\"enabled\":true") || cache.contains("\"enabled\": true"));
+    let history = http_get(port, "/api/history?symbol=ES&range=1d&refresh=true");
+    assert!(history.contains("\"snapshot\""));
+    let bypass = http_get(port, "/api/history?symbol=ES&range=1d&cache=false");
+    assert!(bypass.contains("\"snapshot\""));
+}

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::profile::value_area;
 use crate::types::{tick_price, Side};
@@ -44,32 +45,28 @@ pub struct FootprintLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FootprintRow(pub f64, pub u64, pub u64);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// In-memory tick cell. One sorted vec replaces the old `levels` + `rows` +
+/// `BTreeMap` triple that used to live on every finished candle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FootprintCell {
+    pub tick: i32,
+    pub bid: u32,
+    pub ask: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct FootprintBar {
     pub tick_size: f64,
-    #[serde(default)]
-    pub levels: Vec<FootprintLevel>,
-    /// Compact sorted `[price, bid_vol, ask_vol]` tuples. Clients may rebuild
-    /// `levels` from these rows when the verbose objects are omitted.
-    #[serde(default)]
-    pub rows: Vec<FootprintRow>,
-    #[serde(default)]
+    /// Compact sorted tick cells. API `levels` / `rows` are derived on serialize.
+    pub cells: Vec<FootprintCell>,
     pub unfinished_high: bool,
-    #[serde(default)]
     pub unfinished_low: bool,
-    #[serde(default)]
     pub stacked_buy: Vec<(f64, f64)>,
-    #[serde(default)]
     pub stacked_sell: Vec<(f64, f64)>,
-    #[serde(default)]
     pub poc: Option<f64>,
-    #[serde(default)]
     pub vah: Option<f64>,
-    #[serde(default)]
     pub val: Option<f64>,
-    #[serde(skip)]
     cfg: FootprintConfig,
-    #[serde(skip)]
     raw: BTreeMap<i64, (u64, u64)>,
 }
 
@@ -77,8 +74,7 @@ impl FootprintBar {
     pub fn new(tick_size: f64, cfg: FootprintConfig) -> Self {
         Self {
             tick_size,
-            levels: Vec::new(),
-            rows: Vec::new(),
+            cells: Vec::new(),
             unfinished_high: false,
             unfinished_low: false,
             stacked_buy: Vec::new(),
@@ -106,8 +102,7 @@ impl FootprintBar {
     }
 
     pub fn finalize(&mut self) {
-        self.levels.clear();
-        self.rows.clear();
+        self.cells.clear();
         self.stacked_buy.clear();
         self.stacked_sell.clear();
         self.unfinished_high = false;
@@ -116,86 +111,208 @@ impl FootprintBar {
         self.vah = None;
         self.val = None;
         if self.raw.is_empty() {
-            self.hydrate_from_rows();
-            return;
-        }
-
-        let total: u64 = self.raw.values().map(|(b, a)| b + a).sum();
-        let avg = total as f64 / self.raw.len() as f64;
-        let ticks: Vec<i64> = self.raw.keys().copied().collect();
-
-        for &tick in &ticks {
-            let (bid, ask) = self.raw[&tick];
-            let below = self.raw.get(&(tick - 1)).map(|v| v.0).unwrap_or(0);
-            let above = self.raw.get(&(tick + 1)).map(|v| v.1).unwrap_or(0);
-            let buy_imbalance = ask >= self.cfg.min_volume as u64
-                && below > 0
-                && (ask as f64) >= self.cfg.imbalance_ratio * below as f64;
-            let sell_imbalance = bid >= self.cfg.min_volume as u64
-                && above > 0
-                && (bid as f64) >= self.cfg.imbalance_ratio * above as f64;
-            let vol = bid + ask;
-            let price = tick_price(tick, self.tick_size);
-            self.levels.push(FootprintLevel {
-                price,
-                bid_volume: bid,
-                ask_volume: ask,
-                delta: ask as i64 - bid as i64,
-                buy_imbalance,
-                sell_imbalance,
-                high_volume_node: avg > 0.0 && vol as f64 >= self.cfg.hvn_multiple * avg,
-            });
-            self.rows.push(FootprintRow(price, bid, ask));
-        }
-
-        if let (Some(low), Some(high)) = (self.levels.first(), self.levels.last()) {
-            self.unfinished_low = low.bid_volume > 0 && low.ask_volume > 0;
-            self.unfinished_high = high.bid_volume > 0 && high.ask_volume > 0;
-        }
-
-        self.stacked_buy = stacked_ranges(&self.levels, true, self.cfg.stack_len);
-        self.stacked_sell = stacked_ranges(&self.levels, false, self.cfg.stack_len);
-        self.apply_value_area();
-    }
-
-    /// Rebuild verbose `levels` from compact `rows` after a cache/JSON load.
-    pub fn hydrate_from_rows(&mut self) {
-        if !self.levels.is_empty() || self.rows.is_empty() {
-            if self.poc.is_none() {
-                self.apply_value_area();
+            if self.cells.is_empty() {
+                return;
             }
+            self.rebuild_from_cells();
             return;
         }
-        self.levels = self
-            .rows
+
+        self.cells = self
+            .raw
             .iter()
-            .map(|row| FootprintLevel {
-                price: row.0,
-                bid_volume: row.1,
-                ask_volume: row.2,
-                delta: row.2 as i64 - row.1 as i64,
-                buy_imbalance: false,
-                sell_imbalance: false,
-                high_volume_node: false,
+            .map(|(&tick, &(bid, ask))| FootprintCell {
+                tick: tick as i32,
+                bid: bid.min(u32::MAX as u64) as u32,
+                ask: ask.min(u32::MAX as u64) as u32,
             })
             .collect();
-        self.apply_value_area();
+        self.raw.clear();
+        self.rebuild_from_cells();
     }
 
-    fn apply_value_area(&mut self) {
-        if self.levels.is_empty() {
+    /// Rebuild derived fields from compact cells after a cache/JSON load.
+    pub fn hydrate_from_rows(&mut self) {
+        if self.cells.is_empty() {
             return;
         }
-        let weights: Vec<f64> = self
-            .levels
+        if self.poc.is_none() {
+            self.rebuild_from_cells();
+        }
+    }
+
+    pub fn levels(&self) -> Vec<FootprintLevel> {
+        self.materialize_levels()
+    }
+
+    pub fn rows(&self) -> Vec<FootprintRow> {
+        self.cells
+            .iter()
+            .map(|cell| {
+                FootprintRow(
+                    tick_price(cell.tick as i64, self.tick_size),
+                    cell.bid as u64,
+                    cell.ask as u64,
+                )
+            })
+            .collect()
+    }
+
+    fn rebuild_from_cells(&mut self) {
+        let levels = self.materialize_levels();
+        if let (Some(low), Some(high)) = (levels.first(), levels.last()) {
+            self.unfinished_low = low.bid_volume > 0 && low.ask_volume > 0;
+            self.unfinished_high = high.bid_volume > 0 && high.ask_volume > 0;
+        } else {
+            self.unfinished_low = false;
+            self.unfinished_high = false;
+        }
+        self.stacked_buy = stacked_ranges(&levels, true, self.cfg.stack_len);
+        self.stacked_sell = stacked_ranges(&levels, false, self.cfg.stack_len);
+        self.apply_value_area(&levels);
+    }
+
+    fn materialize_levels(&self) -> Vec<FootprintLevel> {
+        if self.cells.is_empty() {
+            return Vec::new();
+        }
+        let total: u64 = self
+            .cells
+            .iter()
+            .map(|c| c.bid as u64 + c.ask as u64)
+            .sum();
+        let avg = total as f64 / self.cells.len() as f64;
+        let by_tick: BTreeMap<i32, &FootprintCell> =
+            self.cells.iter().map(|c| (c.tick, c)).collect();
+        self.cells
+            .iter()
+            .map(|cell| {
+                let below = by_tick
+                    .get(&(cell.tick - 1))
+                    .map(|c| c.bid as u64)
+                    .unwrap_or(0);
+                let above = by_tick
+                    .get(&(cell.tick + 1))
+                    .map(|c| c.ask as u64)
+                    .unwrap_or(0);
+                let ask = cell.ask as u64;
+                let bid = cell.bid as u64;
+                let buy_imbalance = ask >= self.cfg.min_volume as u64
+                    && below > 0
+                    && (ask as f64) >= self.cfg.imbalance_ratio * below as f64;
+                let sell_imbalance = bid >= self.cfg.min_volume as u64
+                    && above > 0
+                    && (bid as f64) >= self.cfg.imbalance_ratio * above as f64;
+                let vol = bid + ask;
+                FootprintLevel {
+                    price: tick_price(cell.tick as i64, self.tick_size),
+                    bid_volume: bid,
+                    ask_volume: ask,
+                    delta: ask as i64 - bid as i64,
+                    buy_imbalance,
+                    sell_imbalance,
+                    high_volume_node: avg > 0.0 && vol as f64 >= self.cfg.hvn_multiple * avg,
+                }
+            })
+            .collect()
+    }
+
+    fn apply_value_area(&mut self, levels: &[FootprintLevel]) {
+        if levels.is_empty() {
+            return;
+        }
+        let weights: Vec<f64> = levels
             .iter()
             .map(|lvl| (lvl.bid_volume + lvl.ask_volume) as f64)
             .collect();
         if let Some(va) = value_area(&weights, 0.70) {
-            self.poc = Some(self.levels[va.poc_index].price);
-            self.vah = Some(self.levels[va.vah_index].price);
-            self.val = Some(self.levels[va.val_index].price);
+            self.poc = Some(levels[va.poc_index].price);
+            self.vah = Some(levels[va.vah_index].price);
+            self.val = Some(levels[va.val_index].price);
         }
+    }
+
+    fn cells_from_rows(tick_size: f64, rows: &[FootprintRow]) -> Vec<FootprintCell> {
+        let tick = tick_size.max(1e-9);
+        let mut cells: Vec<FootprintCell> = rows
+            .iter()
+            .map(|row| FootprintCell {
+                tick: (row.0 / tick).round() as i32,
+                bid: row.1.min(u32::MAX as u64) as u32,
+                ask: row.2.min(u32::MAX as u64) as u32,
+            })
+            .collect();
+        cells.sort_by_key(|c| c.tick);
+        cells
+    }
+}
+
+impl Serialize for FootprintBar {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let levels = self.materialize_levels();
+        let rows = self.rows();
+        let mut state = serializer.serialize_struct("FootprintBar", 10)?;
+        state.serialize_field("tick_size", &self.tick_size)?;
+        state.serialize_field("levels", &levels)?;
+        state.serialize_field("rows", &rows)?;
+        state.serialize_field("unfinished_high", &self.unfinished_high)?;
+        state.serialize_field("unfinished_low", &self.unfinished_low)?;
+        state.serialize_field("stacked_buy", &self.stacked_buy)?;
+        state.serialize_field("stacked_sell", &self.stacked_sell)?;
+        state.serialize_field("poc", &self.poc)?;
+        state.serialize_field("vah", &self.vah)?;
+        state.serialize_field("val", &self.val)?;
+        state.end()
+    }
+}
+
+#[derive(Deserialize)]
+struct FootprintBarDe {
+    tick_size: f64,
+    #[serde(default)]
+    levels: Vec<FootprintLevel>,
+    #[serde(default)]
+    rows: Vec<FootprintRow>,
+    #[serde(default)]
+    unfinished_high: bool,
+    #[serde(default)]
+    unfinished_low: bool,
+    #[serde(default)]
+    stacked_buy: Vec<(f64, f64)>,
+    #[serde(default)]
+    stacked_sell: Vec<(f64, f64)>,
+    #[serde(default)]
+    poc: Option<f64>,
+    #[serde(default)]
+    vah: Option<f64>,
+    #[serde(default)]
+    val: Option<f64>,
+}
+
+impl<'de> Deserialize<'de> for FootprintBar {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = FootprintBarDe::deserialize(deserializer)?;
+        let rows = if !raw.rows.is_empty() {
+            raw.rows
+        } else {
+            raw.levels
+                .iter()
+                .map(|lvl| FootprintRow(lvl.price, lvl.bid_volume, lvl.ask_volume))
+                .collect()
+        };
+        let mut bar = FootprintBar::new(raw.tick_size, FootprintConfig::default());
+        bar.cells = FootprintBar::cells_from_rows(raw.tick_size, &rows);
+        bar.unfinished_high = raw.unfinished_high;
+        bar.unfinished_low = raw.unfinished_low;
+        bar.stacked_buy = raw.stacked_buy;
+        bar.stacked_sell = raw.stacked_sell;
+        bar.poc = raw.poc;
+        bar.vah = raw.vah;
+        bar.val = raw.val;
+        if bar.poc.is_none() {
+            bar.hydrate_from_rows();
+        }
+        Ok(bar)
     }
 }
 
@@ -277,14 +394,17 @@ mod tests {
         bar.add(402, Side::Sell, 8);
         bar.finalize();
 
-        let mid = bar.levels.iter().find(|l| (l.price - 100.25).abs() < 1e-9).unwrap();
+        let levels = bar.levels();
+        let mid = levels.iter().find(|l| (l.price - 100.25).abs() < 1e-9).unwrap();
         assert!(mid.buy_imbalance);
         assert_eq!(mid.delta, 35);
         assert!(bar.unfinished_high);
         assert!(bar.unfinished_low);
-        assert_eq!(bar.rows.len(), 3);
-        assert_eq!(bar.rows[1], FootprintRow(100.25, 5, 40));
+        assert_eq!(bar.rows().len(), 3);
+        assert_eq!(bar.rows()[1], FootprintRow(100.25, 5, 40));
         assert_eq!(bar.poc, Some(100.25));
+        assert!(bar.raw.is_empty(), "raw map must be dropped after finalize");
+        assert_eq!(bar.cells.len(), 3);
     }
 
     #[test]
@@ -313,7 +433,7 @@ mod tests {
         bar.add(403, Side::Buy, 9); // 100.75
         bar.finalize();
 
-        let grouped = bucket_levels(&bar.levels, 0.25, 4);
+        let grouped = bucket_levels(&bar.levels(), 0.25, 4);
         assert_eq!(grouped.len(), 1);
         assert!((grouped[0].price - 100.00).abs() < 1e-9);
         assert_eq!(grouped[0].bid_volume, 7);
@@ -337,9 +457,20 @@ mod tests {
         compact.as_object_mut().unwrap().remove("levels");
         let mut restored: FootprintBar = serde_json::from_value(compact).unwrap();
         restored.hydrate_from_rows();
-        assert_eq!(restored.levels.len(), 2);
-        assert_eq!(restored.levels[0].bid_volume, 8);
-        assert_eq!(restored.levels[1].ask_volume, 12);
+        assert_eq!(restored.levels().len(), 2);
+        assert_eq!(restored.levels()[0].bid_volume, 8);
+        assert_eq!(restored.levels()[1].ask_volume, 12);
         assert_eq!(restored.poc, bar.poc);
+        assert!(restored.raw.is_empty());
+    }
+
+    #[test]
+    fn compact_cell_is_twelve_bytes() {
+        assert_eq!(std::mem::size_of::<FootprintCell>(), 12);
+        let verbose = std::mem::size_of::<FootprintLevel>();
+        assert!(
+            std::mem::size_of::<FootprintCell>() * 2 < verbose,
+            "compact cell should be far smaller than a verbose level ({verbose} bytes)"
+        );
     }
 }

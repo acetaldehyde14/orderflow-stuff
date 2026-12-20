@@ -91,6 +91,7 @@ fn default_schema_version() -> u32 {
     FOOTPRINT_SCHEMA_VERSION
 }
 
+#[derive(Clone)]
 struct FutureState {
     def: Instrument,
     candles: CandleBuilder,
@@ -126,6 +127,7 @@ impl FutureState {
     }
 }
 
+#[derive(Clone)]
 pub struct AnalyticsEngine {
     cfg: EngineConfig,
     instruments: HashMap<u32, Instrument>,
@@ -269,20 +271,18 @@ impl AnalyticsEngine {
         fut.absorption.evaluate(trade, &fut.book);
     }
 
-    pub fn snapshot(&mut self, root: &str, candle_limit: usize) -> Option<Snapshot> {
+    pub fn snapshot(&self, root: &str, candle_limit: usize) -> Option<Snapshot> {
         let fut_id = self.front_month_id(root)?;
         let symbols = self.symbol_infos();
         let fut = self.futures.get(&fut_id)?;
-        let mut candles = fut.candles.candles();
-        if candles.len() > candle_limit {
-            candles = candles.split_off(candles.len() - candle_limit);
-        }
+        let mut candles = fut.candles.candles_tail(candle_limit);
         for candle in &mut candles {
             candle.footprint.hydrate_from_rows();
         }
         let last_price = fut.last_price.map(price_to_f64);
         let spot = last_price.unwrap_or(0.0);
-        let gex = self.gex.profile_for(Some(root), spot, self.last_ts.max(1));
+        let mut gex_engine = self.gex.clone();
+        let gex = gex_engine.profile_for(Some(root), spot, self.last_ts.max(1));
         let fut = self.futures.get(&fut_id)?;
         Some(Snapshot {
             schema_version: FOOTPRINT_SCHEMA_VERSION,

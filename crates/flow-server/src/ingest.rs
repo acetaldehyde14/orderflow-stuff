@@ -117,32 +117,112 @@ pub async fn fetch_historical_bundle(
     start: OffsetDateTime,
     end: OffsetDateTime,
 ) -> Result<Vec<MarketEvent>> {
-    let fut_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.FUT")).collect();
-    let opt_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.OPT")).collect();
-    let def_start = definition_fetch_start(start);
     let mut events = Vec::new();
-    events.extend(fetch_historical(dataset, &fut_symbols, def_start, end, Schema::Definition).await?);
-    match fetch_historical(dataset, &opt_symbols, def_start, end, Schema::Definition).await {
-        Ok(mut chunk) => events.append(&mut chunk),
-        Err(err) => tracing::warn!("options definition fetch skipped: {err:#}"),
-    }
-    for (chunk_start, chunk_end) in day_chunks(start, end) {
-        tracing::info!("fetching GLBX history {chunk_start} .. {chunk_end}");
-        for schema in [Schema::Tbbo, Schema::Mbp10, Schema::Statistics] {
-            events.extend(fetch_historical(dataset, &fut_symbols, chunk_start, chunk_end, schema).await?);
-        }
-        for schema in [Schema::Tbbo, Schema::Statistics] {
-            match fetch_historical(dataset, &opt_symbols, chunk_start, chunk_end, schema).await {
-                Ok(mut chunk) => events.append(&mut chunk),
-                Err(err) => tracing::warn!("options historical fetch skipped: {err:#}"),
-            }
-        }
-    }
+    stream_historical_bundle(dataset, roots, start, end, None, |chunk, _, _| {
+        events.extend(chunk);
+        Ok(())
+    })
+    .await?;
     events.sort_by_key(|e| match e {
         MarketEvent::Definition(_) => 0,
         other => other.ts_event(),
     });
     Ok(events)
+}
+
+pub fn history_chunk_count(start: OffsetDateTime, end: OffsetDateTime) -> u32 {
+    (day_chunks(start, end).len() as u32).saturating_add(1)
+}
+
+/// Stream Databento history one definition snapshot plus day-sized chunks.
+/// Each callback receives a compact event vec that the caller should ingest
+/// immediately; raw buffers are dropped after the callback returns.
+pub async fn stream_historical_bundle<F>(
+    dataset: &str,
+    roots: &[String],
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    cache: Option<&crate::cache::DiskCache>,
+    mut on_chunk: F,
+) -> Result<bool>
+where
+    F: FnMut(Vec<MarketEvent>, u32, u32) -> Result<()>,
+{
+    let fut_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.FUT")).collect();
+    let opt_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.OPT")).collect();
+    let def_start = definition_fetch_start(start);
+    let days = day_chunks(start, end);
+    let total = days.len() as u32 + 1;
+    let mut cache_hit = cache.map(|c| c.enabled()).unwrap_or(false);
+
+    let def_key = crate::cache::chunk_key(
+        dataset,
+        "definition",
+        &roots.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+        &def_start.to_string(),
+        &end.to_string(),
+    );
+    let mut defs = if let Some(cache) = cache {
+        cache.read_chunk(&def_key, true)?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if defs.is_empty() {
+        cache_hit = false;
+        defs.extend(fetch_historical(dataset, &fut_symbols, def_start, end, Schema::Definition).await?);
+        match fetch_historical(dataset, &opt_symbols, def_start, end, Schema::Definition).await {
+            Ok(mut chunk) => defs.append(&mut chunk),
+            Err(err) => tracing::warn!("options definition fetch skipped: {err:#}"),
+        }
+        if let Some(cache) = cache {
+            cache.write_chunk(&def_key, &defs, true)?;
+        }
+    }
+    defs.sort_by_key(|e| match e {
+        MarketEvent::Definition(_) => 0,
+        other => other.ts_event(),
+    });
+    on_chunk(defs, 1, total)?;
+
+    for (i, (chunk_start, chunk_end)) in days.into_iter().enumerate() {
+        tracing::info!("fetching GLBX history {chunk_start} .. {chunk_end}");
+        let key = crate::cache::chunk_key(
+            dataset,
+            "day",
+            &roots.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+            &chunk_start.to_string(),
+            &chunk_end.to_string(),
+        );
+        let complete = crate::cache::chunk_is_complete_day(
+            chunk_end.unix_timestamp(),
+            OffsetDateTime::now_utc().unix_timestamp(),
+        );
+        let mut chunk = if let Some(cache) = cache {
+            cache.read_chunk(&key, false)?.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if chunk.is_empty() {
+            cache_hit = false;
+            for schema in [Schema::Tbbo, Schema::Mbp10, Schema::Statistics] {
+                chunk.extend(
+                    fetch_historical(dataset, &fut_symbols, chunk_start, chunk_end, schema).await?,
+                );
+            }
+            for schema in [Schema::Tbbo, Schema::Statistics] {
+                match fetch_historical(dataset, &opt_symbols, chunk_start, chunk_end, schema).await {
+                    Ok(mut part) => chunk.append(&mut part),
+                    Err(err) => tracing::warn!("options historical fetch skipped: {err:#}"),
+                }
+            }
+            if let Some(cache) = cache {
+                cache.write_chunk(&key, &chunk, complete)?;
+            }
+        }
+        chunk.sort_by_key(|e| e.ts_event());
+        on_chunk(chunk, i as u32 + 2, total)?;
+    }
+    Ok(cache_hit)
 }
 
 pub struct LiveFeed {

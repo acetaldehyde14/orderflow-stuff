@@ -27,7 +27,8 @@ fn historical_sample_replay_matches_live_incremental_updates() {
     assert!(after.candles.len() >= mid.candles.len());
     assert_eq!(hist.schema_version, after.schema_version);
     let last = after.candles.last().expect("sample candle");
-    assert!(!last.footprint.levels.is_empty());
-    assert_eq!(last.footprint.levels.len(), last.footprint.rows.len());
+    assert!(!last.footprint.levels().is_empty());
+    assert_eq!(last.footprint.levels().len(), last.footprint.rows().len());
+    assert_eq!(last.footprint.cells.len(), last.footprint.rows().len());
     assert!(last.min_delta <= last.delta && last.delta <= last.max_delta);
 }

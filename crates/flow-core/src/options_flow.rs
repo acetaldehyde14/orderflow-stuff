@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,11 +36,11 @@ pub enum AggressorClass {
 pub struct OptionsPrint {
     pub ts_event: u64,
     pub instrument_id: u32,
-    pub symbol: String,
-    pub underlying: String,
+    pub symbol: Arc<str>,
+    pub underlying: Arc<str>,
     /// Parent future root (`ES` / `NQ`) after CME weekly/EOM mapping.
     #[serde(default)]
-    pub parent_root: String,
+    pub parent_root: Arc<str>,
     pub kind: InstrumentKind,
     pub strike: f64,
     pub expiration_ns: u64,
@@ -72,6 +73,7 @@ pub struct OptionsFlowEngine {
     cfg: OptionsFlowConfig,
     last_trade_px: HashMap<u32, i64>,
     last_print: HashMap<u32, LastPrint>,
+    intern: HashMap<String, Arc<str>>,
     pub tape: Vec<OptionsPrint>,
     max_tape: usize,
 }
@@ -82,6 +84,7 @@ impl OptionsFlowEngine {
             cfg,
             last_trade_px: HashMap::new(),
             last_print: HashMap::new(),
+            intern: HashMap::new(),
             tape: Vec::new(),
             max_tape,
         }
@@ -130,18 +133,23 @@ impl OptionsFlowEngine {
         );
 
         let px = price_to_f64(trade.price);
+        let underlying = def
+            .underlying
+            .clone()
+            .unwrap_or_else(|| def.root.clone());
+        let parent_root = crate::roots::parent_future_root(
+            def.underlying.as_deref().unwrap_or(""),
+        )
+        .or_else(|| crate::roots::parent_future_root(&def.root))
+        .or_else(|| crate::roots::parent_future_root(&def.symbol))
+        .unwrap_or(def.root.as_str())
+        .to_string();
         let print = OptionsPrint {
             ts_event: trade.ts_event,
             instrument_id: trade.instrument_id,
-            symbol: def.symbol.clone(),
-            underlying: def.underlying.clone().unwrap_or_else(|| def.root.clone()),
-            parent_root: crate::roots::parent_future_root(
-                def.underlying.as_deref().unwrap_or(""),
-            )
-            .or_else(|| crate::roots::parent_future_root(&def.root))
-            .or_else(|| crate::roots::parent_future_root(&def.symbol))
-            .unwrap_or(def.root.as_str())
-            .to_string(),
+            symbol: self.intern(&def.symbol),
+            underlying: self.intern(&underlying),
+            parent_root: self.intern(&parent_root),
             kind: def.kind,
             strike: def.strike.unwrap_or(0.0),
             expiration_ns: def.expiration_ns.unwrap_or(0),
@@ -177,6 +185,15 @@ impl OptionsFlowEngine {
             self.tape.drain(0..drop);
         }
         Some(print)
+    }
+
+    fn intern(&mut self, value: &str) -> Arc<str> {
+        if let Some(existing) = self.intern.get(value) {
+            return existing.clone();
+        }
+        let shared: Arc<str> = Arc::from(value);
+        self.intern.insert(value.to_string(), shared.clone());
+        shared
     }
 }
 

@@ -61,6 +61,17 @@ select, .mode-switch button, .tab {
 .banner {
   margin: 0; padding: 8px 16px; color: var(--amber); background: #1a160c; border-bottom: 1px solid #3a3014;
 }
+.cache-bar {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  padding: 8px 16px; border-bottom: 1px solid var(--line); background: #101820;
+}
+.cache-bar button {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; cursor: pointer;
+}
+.load-pill {
+  color: #9ad0ff; background: #101a28; border: 1px solid #243b55; border-radius: 999px; padding: 4px 10px;
+}
+.load-pill.hidden { display: none; }
 
 .layout {
   display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; padding: 12px;

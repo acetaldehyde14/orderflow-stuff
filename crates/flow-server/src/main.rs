@@ -1,6 +1,8 @@
+mod cache;
 mod dbn_map;
 mod history;
 mod ingest;
+mod loader;
 mod server;
 
 use std::net::SocketAddr;
@@ -9,6 +11,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
+
+use crate::cache::{cache_enabled_from_env, default_cache_dir, CacheConfig};
+use crate::server::ServeOptions;
 
 #[derive(Parser, Debug)]
 #[command(name = "flowline", about = "Futures order-flow and options analytics")]
@@ -37,6 +42,18 @@ enum Command {
         /// Historical lookback in hours, up to 168. Overrides --days when set.
         #[arg(long)]
         hours: Option<u32>,
+        /// Enable disk cache (`--cache` or `--cache=true|false`). Default on.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        cache: Option<bool>,
+        /// Disable the on-disk Databento cache.
+        #[arg(long)]
+        no_cache: bool,
+        /// Directory for compressed historical cache files.
+        #[arg(long, env = "FLOWLINE_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
+        /// TTL in seconds for today's partial/intraday cache chunk.
+        #[arg(long, env = "FLOWLINE_CACHE_TTL_SECS", default_value_t = 300)]
+        cache_ttl_secs: u64,
     },
     /// Load historical data, print a JSON snapshot, and exit.
     Historical {
@@ -86,9 +103,33 @@ async fn main() -> Result<()> {
             sample,
             days,
             hours,
+            cache,
+            no_cache,
+            cache_dir,
+            cache_ttl_secs,
         } => {
             let addr: SocketAddr = format!("{host}:{port}").parse()?;
-            server::serve(addr, dbn, sample, history::lookback_from_flags(days, hours)).await
+            let enabled = if no_cache {
+                false
+            } else if let Some(flag) = cache {
+                flag
+            } else {
+                cache_enabled_from_env().unwrap_or(true)
+            };
+            server::serve(
+                addr,
+                ServeOptions {
+                    dbn,
+                    force_sample: sample,
+                    lookback: history::lookback_from_flags(days, hours),
+                    cache: CacheConfig {
+                        enabled,
+                        dir: cache_dir.unwrap_or_else(default_cache_dir),
+                        ttl_secs: cache_ttl_secs,
+                    },
+                },
+            )
+            .await
         }
         Command::Historical {
             symbol,

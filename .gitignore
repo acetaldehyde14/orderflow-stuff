@@ -5,3 +5,5 @@
 *.dbn.zst
 /data
 .env
+.flowline-cache
+**/.flowline-cache
