@@ -33,10 +33,10 @@ public/                    same UI plus precomputed sample snapshots for static 
 | `src/lib.rs` | `PRICE_SCALE` (`1_000_000_000`), `UNDEF_PRICE`, `F_LAST` (`1 << 7`), price conversion, `flags_is_last` |
 | `src/types.rs` | `Side`, `Action`, `Instrument`, `Trade`, `Quote`, `BookUpdate`, `MarketEvent`, tick helpers |
 | `src/engine.rs` | `AnalyticsEngine`, `EngineConfig`, `Snapshot`. Feed events with `on_event` / `on_events`, read with `snapshot(root, candle_limit)` |
-| `src/candles.rs` | 15-second OHLCV, buy/sell volume, delta, CVD, embedded footprint |
+| `src/candles.rs` | 15-second OHLCV, buy/sell volume, delta, CVD, min/max delta, embedded footprint |
 | `src/profile.rs` | Shared POC and value-area expansion |
 | `src/volume_profile.rs` | Rolling volume profile by UTC day |
-| `src/footprint.rs` | Bid/ask imprint, diagonal imbalances, stacks, unfinished auctions, high-volume nodes |
+| `src/footprint.rs` | Bid/ask imprint, compact `[price, bid, ask]` rows, diagonal imbalances, stacks, unfinished auctions, high-volume nodes, per-bar POC/VA |
 | `src/tpo.rs` | RTH TPO letters, Initial Balance, TPO POC and value area |
 | `src/book.rs` | Resting book from MBO order updates and MBP level snapshots |
 | `src/sweeps.rs` | Multi-level sweep grouping |
@@ -58,14 +58,14 @@ Library entry points: `flow_core::AnalyticsEngine`, `flow_core::sample::generate
 | `src/ingest.rs` | Sample load, DBN file decode, Historical `get_range`, Live subscribe/start/next_record |
 | `src/dbn_map.rs` | Maps DBN records into `MarketEvent` |
 | `src/server.rs` | Bootstrap, live loop, HTTP routes, WebSocket, static files |
-| `static/index.html`, `static/styles.css`, `static/app.js` | Dark trading UI |
+| `static/index.html`, `static/styles.css`, `static/app.js`, `static/imprint.js` | Dark trading UI and Volume Imprint renderer |
 | `tests/cli_sample.rs` | `flowline historical --symbol ES --sample` prints an ESZ6 summary |
 
 Binary name: `flowline`.
 
 ### Frontend
 
-`public/` is a copy of the UI plus `sample-es.json` and `sample-nq.json`. The server looks for static files in this order: `public/`, `crates/flow-server/static/`, `static/`, then the crate `static/` directory. If you change the UI, update both `crates/flow-server/static/` and `public/`. The JSON snapshots are API responses from the sample tape; regenerate them from a running server if snapshot shape changes:
+`public/` is a copy of the UI plus `sample-es.json` and `sample-nq.json`. The server looks for static files in this order: `public/`, `crates/flow-server/static/`, `static/`, then the crate `static/` directory. If you change the UI, update both `crates/flow-server/static/` and `public/`, including `imprint.js`. The JSON snapshots are API responses from the sample tape; regenerate them from a running server if snapshot shape changes:
 
 ```bash
 curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=ES&candles=45000&range=7d' -o public/sample-es.json
@@ -74,7 +74,7 @@ curl -sS 'http://127.0.0.1:8080/api/snapshot?symbol=NQ&candles=45000&range=7d' -
 
 The browser calls `/api/health` first. If that fails, it loads the sample JSON and simulates live ticks locally. That path is for static hosting. Databento, DBN replay, and the real analytics loop require `flowline serve`.
 
-The main 15-second chart draws optional layers: footprint delta, sweep-absorption bubbles and zones, options-flow markers, labelled GEX horizontals, big-trade bubbles, and POC/VAH/VAL plus TPO IB/POC references. Toolbar toggles are Footprint, Sweeps / Absorption, Options Flow, GEX Lines, Big Trades, 7D Vol Profile, and TPO. A lookback selector next to Historical / Live chooses `6H`, `1D`, `3D`, or `7D`. Hover tooltips read the same snapshot fields in historical and live mode. The UI requests enough candles for the selected range (up to 45,000) so a 7-day window stays on screen. The chart opens on the latest ~240 bars and can zoom out or pan across the full loaded window.
+The main 15-second chart draws optional layers: footprint delta, sweep-absorption bubbles and zones, options-flow markers, labelled GEX horizontals, big-trade bubbles, and POC/VAH/VAL plus TPO IB/POC references. Toolbar toggles are Footprint, Sweeps / Absorption, Options Flow, GEX Lines, Big Trades, 7D Vol Profile, and TPO. A Volume Imprint group selects Off, Bid/Ask, Ladder, Profile, Delta, or Volume, plus tick interval, O/C Bar, and an Imprint Settings popover (naked POC, value area, imbalances, stacked S/R, absorption, summary profile, totals). A lookback selector next to Historical / Live chooses `6H`, `1D`, `3D`, or `7D`. Hover tooltips read the same snapshot fields in historical and live mode. The UI requests enough candles for the selected range (up to 45,000) so a 7-day window stays on screen. The chart opens on the latest ~240 bars and can zoom out or pan across the full loaded window.
 
 Chart navigation is client-side and survives the 350 ms live redraw. Wheel or pinch zooms horizontally around the cursor from the full loaded window down to about 12 bars. Dragging the plot pans both time and price. A vertical drag disengages Y auto-fit so Call Walls, the gamma flip, and Put Walls can be inspected off-screen. `Shift`+wheel or `Alt`+wheel scrolls price; a two-finger trackpad pan uses `deltaX` / `deltaY`. `↑` / `↓` nudge price, and `Auto Y` restores the automatic scale. Dragging the right price-axis gutter stretches or compresses Y; double-clicking that gutter, `Auto Y`, or Reset restores auto-fit to the visible candles plus nearby key GEX levels. A dashed crosshair shows a price pill, a New York time pill, and an OHLCV + delta readout. `+` / `−` / Reset sit in the chart header; Follow appears after the viewport leaves the right edge. Double-clicking the plot resets zoom and pan. If `autoFollow` is on, new candles advance the window; if the user panned into history, the viewport stays anchored by candle `start_ns`. Canvas drawing slices to the visible bar index range so 10,000–40,000 loaded bars stay responsive.
 
@@ -145,7 +145,7 @@ If the trade `side` is buy or sell, that side is used. Otherwise, at or above th
 
 `CANDLE_NS = 15_000_000_000`. Bucket start is `ts_event / CANDLE_NS * CANDLE_NS` (UTC epoch alignment).
 
-Each candle stores open, high, low, close, volume, buy volume, sell volume, `delta = buy_volume - sell_volume`, trade count, running CVD, and a footprint. Buy aggressor adds size to buy volume and CVD. Sell aggressor adds size to sell volume and subtracts from CVD. Unclassified prints add to volume and trade count only. The open candle is included in snapshots. At most `candle_capacity` (45,000) finished candles are kept. The HTTP snapshot returns the latest `candles` query value, clamped to 20..=45,000. When `candles` is omitted, the limit follows the lookback range: 2,000 for 6H, 8,000 for 1D, 24,000 for 3D, and 45,000 for 7D.
+Each candle stores open, high, low, close, volume, buy volume, sell volume, `delta = buy_volume - sell_volume`, trade count, running CVD, `min_delta` / `max_delta` reached while the bar was open, and a footprint. The footprint keeps verbose `levels` plus compact `rows` of `[price, bid_volume, ask_volume]`, and per-bar `poc` / `vah` / `val`. Snapshot `schema_version` is 2. Buy aggressor adds size to buy volume and CVD. Sell aggressor adds size to sell volume and subtracts from CVD. Unclassified prints add to volume and trade count only. The open candle is included in snapshots. At most `candle_capacity` (45,000) finished candles are kept. The HTTP snapshot returns the latest `candles` query value, clamped to 20..=45,000. When `candles` is omitted, the limit follows the lookback range: 2,000 for 6H, 8,000 for 1D, 24,000 for 3D, and 45,000 for 7D.
 
 ### Volume profile
 
@@ -303,7 +303,8 @@ UI changes need a browser check of historical sample, live simulated ticks, ES a
 - Candle buy/sell volume ignores unclassified prints. Volume profile and footprint split unclassified size in half.
 - Historical mode after a live session replays only the startup tape.
 - The live WebSocket broadcast is ES-centric. The UI symbol switch uses `GET /api/snapshot`.
-- `public/` and `crates/flow-server/static/` can drift. Change both.
+- `public/` and `crates/flow-server/static/` can drift. Change both, including `imprint.js`.
+- Tick-interval grouping for Volume Imprint is client-side. Snapshots keep raw tick rows so Auto / 1 / 2 / 4 / 8 / 16 can change without a re-fetch.
 - `docs/RESEARCH.md` records the design. A few implemented thresholds differ from that note: sweeps require 3 levels, and inside-spread option prints away from mid are labeled with the ask or bid class. Follow this file and the tests.
 - Do not add a required API key. Sample mode is the default and the fallback.
 - Do not log or commit `DATABENTO_API_KEY`.

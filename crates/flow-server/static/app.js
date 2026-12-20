@@ -115,6 +115,9 @@ function layerOn(id) {
 }
 
 function chartHeight() {
+  if (typeof imprintActive === "function" && imprintActive()) {
+    return window.innerWidth <= 640 ? 540 : 640;
+  }
   return window.innerWidth <= 640 ? 360 : 500;
 }
 
@@ -217,6 +220,8 @@ async function loadHistory(range) {
   state.view = defaultView();
   if (state.staticMode) {
     await loadSnapshot();
+    if (typeof ensureImprintViewport === "function") ensureImprintViewport();
+    if (state.snapshot) drawChart(state.snapshot);
     return;
   }
   setLoading(true, `Loading ${range.toUpperCase()} history…`);
@@ -226,6 +231,8 @@ async function loadHistory(range) {
     state.mode = body.mode;
     state.source = body.source;
     applySnapshot(body.snapshot, body.note);
+    if (typeof ensureImprintViewport === "function") ensureImprintViewport();
+    if (state.snapshot) drawChart(state.snapshot);
   } catch (err) {
     $("banner").textContent = String(err);
   } finally {
@@ -334,7 +341,8 @@ function updateFollowButton() {
 
 function resetChartView() {
   const candles = state.snapshot?.candles || [];
-  state.view.count = candles.length ? Math.min(DEFAULT_VISIBLE_BARS, candles.length) : null;
+  const fallback = (typeof imprintActive === "function" && imprintActive()) ? 18 : DEFAULT_VISIBLE_BARS;
+  state.view.count = candles.length ? Math.min(fallback, candles.length) : null;
   state.view.autoFollow = true;
   state.view.yAuto = true;
   state.view.yLo = null;
@@ -395,7 +403,8 @@ function autoPriceRange(snap, candles, start, count) {
     hi = Math.max(hi, candles[i].high);
   }
   if (!Number.isFinite(lo)) return { lo: 0, hi: 1 };
-  if (layerOn("show-gex")) {
+  const imprintOn = typeof imprintActive === "function" && imprintActive();
+  if (layerOn("show-gex") && !imprintOn) {
     const last = snap.last_price || ((lo + hi) / 2);
     const reach = Math.max((hi - lo) * 1.8, Math.abs(last) * 0.008, 8);
     for (const lvl of keyGexLevels(snap)) {
@@ -405,7 +414,7 @@ function autoPriceRange(snap, candles, start, count) {
       }
     }
   }
-  const pad = (hi - lo) * 0.08 || 1;
+  const pad = imprintOn ? Math.max((hi - lo) * 0.12, (imprintTickSize(snap) || 0.25) * 2) : ((hi - lo) * 0.08 || 1);
   return { lo: lo - pad, hi: hi + pad };
 }
 
@@ -448,11 +457,14 @@ function bubbleRadius(size, minSize, maxSize) {
 }
 
 function layoutChart(w, h, candles) {
-  const left = 8;
-  const right = w - 86;
+  const imprint = typeof imprintActive === "function" && imprintActive();
+  const summaryW = imprint && imprintState.summary !== "off" ? 118 : 0;
+  const totalsH = imprint && imprintState.totals ? 92 : 0;
+  const left = imprint && imprintState.totals ? 46 : 8;
+  const right = w - 86 - summaryW;
   const top = 16;
   const axisH = 28;
-  const bottom = h - axisH;
+  const bottom = h - axisH - totalsH;
   const n = candles.length;
   const count = visibleCount(candles);
   let start = state.view.autoFollow ? Math.max(0, n - count) : state.view.start;
@@ -461,11 +473,12 @@ function layoutChart(w, h, candles) {
   state.view.count = count;
   const slot = (right - left) / Math.max(count, 1);
   const xAt = (idx) => left + (idx - start + 0.5) * slot;
-  return { left, right, top, bottom, axisH, start, count, slot, xAt, n };
+  return { left, right, top, bottom, axisH, start, count, slot, xAt, n, summaryW, totalsH, axisX: w - 80 };
 }
 
 function drawChart(snap) {
   const canvas = $("chart");
+  canvas.classList.toggle("imprint-on", typeof imprintActive === "function" && imprintActive());
   const { ctx, w, h } = prepareCanvas(canvas, chartHeight());
   const candles = snap.candles || [];
   state.hits = [];
@@ -474,7 +487,7 @@ function drawChart(snap) {
   const { left, right, top, bottom, start, count, slot, xAt } = geom;
   const { lo, hi } = currentPriceRange(snap, candles, start, count);
   const y = (px) => top + (hi - px) / (hi - lo) * (bottom - top);
-  state.chartGeom = { left, right, top, bottom, lo, hi, slot, start, count, candles, w, h, xAt };
+  state.chartGeom = { ...geom, left, right, top, bottom, lo, hi, slot, start, count, candles, w, h, xAt, y };
 
   ctx.strokeStyle = "#223044";
   ctx.fillStyle = "#8ea0b5";
@@ -485,7 +498,7 @@ function drawChart(snap) {
     const yy = y(px);
     yTicks.push(yy);
     ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(right, yy); ctx.stroke();
-    ctx.fillText(fmt(px), right + 6, yy + 3);
+    ctx.fillText(fmt(px), (geom.axisX || right + 6), yy + 3);
   }
 
   const timeTicks = buildTimeTicks(candles, geom);
@@ -502,21 +515,27 @@ function drawChart(snap) {
 
   const i0 = Math.max(0, Math.floor(start) - 1);
   const i1 = Math.min(candles.length - 1, Math.ceil(start + count) + 1);
-  for (let i = i0; i <= i1; i++) {
-    const c = candles[i];
-    const x = xAt(i);
-    const up = c.close >= c.open;
-    ctx.strokeStyle = up ? "#3dd68c" : "#ff6b7a";
-    ctx.fillStyle = up ? "#1f8f5a" : "#a33b48";
-    ctx.beginPath();
-    ctx.moveTo(x, y(c.high));
-    ctx.lineTo(x, y(c.low));
-    ctx.stroke();
-    const topBody = y(Math.max(c.open, c.close));
-    const botBody = y(Math.min(c.open, c.close));
-    const bw = Math.max(2, slot * 0.55);
-    ctx.fillRect(x - bw / 2, topBody, bw, Math.max(1, botBody - topBody));
-    drawFootprintOnCandle(ctx, c, { x, y, slot, bottom, bw });
+  const imprintOn = typeof imprintActive === "function" && imprintActive();
+  if (imprintOn) {
+    const interval = drawImprintLayer(ctx, snap, candles, { ...geom, lo, hi, y, tickSize: imprintTickSize(snap) });
+    state.chartGeom.tickInterval = interval;
+  } else {
+    for (let i = i0; i <= i1; i++) {
+      const c = candles[i];
+      const x = xAt(i);
+      const up = c.close >= c.open;
+      ctx.strokeStyle = up ? "#3dd68c" : "#ff6b7a";
+      ctx.fillStyle = up ? "#1f8f5a" : "#a33b48";
+      ctx.beginPath();
+      ctx.moveTo(x, y(c.high));
+      ctx.lineTo(x, y(c.low));
+      ctx.stroke();
+      const topBody = y(Math.max(c.open, c.close));
+      const botBody = y(Math.min(c.open, c.close));
+      const bw = Math.max(2, slot * 0.55);
+      ctx.fillRect(x - bw / 2, topBody, bw, Math.max(1, botBody - topBody));
+      drawFootprintOnCandle(ctx, c, { x, y, slot, bottom, bw });
+    }
   }
 
   const visStartTs = candles[Math.max(0, Math.floor(start))].start_ns;
@@ -554,6 +573,12 @@ function drawChart(snap) {
     drawOptionsLayer(ctx, snap, { candles, start: visStartTs, end: visEndTs, xAt, y, left, right });
   }
   ctx.restore();
+
+  if (imprintOn) {
+    const interval = state.chartGeom.tickInterval || resolvedTickInterval(snap, lo, hi, bottom - top);
+    drawSummaryProfile(ctx, snap, candles, { ...geom, lo, hi, y, tickInterval: interval }, interval);
+    drawTotalsTable(ctx, candles, { ...geom, y });
+  }
 
   if (layerOn("show-gex")) drawGexEdgeMarkers(ctx, snap, { left, right, lo, hi, bottom });
   drawCrosshair(ctx, snap, { ...geom, lo, hi, y, h, timeTicks, candles });
@@ -643,10 +668,11 @@ function buildTimeTicks(candles, geom) {
 
 function drawTimescale(ctx, geom, ticks, h) {
   const { left, right, bottom } = geom;
+  const axisY = h - (geom.axisH || 28);
   ctx.strokeStyle = "#2a3b50";
   ctx.beginPath();
-  ctx.moveTo(left, bottom + 0.5);
-  ctx.lineTo(right, bottom + 0.5);
+  ctx.moveTo(left, axisY + 0.5);
+  ctx.lineTo(right, axisY + 0.5);
   ctx.stroke();
   ticks.forEach((tick) => {
     ctx.strokeStyle = tick.dateChanged ? "rgba(90,167,255,.35)" : "rgba(34,48,68,.9)";
@@ -685,9 +711,10 @@ function drawCrosshair(ctx, snap, geom) {
   ctx.restore();
 
   const price = geom.hi - (my - top) / (bottom - top) * (geom.hi - geom.lo);
-  drawAxisPill(ctx, fmt(price), right + 4, my, "#1f6feb", "#e7eef7", "left");
+  drawAxisPill(ctx, fmt(price), (geom.axisX || right + 4), my, "#1f6feb", "#e7eef7", "left");
   const timeLabel = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)}`;
-  drawAxisPill(ctx, timeLabel, x, bottom + 14, "#1f6feb", "#e7eef7", "center");
+  const axisY = (geom.h || bottom + 28) - 14;
+  drawAxisPill(ctx, timeLabel, x, axisY, "#1f6feb", "#e7eef7", "center");
 
   const ohlc = $("chart-ohlc");
   if (ohlc) {
@@ -1185,7 +1212,7 @@ function onPointerDown(ev) {
   state.view.dragStart = state.view.start;
   state.view.dragYLo = geom.lo;
   state.view.dragYHi = geom.hi;
-  state.view.dragMode = mx >= geom.right ? "y" : "pan";
+  state.view.dragMode = mx >= (geom.axisX ? geom.axisX - 8 : geom.right) ? "y" : "pan";
   canvas.style.cursor = state.view.dragMode === "y" ? "ns-resize" : "grabbing";
   $("chart-tooltip").classList.add("hidden");
 }
@@ -1267,7 +1294,7 @@ function onPointerUp(ev) {
 function onChartDblClick(ev) {
   if (!state.chartGeom) return;
   const { mx } = canvasPoint(ev);
-  if (mx >= state.chartGeom.right) {
+  if (mx >= (state.chartGeom.axisX ? state.chartGeom.axisX - 8 : state.chartGeom.right)) {
     state.view.yAuto = true;
     if (state.snapshot) drawChart(state.snapshot);
     return;
@@ -1484,8 +1511,10 @@ function advanceSample(snap, stepIndex) {
       buy_volume: buy ? 1 : 0,
       sell_volume: buy ? 0 : 1,
       delta: buy ? 1 : -1,
+      min_delta: buy ? 0 : -1,
+      max_delta: buy ? 1 : 0,
       trade_count: 1,
-      footprint: { levels: [{ price, bid_volume: buy ? 0 : 1, ask_volume: buy ? 1 : 0, delta: buy ? 1 : -1, buy_imbalance: false, sell_imbalance: false, high_volume_node: false }], unfinished_high: false, unfinished_low: false },
+      footprint: { levels: [{ price, bid_volume: buy ? 0 : 1, ask_volume: buy ? 1 : 0, delta: buy ? 1 : -1, buy_imbalance: false, sell_imbalance: false, high_volume_node: false }], rows: [[price, buy ? 0 : 1, buy ? 1 : 0]], unfinished_high: false, unfinished_low: false },
     });
     if (snap.candles.length > 45000) snap.candles.shift();
   } else {
@@ -1497,6 +1526,8 @@ function advanceSample(snap, stepIndex) {
     if (buy) candle.buy_volume += 1;
     else candle.sell_volume += 1;
     candle.delta = candle.buy_volume - candle.sell_volume;
+    candle.min_delta = Math.min(candle.min_delta ?? 0, candle.delta);
+    candle.max_delta = Math.max(candle.max_delta ?? 0, candle.delta);
     const levels = candle.footprint?.levels || [];
     let level = levels.find((lvl) => Math.abs(lvl.price - price) < 1e-9);
     if (!level) {
@@ -1508,6 +1539,7 @@ function advanceSample(snap, stepIndex) {
     if (buy) level.ask_volume += 1;
     else level.bid_volume += 1;
     level.delta = level.ask_volume - level.bid_volume;
+    candle.footprint.rows = levels.map((lvl) => [lvl.price, lvl.bid_volume, lvl.ask_volume]);
   }
   return snap;
 }
@@ -1588,6 +1620,8 @@ $("symbol").onchange = async (e) => {
   state.liveStep = 0;
   state.view = defaultView();
   await loadHistory(state.range);
+  if (typeof ensureImprintViewport === "function") ensureImprintViewport();
+  if (state.snapshot) drawChart(state.snapshot);
   if (state.staticMode && state.mode === "live") startStaticLive();
 };
 setInterval(() => {
@@ -1653,9 +1687,15 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(redraw, 120);
 });
 
+if (typeof bindImprintControls === "function") bindImprintControls();
+
 detectBackend()
   .then(() => loadHistory(state.range))
-  .then(() => connectWs())
+  .then(() => {
+    if (typeof ensureImprintViewport === "function") ensureImprintViewport();
+    if (state.snapshot) drawChart(state.snapshot);
+    connectWs();
+  })
   .catch((err) => { $("banner").textContent = String(err); });
 setInterval(() => {
   if (state.mode === "historical" && !state.staticMode) loadSnapshot().catch(() => {});

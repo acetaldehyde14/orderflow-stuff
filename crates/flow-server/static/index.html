@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=7" />
+  <link rel="stylesheet" href="/styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
@@ -42,6 +42,30 @@
         <label class="toggle"><input id="show-vp" type="checkbox" checked /> 7D Vol Profile</label>
         <label class="toggle"><input id="show-tpo" type="checkbox" checked /> TPO</label>
       </div>
+      <div class="imprint-bar" role="group" aria-label="Volume imprint">
+        <label>Imprint
+          <select id="imprint-type">
+            <option value="off" selected>Off</option>
+            <option value="bidask">Bid/Ask</option>
+            <option value="ladder">Ladder</option>
+            <option value="profile">Profile</option>
+            <option value="delta">Delta</option>
+            <option value="volume">Volume</option>
+          </select>
+        </label>
+        <label>Ticks
+          <select id="imprint-ticks">
+            <option value="auto" selected>Auto</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="4">4</option>
+            <option value="8">8</option>
+            <option value="16">16</option>
+          </select>
+        </label>
+        <label class="toggle"><input id="imprint-oc" type="checkbox" checked /> O/C Bar</label>
+        <button id="imprint-settings-btn" type="button">Imprint Settings</button>
+      </div>
     </div>
     <div class="stats">
       <div><span>Last</span><b id="last-price">—</b></div>
@@ -50,6 +74,31 @@
       <div><span>Source</span><b id="source">sample</b></div>
     </div>
   </header>
+
+  <div id="imprint-settings" class="imprint-settings hidden">
+    <label class="toggle"><input id="imprint-naked" type="checkbox" checked /> Naked POC</label>
+    <label class="toggle"><input id="imprint-va" type="checkbox" checked /> Value Area</label>
+    <label class="toggle"><input id="imprint-imb" type="checkbox" checked /> Imbalances</label>
+    <label class="toggle"><input id="imprint-stack" type="checkbox" checked /> Stacked S/R</label>
+    <label class="toggle"><input id="imprint-absorb" type="checkbox" checked /> Absorption</label>
+    <label class="toggle"><input id="imprint-totals" type="checkbox" checked /> Totals</label>
+    <label>Summary
+      <select id="imprint-summary">
+        <option value="off">Off</option>
+        <option value="profile">Profile</option>
+        <option value="ladder" selected>Ladder</option>
+      </select>
+    </label>
+    <label>Span
+      <select id="imprint-span">
+        <option value="visible" selected>Visible Bars</option>
+        <option value="session">Session / Day</option>
+      </select>
+    </label>
+    <label>Imbalance % <input id="imprint-pct" type="number" min="100" max="900" step="10" value="300" /></label>
+    <label>Delta filter <input id="imprint-filter" type="number" min="0" max="200" step="1" value="10" /></label>
+    <label>Absorption ticks <input id="imprint-abs-ticks" type="number" min="1" max="12" step="1" value="2" /></label>
+  </div>
 
   <p id="banner" class="banner">Loading sample analytics…</p>
 
@@ -145,6 +194,7 @@
     </section>
   </main>
 
-  <script src="/app.js?v=7"></script>
+  <script src="/imprint.js?v=8"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>

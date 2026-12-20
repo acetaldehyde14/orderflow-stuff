@@ -43,6 +43,20 @@ select, .mode-switch button, .tab {
 .banner.loading { color: #9ad0ff; background: #101a28; border-bottom-color: #243b55; }
 .toggle { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
 .layer-toggles { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.imprint-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.imprint-bar select, .imprint-settings select, .imprint-settings input[type="number"] {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px;
+}
+.imprint-bar button, #imprint-settings-btn {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; cursor: pointer;
+}
+.imprint-settings {
+  display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center;
+  padding: 8px 16px; border-bottom: 1px solid var(--line); background: #101820;
+}
+.imprint-settings.hidden { display: none; }
+.imprint-settings label { color: var(--muted); display: flex; gap: 6px; align-items: center; }
+.imprint-settings input[type="number"] { width: 68px; }
 
 .banner {
   margin: 0; padding: 8px 16px; color: var(--amber); background: #1a160c; border-bottom: 1px solid #3a3014;
@@ -74,6 +88,7 @@ select, .mode-switch button, .tab {
 .chart-ohlc b { color: var(--text); font-weight: 600; }
 canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
 #chart { height: 500px; cursor: crosshair; touch-action: none; }
+#chart.imprint-on { height: 640px; }
 #vp { height: 460px; }
 #gex { height: 280px; }
 .chart-wrap { position: relative; user-select: none; }
@@ -137,5 +152,6 @@ canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
   .brand small { display: none; }
   .stats { width: 100%; justify-content: space-between; }
   #chart { height: 360px; }
+  #chart.imprint-on { height: 540px; }
   #vp { height: 320px; }
 }

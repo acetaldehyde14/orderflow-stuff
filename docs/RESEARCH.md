@@ -96,7 +96,9 @@ Absorption is heavy aggressive volume at a price that does not break, while rest
 
 ### Footprint / volume imprint
 
-Each 15-second candle stores bid volume (sell aggressor) and ask volume (buy aggressor) at every traded price.
+Each 15-second candle stores bid volume (sell aggressor) and ask volume (buy aggressor) at every traded price. Snapshots also carry compact `[price, bid_vol, ask_vol]` rows, per-bar POC / 70% value area, and the intrabar minimum and maximum running delta. Schema version 2 marks this payload so a stale cache without rows can be rebuilt.
+
+The chart Volume Imprint follows [MotiveWave](https://docs.motivewave.com/user-guide/volume-order-flow-analysis-guide/volume-imprint): Bid/Ask, Ladder, Profile, Delta, and Volume modes; client-side tick-interval grouping (`Auto`, 1, 2, 4, 8, 16); delta-intensity shading; naked POC lines; diagonal imbalances with a delta filter; stacked support/resistance; absorption outlines; a right-hand summary profile; and a bottom totals table (`Vol`, `AVAP`, `Delta`, `Cum Δ`, `Δ %`, `Min Δ`, `Max Δ`).
 
 Diagonal imbalance, industry convention:
 
@@ -207,7 +209,7 @@ FLW’s [Delta Dynamics](https://orderflw.com/delta-dynamics) frames the same pr
 
 ### MotiveWave
 
-- **[Volume Imprint](https://docs.motivewave.com/user-guide/volume-order-flow-analysis-guide/volume-imprint)** offers Profile, Bid/Ask, Ladder, Delta, and Volume views, plus an optional summary profile on the right of the chart — the same role as Flowline’s 7-day volume profile pane.
+- **[Volume Imprint](https://docs.motivewave.com/user-guide/volume-order-flow-analysis-guide/volume-imprint)** offers Profile, Bid/Ask, Ladder, Delta, and Volume views, plus an optional summary profile on the right of the chart. Flowline draws those modes on the 15-second chart, with tick-interval grouping, naked POC lines, imbalance/absorption outlines, a summary ladder or profile, and a totals table. The 7-day volume profile pane remains the multi-session context.
 - **Absorption** is defined as a bid or ask imbalance followed by an X-tick reversal. Buy absorption is outlined in green; sell absorption is outlined in red. Optional support/resistance lines extend from the imbalance.
 - **Big Trades** plots historical prints above a size threshold as circles (or rectangles), colored by at-ask versus at-bid, with larger trades drawn on top.
 - MotiveWave’s study list also includes TPO, Volume Profile, Delta, CVD, and DOM history. The professional layout keeps those as toggleable studies on one workspace rather than forcing every layer on at once.

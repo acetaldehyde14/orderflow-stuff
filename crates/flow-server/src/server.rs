@@ -364,6 +364,7 @@ async fn snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQuery>)
             "range": rt.lookback.label(),
             "loading": rt.loading,
             "visible_bars": DEFAULT_VISIBLE_BARS,
+            "schema_version": snap.schema_version,
             "snapshot": snap,
         }))
         .into_response(),
@@ -447,6 +448,7 @@ async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -
             "range": rt.lookback.label(),
             "loading": rt.loading,
             "visible_bars": DEFAULT_VISIBLE_BARS,
+            "schema_version": snap.schema_version,
             "snapshot": snap,
         }))
         .into_response(),

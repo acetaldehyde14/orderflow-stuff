@@ -670,6 +670,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

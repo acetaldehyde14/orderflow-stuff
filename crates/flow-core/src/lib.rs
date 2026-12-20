@@ -18,6 +18,7 @@ pub mod types;
 pub mod volume_profile;
 
 pub use engine::{AnalyticsEngine, EngineConfig, Snapshot};
+pub use footprint::FOOTPRINT_SCHEMA_VERSION;
 pub use types::*;
 
 /// DBN fixed-price scale: one integer unit equals 1e-9.
