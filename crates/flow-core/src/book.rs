@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{Action, BookUpdate, Side};
+use crate::types::{Action, BookUpdate, Quote, Side};
 use crate::UNDEF_PRICE;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -142,5 +142,90 @@ impl RestingBook {
 
     pub fn has_depth(&self) -> bool {
         !self.bids.is_empty() || !self.asks.is_empty()
+    }
+
+    /// True when the book holds more than top-of-book on either side.
+    pub fn has_l2_depth(&self) -> bool {
+        self.bids.len() > 1 || self.asks.len() > 1
+    }
+
+    /// Apply an L1 quote as top-of-book depth. Leaves a multi-level book unchanged
+    /// so MBP-10 snapshots keep levels 2–10.
+    pub fn apply_quote(&mut self, quote: &Quote) {
+        if self.has_l2_depth() {
+            return;
+        }
+        self.bids.clear();
+        self.asks.clear();
+        if quote.bid_px != UNDEF_PRICE && quote.bid_sz > 0 {
+            self.bids.insert(quote.bid_px, quote.bid_sz);
+        }
+        if quote.ask_px != UNDEF_PRICE && quote.ask_sz > 0 {
+            self.asks.insert(quote.ask_px, quote.ask_sz);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Quote;
+    use crate::{f64_to_price, UNDEF_PRICE};
+
+    fn quote(bid: f64, ask: f64, bid_sz: u32, ask_sz: u32) -> Quote {
+        Quote {
+            bid_px: f64_to_price(bid),
+            ask_px: f64_to_price(ask),
+            bid_sz,
+            ask_sz,
+        }
+    }
+
+    #[test]
+    fn apply_quote_sets_one_level_depth() {
+        let mut book = RestingBook::default();
+        book.apply_quote(&quote(100.25, 100.50, 7, 4));
+        assert!(book.has_depth());
+        assert_eq!(book.best_bid(), Some((f64_to_price(100.25), 7)));
+        assert_eq!(book.best_ask(), Some((f64_to_price(100.50), 4)));
+        assert_eq!(book.bids.len(), 1);
+        assert_eq!(book.asks.len(), 1);
+    }
+
+    #[test]
+    fn apply_quote_replaces_previous_top_of_book() {
+        let mut book = RestingBook::default();
+        book.apply_quote(&quote(100.25, 100.50, 7, 4));
+        book.apply_quote(&quote(100.00, 100.25, 11, 6));
+        assert_eq!(book.best_bid(), Some((f64_to_price(100.00), 11)));
+        assert_eq!(book.best_ask(), Some((f64_to_price(100.25), 6)));
+        assert_eq!(book.bids.len(), 1);
+        assert_eq!(book.asks.len(), 1);
+    }
+
+    #[test]
+    fn apply_quote_leaves_multi_level_book_unchanged() {
+        let mut book = RestingBook::default();
+        book.bids.insert(f64_to_price(100.25), 7);
+        book.bids.insert(f64_to_price(100.00), 10);
+        book.asks.insert(f64_to_price(100.50), 4);
+        book.asks.insert(f64_to_price(100.75), 9);
+        book.apply_quote(&quote(100.00, 100.75, 1, 1));
+        assert_eq!(book.bids.len(), 2);
+        assert_eq!(book.asks.len(), 2);
+        assert_eq!(book.best_bid(), Some((f64_to_price(100.25), 7)));
+        assert_eq!(book.best_ask(), Some((f64_to_price(100.50), 4)));
+    }
+
+    #[test]
+    fn apply_quote_ignores_undefined_prices() {
+        let mut book = RestingBook::default();
+        book.apply_quote(&Quote {
+            bid_px: UNDEF_PRICE,
+            ask_px: UNDEF_PRICE,
+            bid_sz: 3,
+            ask_sz: 3,
+        });
+        assert!(!book.has_depth());
     }
 }

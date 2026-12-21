@@ -2,9 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use databento::dbn::decode::{DecodeRecordRef, DynDecoder};
-use databento::dbn::{SType, Schema, VersionUpgradePolicy};
+use databento::dbn::{
+    compat::{ErrorMsgV1, SystemMsgV1},
+    ErrorMsg, ErrorRec, RecordRef, SType, Schema, SystemMsg, SystemRec, VersionUpgradePolicy,
+};
 use databento::historical::metadata::DatasetRange;
 use databento::historical::timeseries::GetRangeParams;
 use databento::live::Subscription;
@@ -15,7 +18,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, Weekday};
 
 const DATASET_RANGE_TTL: Duration = Duration::from_secs(45);
-const HISTORY_SCHEMAS: [Schema; 4] = [
+pub(crate) const HISTORY_SCHEMAS: [Schema; 4] = [
     Schema::Definition,
     Schema::Tbbo,
     Schema::Mbp10,
@@ -490,15 +493,111 @@ impl LiveFeed {
     pub async fn next_event(&mut self) -> Result<Option<MarketEvent>> {
         loop {
             match self.client.next_record().await? {
-                Some(rec) => {
-                    if let Some(event) = map_record(rec) {
-                        return Ok(Some(event));
+                Some(rec) => match classify_live_record(rec) {
+                    LiveRecordAction::Event(event) => return Ok(Some(event)),
+                    LiveRecordAction::Error(text) => return Err(anyhow!(text)),
+                    LiveRecordAction::System { heartbeat, message } => {
+                        if heartbeat {
+                            tracing::debug!("Databento live heartbeat");
+                        } else {
+                            tracing::info!("Databento live system: {message}");
+                        }
                     }
-                }
+                    LiveRecordAction::Skip => {}
+                },
                 None => return Ok(None),
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub enum LiveRecordAction {
+    Event(MarketEvent),
+    Error(String),
+    System { heartbeat: bool, message: String },
+    Skip,
+}
+
+/// Classify a live DBN record. `ErrorMsg` becomes the exact Databento text;
+/// heartbeats and subscription acks stay non-fatal.
+pub fn classify_live_record(rec: RecordRef<'_>) -> LiveRecordAction {
+    if let Some(text) = databento_error_text(rec) {
+        return LiveRecordAction::Error(text);
+    }
+    if let Some((heartbeat, message)) = databento_system_text(rec) {
+        return LiveRecordAction::System { heartbeat, message };
+    }
+    if let Some(event) = map_record(rec) {
+        return LiveRecordAction::Event(event);
+    }
+    LiveRecordAction::Skip
+}
+
+fn databento_error_text(rec: RecordRef<'_>) -> Option<String> {
+    if let Ok(msg) = rec.try_get::<ErrorMsg>() {
+        return Some(parsed_error_text(msg.err()));
+    }
+    if let Ok(msg) = rec.try_get::<ErrorMsgV1>() {
+        return Some(parsed_error_text(msg.err()));
+    }
+    None
+}
+
+fn parsed_error_text(parsed: databento::dbn::Result<&str>) -> String {
+    match parsed {
+        Ok(text) if !text.is_empty() => text.to_string(),
+        _ => "Databento live error".to_string(),
+    }
+}
+
+fn databento_system_text(rec: RecordRef<'_>) -> Option<(bool, String)> {
+    if let Ok(msg) = rec.try_get::<SystemMsg>() {
+        return Some(system_text(msg.is_heartbeat(), msg.msg()));
+    }
+    if let Ok(msg) = rec.try_get::<SystemMsgV1>() {
+        return Some(system_text(msg.is_heartbeat(), msg.msg()));
+    }
+    None
+}
+
+fn system_text(heartbeat: bool, parsed: databento::dbn::Result<&str>) -> (bool, String) {
+    let message = parsed.unwrap_or("").to_string();
+    let heartbeat = heartbeat || message.eq_ignore_ascii_case("Heartbeat");
+    (heartbeat, message)
+}
+
+pub fn is_mbp10_unauthorized(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("mbp-10") && (lower.contains("not authorized") || lower.contains("unauthorized"))
+}
+
+pub fn live_depth_from_env() -> bool {
+    std::env::var("FLOWLINE_LIVE_DEPTH")
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value == "mbp-1" || value == "mbp1"
+        })
+        .unwrap_or(false)
+}
+
+pub fn live_depth_schema(use_mbp1: bool) -> Schema {
+    if use_mbp1 {
+        Schema::Mbp1
+    } else {
+        Schema::Mbp10
+    }
+}
+
+pub fn live_schemas(depth: Schema) -> [Schema; 4] {
+    [Schema::Tbbo, depth, Schema::Definition, Schema::Statistics]
+}
+
+/// Exponential reconnect delay: 2s, 4s, 8s, then capped at 15s.
+pub fn live_reconnect_backoff(failures: u32) -> Duration {
+    let shift = failures.min(3);
+    let secs = 2u64.saturating_mul(1u64 << shift).min(15);
+    Duration::from_secs(secs)
 }
 
 pub fn simulated_live_batch(seq: u64, ts_event: u64, es_px: f64, nq_px: f64) -> Vec<MarketEvent> {
@@ -644,6 +743,89 @@ mod tests {
             definition_fetch_start(datetime!(2026-12-21 00:00:00 UTC)),
             datetime!(2026-12-21 00:00:00 UTC)
         );
+    }
+
+    #[test]
+    fn live_error_msg_returns_exact_databento_text() {
+        use super::{classify_live_record, LiveRecordAction};
+        use databento::dbn::{ErrorMsg, RecordRef};
+
+        const MSG: &str = "Not authorized for mbp-10 schema";
+        let err = ErrorMsg::new(1, None, MSG, true);
+        let rec = RecordRef::from(&err);
+        match classify_live_record(rec) {
+            LiveRecordAction::Error(text) => assert_eq!(text, MSG),
+            other => panic!("expected Databento ErrorMsg text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_error_msg_v1_returns_exact_databento_text() {
+        use super::{classify_live_record, LiveRecordAction};
+        use databento::dbn::compat::ErrorMsgV1;
+        use databento::dbn::RecordRef;
+
+        const MSG: &str = "Not authorized for mbp-10 schema";
+        let err = ErrorMsgV1::new(1, MSG);
+        let rec = RecordRef::from(&err);
+        match classify_live_record(rec) {
+            LiveRecordAction::Error(text) => assert_eq!(text, MSG),
+            other => panic!("expected Databento ErrorMsgV1 text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_system_heartbeat_is_not_an_error() {
+        use super::{classify_live_record, LiveRecordAction};
+        use databento::dbn::{RecordRef, SystemMsg};
+
+        let heartbeat = SystemMsg::heartbeat(1);
+        let rec = RecordRef::from(&heartbeat);
+        match classify_live_record(rec) {
+            LiveRecordAction::System { heartbeat: true, message } => {
+                assert_eq!(message, "Heartbeat");
+            }
+            other => panic!("expected heartbeat SystemMsg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mbp10_authorization_error_falls_back_to_mbp1() {
+        use super::{
+            is_mbp10_unauthorized, live_depth_schema, live_schemas, HISTORY_SCHEMAS,
+        };
+        use databento::dbn::Schema;
+
+        assert!(is_mbp10_unauthorized("Not authorized for mbp-10 schema"));
+        assert!(is_mbp10_unauthorized("NOT AUTHORIZED FOR MBP-10"));
+        assert!(!is_mbp10_unauthorized("Not authorized for mbp-1 schema"));
+        assert!(!is_mbp10_unauthorized("Databento live session closed"));
+
+        assert_eq!(live_depth_schema(false), Schema::Mbp10);
+        assert_eq!(live_depth_schema(true), Schema::Mbp1);
+        assert_eq!(
+            live_schemas(Schema::Mbp1),
+            [
+                Schema::Tbbo,
+                Schema::Mbp1,
+                Schema::Definition,
+                Schema::Statistics
+            ]
+        );
+        assert!(HISTORY_SCHEMAS.contains(&Schema::Mbp10));
+        assert!(!HISTORY_SCHEMAS.contains(&Schema::Mbp1));
+    }
+
+    #[test]
+    fn live_reconnect_backoff_doubles_until_fifteen_seconds() {
+        use super::live_reconnect_backoff;
+        use std::time::Duration;
+
+        assert_eq!(live_reconnect_backoff(0), Duration::from_secs(2));
+        assert_eq!(live_reconnect_backoff(1), Duration::from_secs(4));
+        assert_eq!(live_reconnect_backoff(2), Duration::from_secs(8));
+        assert_eq!(live_reconnect_backoff(3), Duration::from_secs(15));
+        assert_eq!(live_reconnect_backoff(8), Duration::from_secs(15));
     }
 }
 
