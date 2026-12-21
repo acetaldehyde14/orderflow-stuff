@@ -753,6 +753,7 @@ async fn load_databento_streaming(
     refresh: bool,
 ) -> Result<(AnalyticsEngine, bool, String)> {
     let (start, end) = globex_history_window(OffsetDateTime::now_utc(), lookback);
+    let (start, end) = crate::ingest::clamp_historical_window("GLBX.MDP3", start, end).await;
     let roots = preferred_roots(symbol);
     let total = history_chunk_count(start, end);
     publish(state, symbol, lookback, "databento", 0, total).await;

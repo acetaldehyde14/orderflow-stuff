@@ -1,5 +1,5 @@
 const MIN_VISIBLE_BARS = 12;
-const DEFAULT_VISIBLE_BARS = 240;
+const DEFAULT_VISIBLE_BARS = 80;
 const CANDLE_NS = 15e9;
 const NY_TZ = "America/New_York";
 const RANGE_CANDLES = { "6h": 2000, "1d": 8000, "3d": 24000, "7d": 45000 };
@@ -23,6 +23,7 @@ const state = {
   hoverStrike: null,
   chartGeom: null,
   view: defaultView(),
+  scrollLock: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -332,6 +333,7 @@ function applySnapshot(snap, note) {
   });
   const autoY = $("zoom-autoy");
   if (autoY) autoY.classList.toggle("active", state.view.yAuto);
+  syncScrollLockUi();
   $("vp-meta").textContent = `7-day range · VA ${fmt(snap.volume_profile.val)} – ${fmt(snap.volume_profile.vah)}`;
   $("vp-panel").classList.toggle("hidden-panel", !layerOn("show-vp"));
   $("tpo-panel").classList.toggle("hidden-panel", !layerOn("show-tpo"));
@@ -472,16 +474,19 @@ function autoPriceRange(snap, candles, start, count) {
   if (!Number.isFinite(lo)) return { lo: 0, hi: 1 };
   const imprintOn = typeof imprintActive === "function" && imprintActive();
   if (layerOn("show-gex") && !imprintOn) {
-    const last = snap.last_price || ((lo + hi) / 2);
-    const reach = Math.max((hi - lo) * 1.8, Math.abs(last) * 0.008, 8);
+    // Keep auto-Y on the visible candles. A wall just outside the bar range can
+    // still join the scale; farther strikes stay as edge markers so they cannot
+    // flatten the candles.
+    const span = Math.max(hi - lo, 0);
+    const near = Math.max(span * 0.12, 0.5);
     for (const lvl of keyGexLevels(snap)) {
-      if (Math.abs(lvl.price - last) <= reach) {
+      if (lvl.price >= lo - near && lvl.price <= hi + near) {
         lo = Math.min(lo, lvl.price);
         hi = Math.max(hi, lvl.price);
       }
     }
   }
-  const pad = imprintOn ? Math.max((hi - lo) * 0.12, (imprintTickSize(snap) || 0.25) * 2) : ((hi - lo) * 0.08 || 1);
+  const pad = imprintOn ? Math.max((hi - lo) * 0.12, (imprintTickSize(snap) || 0.25) * 2) : ((hi - lo) * 0.07 || 1);
   return { lo: lo - pad, hi: hi + pad };
 }
 
@@ -1232,32 +1237,45 @@ function panTimeByPixels(dx) {
   drawChart(state.snapshot);
 }
 
+function syncScrollLockUi() {
+  const btn = $("scroll-lock");
+  if (btn) {
+    btn.classList.toggle("active", state.scrollLock);
+    btn.setAttribute("aria-pressed", state.scrollLock ? "true" : "false");
+  }
+  const chart = $("chart");
+  if (chart) chart.style.touchAction = state.scrollLock ? "auto" : "none";
+}
+
 function onChartWheel(ev) {
-  if (!state.snapshot) return;
+  if (state.scrollLock || !state.snapshot) return;
   ev.preventDefault();
   const { mx } = canvasPoint(ev);
+  // Inverted wheel/trackpad: negate deltas so zoom, vertical pan, and horizontal pan reverse together.
+  const deltaX = -ev.deltaX;
+  const deltaY = -ev.deltaY;
   if (ev.shiftKey || ev.altKey) {
-    panPriceByPixels(ev.deltaY);
+    panPriceByPixels(deltaY);
     return;
   }
-  if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) && Math.abs(ev.deltaX) > 0.5) {
-    panTimeByPixels(-ev.deltaX);
-    if (Math.abs(ev.deltaY) > 0.5) panPriceByPixels(ev.deltaY);
+  if (Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(deltaX) > 0.5) {
+    panTimeByPixels(-deltaX);
+    if (Math.abs(deltaY) > 0.5) panPriceByPixels(deltaY);
     return;
   }
-  if (Math.abs(ev.deltaX) > 0.5 && Math.abs(ev.deltaY) > 0.5) {
-    panTimeByPixels(-ev.deltaX);
-    panPriceByPixels(ev.deltaY);
+  if (Math.abs(deltaX) > 0.5 && Math.abs(deltaY) > 0.5) {
+    panTimeByPixels(-deltaX);
+    panPriceByPixels(deltaY);
     return;
   }
   const pinch = ev.ctrlKey || ev.metaKey;
   const intensity = pinch ? 0.01 : 0.0018;
-  const factor = Math.exp(ev.deltaY * intensity);
+  const factor = Math.exp(deltaY * intensity);
   zoomAt(mx, factor);
 }
 
 function onPointerDown(ev) {
-  if (!state.chartGeom) return;
+  if (!state.chartGeom || state.scrollLock) return;
   const canvas = $("chart");
   canvas.setPointerCapture?.(ev.pointerId);
   state.view.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
@@ -1734,6 +1752,13 @@ $("zoom-autoy").onclick = () => {
 };
 $("pan-up").onclick = () => panPriceByPixels(-48);
 $("pan-down").onclick = () => panPriceByPixels(48);
+if ($("scroll-lock")) {
+  $("scroll-lock").onclick = () => {
+    state.scrollLock = !state.scrollLock;
+    syncScrollLockUi();
+  };
+  syncScrollLockUi();
+}
 document.querySelectorAll(".range-switch button").forEach((btn) => {
   btn.onclick = () => {
     releaseSnapshotMemory();
