@@ -202,6 +202,11 @@ impl AnalyticsEngine {
         self.front_month_price(root)
     }
 
+    #[cfg(test)]
+    pub fn future_book(&self, instrument_id: u32) -> Option<&RestingBook> {
+        self.futures.get(&instrument_id).map(|fut| &fut.book)
+    }
+
     pub fn on_event(&mut self, event: &MarketEvent) {
         match event {
             MarketEvent::Definition(def) => self.on_definition(def.clone()),
@@ -231,6 +236,7 @@ impl AnalyticsEngine {
                 self.last_ts = self.last_ts.max(*ts_event);
                 if let Some(fut) = self.futures.get_mut(instrument_id) {
                     fut.quote = Some(quote.clone());
+                    fut.book.apply_quote(quote);
                     fut.last_ts = *ts_event;
                 } else {
                     self.option_quotes.insert(*instrument_id, quote.clone());
@@ -291,6 +297,7 @@ impl AnalyticsEngine {
             return;
         };
         if let Some(q) = trade_quote(trade) {
+            fut.book.apply_quote(&q);
             fut.quote = Some(q);
         }
         let side = classify_future(trade, fut.quote.as_ref(), fut.last_side_px);
@@ -720,5 +727,80 @@ mod tests {
             .find(|p| p.instrument_id == 21)
             .expect("EW1 weekly print should appear on the ES snapshot");
         assert_eq!(print.underlying_price, Some(6_125.0));
+    }
+
+    fn quote(bid: f64, ask: f64, bid_sz: u32, ask_sz: u32) -> Quote {
+        Quote {
+            bid_px: f64_to_price(bid),
+            ask_px: f64_to_price(ask),
+            bid_sz,
+            ask_sz,
+        }
+    }
+
+    fn book_level(price: f64, size: u32) -> crate::types::BookLevel {
+        crate::types::BookLevel {
+            price: f64_to_price(price),
+            size,
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn quote_populates_one_level_futures_book_depth() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        engine.on_event(&MarketEvent::Quote {
+            ts_event: 50,
+            instrument_id: 2,
+            quote: quote(22_140.0, 22_140.25, 12, 9),
+        });
+        let book = engine.future_book(2).expect("futures book");
+        assert!(book.has_depth());
+        assert_eq!(book.best_bid(), Some((f64_to_price(22_140.0), 12)));
+        assert_eq!(book.best_ask(), Some((f64_to_price(22_140.25), 9)));
+        assert_eq!(book.bids.len(), 1);
+        assert_eq!(book.asks.len(), 1);
+    }
+
+    #[test]
+    fn quote_does_not_clobber_multi_level_book_depth() {
+        use crate::types::{Action, BookUpdate, Side};
+
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        engine.on_event(&MarketEvent::Book(BookUpdate {
+            ts_event: 40,
+            ts_recv: 40,
+            instrument_id: 2,
+            action: Action::Add,
+            side: Side::None,
+            price: f64_to_price(22_140.0),
+            size: 12,
+            flags: F_LAST,
+            order_id: None,
+            bids: vec![
+                book_level(22_140.0, 12),
+                book_level(22_139.75, 20),
+                book_level(22_139.50, 8),
+            ],
+            asks: vec![
+                book_level(22_140.25, 9),
+                book_level(22_140.50, 15),
+                book_level(22_140.75, 4),
+            ],
+        }));
+        engine.on_event(&MarketEvent::Quote {
+            ts_event: 50,
+            instrument_id: 2,
+            quote: quote(22_139.75, 22_140.50, 3, 2),
+        });
+        let book = engine.future_book(2).expect("futures book");
+        assert_eq!(book.bids.len(), 3);
+        assert_eq!(book.asks.len(), 3);
+        assert_eq!(book.best_bid(), Some((f64_to_price(22_140.0), 12)));
+        assert_eq!(book.best_ask(), Some((f64_to_price(22_140.25), 9)));
+        assert_eq!(book.size_at(Side::Buy, f64_to_price(22_139.50)), 8);
+        assert_eq!(book.size_at(Side::Sell, f64_to_price(22_140.75)), 4);
     }
 }

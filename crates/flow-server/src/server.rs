@@ -29,8 +29,9 @@ use crate::live_delta::{
     init_cursor, maybe_live_delta, snapshot_message, EnvelopeMeta, LiveCursor,
 };
 use crate::ingest::{
-    api_key_present, fetch_historical_bundle, history_chunk_count, load_dbn_files, load_sample,
-    simulated_live_batch, stream_historical_bundle, LiveFeed,
+    api_key_present, fetch_historical_bundle, history_chunk_count, is_mbp10_unauthorized,
+    live_depth_from_env, live_depth_schema, live_reconnect_backoff, live_schemas, load_dbn_files,
+    load_sample, simulated_live_batch, stream_historical_bundle, LiveFeed,
 };
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
 
@@ -287,6 +288,11 @@ fn spawn_live_loop(state: AppState) {
     tokio::spawn(async move {
         let mut databento: Option<LiveFeed> = None;
         let mut last_broadcast = Instant::now() - Duration::from_millis(350);
+        let mut use_mbp1 = live_depth_from_env();
+        let mut reconnect_failures = 0u32;
+        if use_mbp1 {
+            tracing::info!("FLOWLINE_LIVE_DEPTH=mbp-1; live depth schema is mbp-1");
+        }
         loop {
             let (mode, use_databento) = {
                 let rt = state.inner.read().await;
@@ -294,6 +300,7 @@ fn spawn_live_loop(state: AppState) {
             };
             if mode != "live" {
                 databento = None;
+                reconnect_failures = 0;
                 let mut rt = state.inner.write().await;
                 if rt.live_feed != "idle" {
                     rt.live_feed = "idle".into();
@@ -312,6 +319,7 @@ fn spawn_live_loop(state: AppState) {
                         rt.live_error = None;
                         refresh_live_note(&mut rt);
                     }
+                    let depth = live_depth_schema(use_mbp1);
                     match LiveFeed::connect(
                         "GLBX.MDP3",
                         &[
@@ -320,12 +328,7 @@ fn spawn_live_loop(state: AppState) {
                             "ES.OPT".into(),
                             "NQ.OPT".into(),
                         ],
-                        &[
-                            databento::dbn::Schema::Tbbo,
-                            databento::dbn::Schema::Mbp10,
-                            databento::dbn::Schema::Definition,
-                            databento::dbn::Schema::Statistics,
-                        ],
+                        &live_schemas(depth),
                     )
                     .await
                     {
@@ -337,17 +340,27 @@ fn spawn_live_loop(state: AppState) {
                             refresh_live_note(&mut rt);
                         }
                         Err(err) => {
-                            tracing::warn!("live Databento connect failed: {err:#}");
+                            let message = format!("{err:#}");
+                            tracing::warn!("live Databento connect failed: {message}");
+                            if !use_mbp1 && is_mbp10_unauthorized(&message) {
+                                tracing::warn!(
+                                    "Databento live mbp-10 unauthorized ({message}); falling back to mbp-1 for the rest of this run"
+                                );
+                                use_mbp1 = true;
+                                continue;
+                            }
                             let mut rt = state.inner.write().await;
                             rt.live_feed = "error".into();
-                            rt.live_error = Some(format!("{err:#}"));
+                            rt.live_error = Some(message);
                             refresh_live_note(&mut rt);
                             drop(rt);
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            tokio::time::sleep(live_reconnect_backoff(reconnect_failures)).await;
+                            reconnect_failures = reconnect_failures.saturating_add(1);
                             continue;
                         }
                     }
                 }
+                let mut disconnect: Option<String> = None;
                 if let Some(feed) = databento.as_mut() {
                     let mut batch = Vec::new();
                     match tokio::time::timeout(Duration::from_millis(50), feed.next_event()).await {
@@ -358,20 +371,12 @@ fn spawn_live_loop(state: AppState) {
                                 match tokio::time::timeout(Duration::from_millis(1), feed.next_event()).await {
                                     Ok(Ok(Some(event))) => batch.push(event),
                                     Ok(Ok(None)) => {
-                                        databento = None;
-                                        let mut rt = state.inner.write().await;
-                                        rt.live_feed = "error".into();
-                                        rt.live_error = Some("Databento live session closed".into());
-                                        refresh_live_note(&mut rt);
+                                        disconnect = Some("Databento live session closed".into());
                                         break;
                                     }
                                     Ok(Err(err)) => {
                                         tracing::warn!("live read error: {err:#}");
-                                        databento = None;
-                                        let mut rt = state.inner.write().await;
-                                        rt.live_feed = "error".into();
-                                        rt.live_error = Some(format!("{err:#}"));
-                                        refresh_live_note(&mut rt);
+                                        disconnect = Some(format!("{err:#}"));
                                         break;
                                     }
                                     Err(_) => break,
@@ -379,24 +384,17 @@ fn spawn_live_loop(state: AppState) {
                             }
                         }
                         Ok(Ok(None)) => {
-                            databento = None;
-                            let mut rt = state.inner.write().await;
-                            rt.live_feed = "error".into();
-                            rt.live_error = Some("Databento live session closed".into());
-                            refresh_live_note(&mut rt);
+                            disconnect = Some("Databento live session closed".into());
                         }
                         Ok(Err(err)) => {
                             tracing::warn!("live read error: {err:#}");
-                            databento = None;
-                            let mut rt = state.inner.write().await;
-                            rt.live_feed = "error".into();
-                            rt.live_error = Some(format!("{err:#}"));
-                            refresh_live_note(&mut rt);
+                            disconnect = Some(format!("{err:#}"));
                         }
                         Err(_) => {}
                     }
                     if !batch.is_empty() {
                         apply_events(&state, &batch).await;
+                        reconnect_failures = 0;
                         let mut rt = state.inner.write().await;
                         rt.last_live_recv = Some(Instant::now());
                         rt.live_feed = "streaming".into();
@@ -406,6 +404,23 @@ fn spawn_live_loop(state: AppState) {
                         if rt.live_feed == "streaming" {
                             refresh_live_note(&mut rt);
                         }
+                    }
+                }
+                if let Some(message) = disconnect {
+                    databento = None;
+                    if !use_mbp1 && is_mbp10_unauthorized(&message) {
+                        tracing::warn!(
+                            "Databento live mbp-10 unauthorized ({message}); falling back to mbp-1 for the rest of this run"
+                        );
+                        use_mbp1 = true;
+                    } else {
+                        let mut rt = state.inner.write().await;
+                        rt.live_feed = "error".into();
+                        rt.live_error = Some(message);
+                        refresh_live_note(&mut rt);
+                        drop(rt);
+                        tokio::time::sleep(live_reconnect_backoff(reconnect_failures)).await;
+                        reconnect_failures = reconnect_failures.saturating_add(1);
                     }
                 }
                 if last_broadcast.elapsed() >= Duration::from_millis(50) {
