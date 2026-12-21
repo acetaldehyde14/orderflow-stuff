@@ -1,14 +1,34 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use databento::dbn::decode::{DecodeRecordRef, DynDecoder};
 use databento::dbn::{SType, Schema, VersionUpgradePolicy};
+use databento::historical::metadata::DatasetRange;
 use databento::historical::timeseries::GetRangeParams;
 use databento::live::Subscription;
 use databento::{HistoricalClient, LiveClient};
 use flow_core::sample::{generate_sample, live_tick, SampleTape};
 use flow_core::types::MarketEvent;
+use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, Weekday};
+
+const DATASET_RANGE_TTL: Duration = Duration::from_secs(45);
+const HISTORY_SCHEMAS: [Schema; 4] = [
+    Schema::Definition,
+    Schema::Tbbo,
+    Schema::Mbp10,
+    Schema::Statistics,
+];
+
+struct CachedDatasetRange {
+    dataset: String,
+    range: DatasetRange,
+    fetched_at: Instant,
+}
+
+static DATASET_RANGE_CACHE: Mutex<Option<CachedDatasetRange>> = Mutex::new(None);
 
 use crate::dbn_map::map_record;
 
@@ -46,17 +66,14 @@ fn read_dbn(path: &Path) -> Result<Vec<MarketEvent>> {
     Ok(events)
 }
 
-pub async fn fetch_historical(
+async fn fetch_historical_with_client(
+    client: &mut HistoricalClient,
     dataset: &str,
     symbols: &[String],
     start: OffsetDateTime,
     end: OffsetDateTime,
     schema: Schema,
 ) -> Result<Vec<MarketEvent>> {
-    let mut client = HistoricalClient::builder()
-        .key_from_env()
-        .context("DATABENTO_API_KEY is required for Historical API access")?
-        .build()?;
     let mut decoder = client
         .timeseries()
         .get_range(
@@ -76,6 +93,39 @@ pub async fn fetch_historical(
         }
     }
     Ok(events)
+}
+
+pub async fn fetch_historical(
+    dataset: &str,
+    symbols: &[String],
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    schema: Schema,
+) -> Result<Vec<MarketEvent>> {
+    let mut client = HistoricalClient::builder()
+        .key_from_env()
+        .context("DATABENTO_API_KEY is required for Historical API access")?
+        .build()?;
+    refresh_dataset_range(&mut client, dataset).await;
+    let Some((start, end)) = clamp_request_to_available(dataset, schema, start, end) else {
+        tracing::warn!(
+            "skipping {schema:?} request {start}..{end}: starts at or after Databento available end"
+        );
+        return Ok(Vec::new());
+    };
+    match fetch_historical_with_client(&mut client, dataset, symbols, start, end, schema).await {
+        Ok(events) => Ok(events),
+        Err(err) => {
+            let message = format!("{err:#}");
+            let Some(retry_end) = retry_end_after_available(start, end, &message) else {
+                return Err(err);
+            };
+            tracing::warn!(
+                "Databento {schema:?} end {end} is after available data; retrying once with end {retry_end}"
+            );
+            fetch_historical_with_client(&mut client, dataset, symbols, start, retry_end, schema).await
+        }
+    }
 }
 
 /// Databento definition snapshots are published at UTC midnight Monday–Friday.
@@ -101,6 +151,190 @@ fn day_chunks(start: OffsetDateTime, end: OffsetDateTime) -> Vec<(OffsetDateTime
         chunks.push((start, end));
     }
     chunks
+}
+
+/// Clamp a historical window so `end` does not pass Databento's available end.
+/// When the requested end is later, shift `start` back by the same amount so the
+/// lookback duration is preserved and `start` stays before `end`.
+pub fn clamp_history_window(
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    available_end: OffsetDateTime,
+) -> (OffsetDateTime, OffsetDateTime) {
+    if end <= available_end {
+        return (start, end);
+    }
+    let duration = end - start;
+    let clamped_end = available_end;
+    let clamped_start = if duration.is_positive() {
+        clamped_end - duration
+    } else if start < clamped_end {
+        start
+    } else {
+        clamped_end - time::Duration::seconds(1)
+    };
+    (clamped_start, clamped_end)
+}
+
+/// Earliest exclusive end across the dataset and any requested schema ranges.
+pub fn available_end_for_schemas(range: &DatasetRange, schemas: &[Schema]) -> OffsetDateTime {
+    let mut end = range.end;
+    for schema in schemas {
+        if let Some(schema_range) = range.range_by_schema.get(schema) {
+            end = end.min(schema_range.end);
+        }
+    }
+    end
+}
+
+fn schema_available_end(range: &DatasetRange, schema: Schema) -> OffsetDateTime {
+    range
+        .range_by_schema
+        .get(&schema)
+        .map(|schema_range| schema_range.end.min(range.end))
+        .unwrap_or(range.end)
+}
+
+fn cache_guard() -> std::sync::MutexGuard<'static, Option<CachedDatasetRange>> {
+    DATASET_RANGE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn cached_dataset_range(dataset: &str) -> Option<DatasetRange> {
+    let guard = cache_guard();
+    let cached = guard.as_ref()?;
+    if cached.dataset == dataset && cached.fetched_at.elapsed() < DATASET_RANGE_TTL {
+        Some(cached.range.clone())
+    } else {
+        None
+    }
+}
+
+fn store_dataset_range(dataset: &str, range: DatasetRange) {
+    *cache_guard() = Some(CachedDatasetRange {
+        dataset: dataset.to_string(),
+        range,
+        fetched_at: Instant::now(),
+    });
+}
+
+async fn refresh_dataset_range(client: &mut HistoricalClient, dataset: &str) {
+    if cached_dataset_range(dataset).is_some() {
+        return;
+    }
+    match client.metadata().get_dataset_range(dataset).await {
+        Ok(range) => store_dataset_range(dataset, range),
+        Err(err) => tracing::warn!("Databento dataset range lookup failed for {dataset}: {err}"),
+    }
+}
+
+/// Query Databento's dataset range (cached ~45s) and clamp the window to the
+/// available end, preserving the requested lookback duration.
+pub async fn clamp_historical_window(
+    dataset: &str,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+) -> (OffsetDateTime, OffsetDateTime) {
+    if !api_key_present() {
+        return (start, end);
+    }
+    let mut client = match HistoricalClient::builder()
+        .key_from_env()
+        .and_then(|builder| builder.build())
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!("Databento dataset range lookup skipped: {err}");
+            return (start, end);
+        }
+    };
+    refresh_dataset_range(&mut client, dataset).await;
+    let Some(range) = cached_dataset_range(dataset) else {
+        return (start, end);
+    };
+    let available = available_end_for_schemas(&range, &HISTORY_SCHEMAS);
+    let clamped = clamp_history_window(start, end, available);
+    if clamped.1 != end {
+        tracing::info!(
+            "clamped Databento historical window {start}..{end} to {}..{} (available end {available})",
+            clamped.0,
+            clamped.1
+        );
+    }
+    clamped
+}
+
+/// Clamp one schema request to the cached available end. `None` means the
+/// request starts at or after that end, so the caller should skip it.
+fn clamp_request_to_available(
+    dataset: &str,
+    schema: Schema,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let Some(range) = cached_dataset_range(dataset) else {
+        return Some((start, end));
+    };
+    let available = schema_available_end(&range, schema);
+    if end <= available {
+        Some((start, end))
+    } else if start < available {
+        Some((start, available))
+    } else {
+        None
+    }
+}
+
+fn parse_databento_timestamp(raw: &str) -> Option<OffsetDateTime> {
+    let raw = raw.trim();
+    if let Ok(ts) = OffsetDateTime::parse(raw, &Rfc3339) {
+        return Some(ts);
+    }
+    const SPACE_FRAC: &[time::format_description::BorrowedFormatItem<'_>] =
+        time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond][offset_hour sign:mandatory]:[offset_minute]"
+        );
+    const SPACE: &[time::format_description::BorrowedFormatItem<'_>] = time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second][offset_hour sign:mandatory]:[offset_minute]"
+    );
+    if let Ok(ts) = OffsetDateTime::parse(raw, SPACE_FRAC) {
+        return Some(ts);
+    }
+    OffsetDateTime::parse(raw, SPACE).ok()
+}
+
+/// Parse the available-end timestamp from a Databento `data_end_after_available_end` error.
+pub fn parse_available_end(message: &str) -> Option<OffsetDateTime> {
+    let lower = message.to_ascii_lowercase();
+    let marker = "available up to '";
+    let idx = lower.find(marker)?;
+    let rest = &message[idx + marker.len()..];
+    let quoted = rest.split('\'').next()?;
+    parse_databento_timestamp(quoted)
+}
+
+fn is_available_end_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("data_end_after_available_end") || lower.contains("data available up to")
+}
+
+/// If `message` is a Databento available-end error and `start` is before that end,
+/// return the clamped end to retry once. Otherwise return `None`.
+pub fn retry_end_after_available(
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    message: &str,
+) -> Option<OffsetDateTime> {
+    if !is_available_end_error(message) {
+        return None;
+    }
+    let available = parse_available_end(message)?;
+    if start < available && available < end {
+        Some(available)
+    } else {
+        None
+    }
 }
 
 pub fn definition_fetch_start(start: OffsetDateTime) -> OffsetDateTime {
@@ -148,6 +382,7 @@ pub async fn stream_historical_bundle<F>(
 where
     F: FnMut(Vec<MarketEvent>, u32, u32) -> Result<()>,
 {
+    let (start, end) = clamp_historical_window(dataset, start, end).await;
     let fut_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.FUT")).collect();
     let opt_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.OPT")).collect();
     let def_start = definition_fetch_start(start);
@@ -272,8 +507,124 @@ pub fn simulated_live_batch(seq: u64, ts_event: u64, es_px: f64, nq_px: f64) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::definition_fetch_start;
+    use super::{
+        available_end_for_schemas, clamp_history_window, definition_fetch_start, parse_available_end,
+        retry_end_after_available,
+    };
+    use databento::dbn::Schema;
+    use databento::historical::metadata::DatasetRange;
+    use databento::historical::DateTimeRange;
+    use std::collections::HashMap;
     use time::macros::datetime;
+
+    const DATABENTO_422: &str = "Databento historical fetch failed (API error: 422 Unprocessable Entity The dataset GLBX.MDP3 has data available up to '2026-12-21 07:10:00+00:00'. The 'end' in the query ('2026-12-21 07:23:17.149208+00:00') is after the available range. Try requesting with an earlier 'end'. (case: data_end_after_available_end)); using sample data.";
+
+    #[test]
+    fn clamp_preserves_lookback_when_end_passes_available_end() {
+        let end = datetime!(2026-12-21 07:23:17.149208 UTC);
+        let start = end - time::Duration::hours(24);
+        let available = datetime!(2026-12-21 07:10:00 UTC);
+        let (clamped_start, clamped_end) = clamp_history_window(start, end, available);
+        assert_eq!(clamped_end, available);
+        assert_eq!(clamped_end - clamped_start, end - start);
+        assert!(clamped_start < clamped_end);
+    }
+
+    #[test]
+    fn clamp_shifts_start_when_window_sits_past_available_end() {
+        let start = datetime!(2026-12-21 07:15:00 UTC);
+        let end = datetime!(2026-12-21 07:23:17 UTC);
+        let available = datetime!(2026-12-21 07:10:00 UTC);
+        let (clamped_start, clamped_end) = clamp_history_window(start, end, available);
+        assert_eq!(clamped_end, available);
+        assert_eq!(clamped_start, available - (end - start));
+        assert!(clamped_start < clamped_end);
+    }
+
+    #[test]
+    fn clamp_leaves_window_inside_available_range() {
+        let start = datetime!(2026-12-20 07:23:17 UTC);
+        let end = datetime!(2026-12-21 07:10:00 UTC);
+        let available = datetime!(2026-12-21 07:10:00 UTC);
+        assert_eq!(clamp_history_window(start, end, available), (start, end));
+    }
+
+    #[test]
+    fn parses_exact_databento_422_available_end() {
+        assert_eq!(
+            parse_available_end(DATABENTO_422),
+            Some(datetime!(2026-12-21 07:10:00 UTC))
+        );
+    }
+
+    #[test]
+    fn parses_rfc3339_available_end() {
+        let message = "The dataset GLBX.MDP3 has data available up to '2026-12-21T07:10:00Z'. (case: data_end_after_available_end)";
+        assert_eq!(
+            parse_available_end(message),
+            Some(datetime!(2026-12-21 07:10:00 UTC))
+        );
+        let fractional = "data available up to '2026-12-21T07:10:00.149208+00:00'";
+        assert_eq!(
+            parse_available_end(fractional),
+            Some(datetime!(2026-12-21 07:10:00.149208 UTC))
+        );
+    }
+
+    #[test]
+    fn retries_exact_422_once_with_parsed_available_end() {
+        let end = datetime!(2026-12-21 07:23:17.149208 UTC);
+        let start = end - time::Duration::hours(24);
+        assert_eq!(
+            retry_end_after_available(start, end, DATABENTO_422),
+            Some(datetime!(2026-12-21 07:10:00 UTC))
+        );
+    }
+
+    #[test]
+    fn does_not_retry_when_start_is_not_before_available_end() {
+        let start = datetime!(2026-12-21 07:10:00 UTC);
+        let end = datetime!(2026-12-21 07:23:17.149208 UTC);
+        assert_eq!(retry_end_after_available(start, end, DATABENTO_422), None);
+    }
+
+    #[test]
+    fn schema_ranges_tighten_dataset_available_end() {
+        let mut range_by_schema = HashMap::new();
+        range_by_schema.insert(
+            Schema::Tbbo,
+            DateTimeRange {
+                start: datetime!(2026-12-01 00:00:00 UTC),
+                end: datetime!(2026-12-21 07:09:00 UTC),
+            },
+        );
+        range_by_schema.insert(
+            Schema::Statistics,
+            DateTimeRange {
+                start: datetime!(2026-12-01 00:00:00 UTC),
+                end: datetime!(2026-12-21 07:08:00 UTC),
+            },
+        );
+        let range = DatasetRange {
+            start: datetime!(2010-06-06 00:00:00 UTC),
+            end: datetime!(2026-12-21 07:10:00 UTC),
+            range_by_schema,
+        };
+        assert_eq!(
+            available_end_for_schemas(&range, &[Schema::Tbbo, Schema::Mbp10, Schema::Statistics]),
+            datetime!(2026-12-21 07:08:00 UTC)
+        );
+    }
+
+    #[test]
+    fn does_not_retry_unrelated_errors() {
+        let start = datetime!(2026-12-20 07:23:17 UTC);
+        let end = datetime!(2026-12-21 07:23:17 UTC);
+        assert_eq!(
+            retry_end_after_available(start, end, "API error: 401 authentication failed"),
+            None
+        );
+    }
 
     #[test]
     fn definition_start_rewinds_to_weekday_utc_midnight() {

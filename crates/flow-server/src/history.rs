@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 pub const MAX_CANDLES: usize = 45_000;
 pub const MIN_CANDLES: usize = 20;
-pub const DEFAULT_VISIBLE_BARS: usize = 240;
+pub const DEFAULT_VISIBLE_BARS: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lookback {

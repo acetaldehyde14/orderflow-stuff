@@ -1,7 +1,6 @@
 /* MotiveWave-style Volume Imprint drawing and client-side tick grouping. */
 
 const IMPRINT_READABLE_BARS = 18;
-const IMPRINT_ZOOM_TRIGGER = 40;
 const TICK_INTERVALS = [1, 2, 4, 8, 16];
 
 const imprintState = {
@@ -606,7 +605,7 @@ function ensureImprintViewport() {
   if (!imprintActive()) return;
   const candles = state.snapshot?.candles || [];
   if (!candles.length) return;
-  if (visibleCount(candles) < IMPRINT_ZOOM_TRIGGER) return;
+  if (visibleCount(candles) <= IMPRINT_READABLE_BARS) return;
   const count = Math.min(IMPRINT_READABLE_BARS, candles.length);
   state.view.count = count;
   state.view.autoFollow = true;
