@@ -127,4 +127,25 @@ fn history_refresh_and_cache_endpoints_exist() {
     assert!(history.contains("\"snapshot\""));
     let bypass = http_get(port, "/api/history?symbol=ES&range=1d&cache=false");
     assert!(bypass.contains("\"snapshot\""));
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect gzip");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /api/snapshot?symbol=ES&candles=400&range=1d HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http headers");
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    assert!(
+        headers.contains("content-encoding: gzip") || headers.contains("content-encoding: br"),
+        "snapshot responses should be compressed, headers were: {headers}"
+    );
 }

@@ -59,7 +59,8 @@ select, .mode-switch button, .tab {
 .imprint-settings input[type="number"] { width: 68px; }
 
 .banner {
-  margin: 0; padding: 8px 16px; color: var(--amber); background: #1a160c; border-bottom: 1px solid #3a3014;
+  margin: 0; padding: 10px 16px; color: var(--amber); background: #1a160c; border-bottom: 1px solid #3a3014;
+  line-height: 1.45; min-height: 2.5em; overflow: visible; white-space: normal; position: relative; z-index: 1;
 }
 .cache-bar {
   display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
