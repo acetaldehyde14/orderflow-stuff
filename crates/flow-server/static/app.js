@@ -13,6 +13,9 @@ const state = {
   source: "sample",
   staticMode: false,
   loading: false,
+  cacheEnabled: true,
+  cacheHit: false,
+  progress: null,
   bases: {},
   liveSnap: null,
   liveStep: 0,
@@ -182,9 +185,51 @@ function setLoading(on, message) {
   const banner = $("banner");
   banner.classList.toggle("loading", on);
   if (message) banner.textContent = message;
-  document.querySelectorAll(".range-switch button").forEach((btn) => {
-    btn.disabled = on;
-  });
+  const pill = $("load-pill");
+  if (pill) {
+    pill.classList.toggle("hidden", !on);
+    if (message) pill.textContent = message;
+  }
+}
+
+function progressMessage(body, symbol = state.symbol, range = state.range) {
+  const done = body?.chunks_completed ?? 0;
+  const total = body?.chunks_total ?? 0;
+  const label = `${symbol} ${String(range || "").toUpperCase()}`;
+  const stage = body?.progress_stage || "";
+  const source = stage === "sample" ? "sample tape" : stage === "dbn" ? "DBN files" : stage === "cache" || body?.cache_hit ? "cache" : (body?.source === "sample" ? "sample tape" : "Databento");
+  if (total > 0) return `Loading ${label} from ${source} (${done}/${total} chunks)…`;
+  if (body?.progress_stage) return `Loading ${label} (${body.progress_stage})…`;
+  return `Loading ${label}…`;
+}
+
+function updateCacheUi(body) {
+  if (body && typeof body.cache_enabled === "boolean") state.cacheEnabled = body.cache_enabled;
+  if (body && typeof body.cache_hit === "boolean") state.cacheHit = body.cache_hit;
+  const badge = $("cache-badge");
+  if (badge) {
+    if (state.loading) badge.textContent = "loading";
+    else if (state.cacheHit || body?.source === "cache") badge.textContent = "Cached";
+    else if (state.source === "databento") badge.textContent = "Live fetch";
+    else badge.textContent = state.cacheEnabled ? "On" : "Off";
+  }
+  const toggle = $("cache-toggle");
+  if (toggle) toggle.textContent = state.cacheEnabled ? "Cache: On" : "Cache: Off";
+}
+
+function releaseSnapshotMemory() {
+  if (state.snapshot?.candles) {
+    state.snapshot.candles.forEach((candle) => {
+      if (candle.footprint) {
+        candle.footprint.levels = null;
+        candle.footprint.rows = null;
+      }
+    });
+  }
+  state.snapshot = null;
+  state.hits = [];
+  const other = state.symbol === "ES" ? "NQ" : "ES";
+  if (state.bases[other]) delete state.bases[other];
 }
 
 async function loadSnapshot() {
@@ -196,7 +241,13 @@ async function loadSnapshot() {
     if (seq !== snapshotSeq || symbol !== state.symbol) return;
     state.mode = body.mode;
     state.source = body.source;
-    if (body.range) state.range = body.range;
+    updateCacheUi(body);
+    if (body.loading) {
+      setLoading(true, progressMessage(body, symbol, state.range));
+      if (body.snapshot) applySnapshot(body.snapshot, body.note);
+      return;
+    }
+    setLoading(false);
     applySnapshot(body.snapshot, body.note);
     return;
   }
@@ -213,6 +264,8 @@ async function loadSnapshot() {
 }
 
 async function loadHistory(range) {
+  const seq = ++snapshotSeq;
+  const symbol = state.symbol;
   state.range = range;
   document.querySelectorAll(".range-switch button").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.range === range);
@@ -224,19 +277,33 @@ async function loadHistory(range) {
     if (state.snapshot) drawChart(state.snapshot);
     return;
   }
-  setLoading(true, `Loading ${range.toUpperCase()} history…`);
+  setLoading(true, `Loading ${symbol} ${range.toUpperCase()} history…`);
   try {
     const candles = rangeCandleLimit(range);
-    const body = await readJson(`/api/history?symbol=${state.symbol}&candles=${candles}&range=${range}`);
+    let body = await readJson(`/api/snapshot?symbol=${symbol}&candles=${candles}&range=${range}`);
+    const started = Date.now();
+    while (body.loading && Date.now() - started < 180000) {
+      if (seq !== snapshotSeq || symbol !== state.symbol || range !== state.range) return;
+      updateCacheUi(body);
+      setLoading(true, progressMessage(body, symbol, range));
+      if (body.snapshot) applySnapshot(body.snapshot, body.note);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      body = await readJson(`/api/snapshot?symbol=${symbol}&candles=${candles}&range=${range}`);
+    }
+    if (seq !== snapshotSeq || symbol !== state.symbol || range !== state.range) return;
     state.mode = body.mode;
     state.source = body.source;
+    updateCacheUi(body);
     applySnapshot(body.snapshot, body.note);
     if (typeof ensureImprintViewport === "function") ensureImprintViewport();
     if (state.snapshot) drawChart(state.snapshot);
   } catch (err) {
     $("banner").textContent = String(err);
   } finally {
-    setLoading(false);
+    if (seq === snapshotSeq) {
+      setLoading(false);
+      updateCacheUi();
+    }
   }
 }
 
@@ -1595,8 +1662,19 @@ function connectWs() {
   ws.onopen = () => ws.send(JSON.stringify({ symbol: state.symbol }));
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (!msg.data || state.mode !== "live") return;
     state.source = msg.source || state.source;
+    updateCacheUi(msg);
+    if (msg.loading) {
+      setLoading(true, progressMessage(msg));
+      if (msg.data) applySnapshot(msg.data, msg.note);
+      return;
+    }
+    if (state.loading && msg.data) {
+      setLoading(false);
+      applySnapshot(msg.data, msg.note);
+      return;
+    }
+    if (!msg.data || state.mode !== "live") return;
     if (msg.data.root && msg.data.root !== state.symbol) {
       loadSnapshot().catch(() => {});
       return;
@@ -1615,6 +1693,7 @@ function redraw() {
 
 $("symbol").onchange = async (e) => {
   snapshotSeq += 1;
+  releaseSnapshotMemory();
   state.symbol = e.target.value;
   state.liveSnap = null;
   state.liveStep = 0;
@@ -1656,8 +1735,40 @@ $("zoom-autoy").onclick = () => {
 $("pan-up").onclick = () => panPriceByPixels(-48);
 $("pan-down").onclick = () => panPriceByPixels(48);
 document.querySelectorAll(".range-switch button").forEach((btn) => {
-  btn.onclick = () => loadHistory(btn.dataset.range);
+  btn.onclick = () => {
+    releaseSnapshotMemory();
+    loadHistory(btn.dataset.range);
+  };
 });
+if ($("cache-toggle")) {
+  $("cache-toggle").onclick = async () => {
+    const next = !state.cacheEnabled;
+    const body = await readJson("/api/cache", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: next }),
+    });
+    state.cacheEnabled = body.enabled;
+    updateCacheUi({ cache_enabled: body.enabled });
+  };
+}
+if ($("cache-refresh")) {
+  $("cache-refresh").onclick = async () => {
+    setLoading(true, `Refreshing ${state.symbol} ${state.range.toUpperCase()} from source…`);
+    try {
+      const candles = rangeCandleLimit();
+      const body = await readJson(`/api/history?symbol=${state.symbol}&candles=${candles}&range=${state.range}&refresh=true`);
+      state.mode = body.mode;
+      state.source = body.source;
+      updateCacheUi(body);
+      applySnapshot(body.snapshot, body.note);
+    } catch (err) {
+      $("banner").textContent = String(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+}
 $("chart").addEventListener("wheel", onChartWheel, { passive: false });
 $("chart").addEventListener("pointerdown", onPointerDown);
 $("chart").addEventListener("pointermove", onPointerMove);
@@ -1698,5 +1809,9 @@ detectBackend()
   })
   .catch((err) => { $("banner").textContent = String(err); });
 setInterval(() => {
-  if (state.mode === "historical" && !state.staticMode) loadSnapshot().catch(() => {});
+  if (state.staticMode) return;
+  if (state.loading || state.mode === "historical") loadSnapshot().catch(() => {});
+}, 800);
+setInterval(() => {
+  if (state.mode === "historical" && !state.staticMode && !state.loading) loadSnapshot().catch(() => {});
 }, 8000);

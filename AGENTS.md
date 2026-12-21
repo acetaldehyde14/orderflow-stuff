@@ -54,10 +54,12 @@ Library entry points: `flow_core::AnalyticsEngine`, `flow_core::sample::generate
 
 | File | Owns |
 | --- | --- |
-| `src/main.rs` | CLI: `serve`, `historical`, `live` |
-| `src/ingest.rs` | Sample load, DBN file decode, Historical `get_range`, Live subscribe/start/next_record |
+| `src/main.rs` | CLI: `serve`, `historical`, `live`, cache flags |
+| `src/ingest.rs` | Sample load, DBN file decode, streaming Historical `get_range`, Live subscribe/start/next_record |
 | `src/dbn_map.rs` | Maps DBN records into `MarketEvent` |
-| `src/server.rs` | Bootstrap, live loop, HTTP routes, WebSocket, static files |
+| `src/cache.rs` | zstd disk cache for Databento definition and day chunks |
+| `src/loader.rs` | In-flight `(symbol, range)` coalescing and lookback LRU |
+| `src/server.rs` | Non-blocking bind, background bootstrap, live loop, HTTP routes, WebSocket, static files |
 | `static/index.html`, `static/styles.css`, `static/app.js`, `static/imprint.js` | Dark trading UI and Volume Imprint renderer |
 | `tests/cli_sample.rs` | `flowline historical --symbol ES --sample` prints an ESZ6 summary |
 
@@ -117,13 +119,17 @@ Datasets:
 
 ### Ingestion modes
 
-Source selection in `serve` bootstrap, in order:
+`flowline serve` binds the HTTP/WebSocket port immediately, then loads history in the background. `/api/health`, `/api/status`, `/api/snapshot`, and `/api/ws` respond while `loading` is true. Concurrent requests for the same `(symbol, range)` join one in-flight fetch.
+
+Source selection after bind, in order:
 
 1. `--dbn` files, if any were passed. Source `dbn`.
-2. Else, if `--sample` is absent and `DATABENTO_API_KEY` is non-empty, fetch recent `GLBX.MDP3` history. Source `databento`. On empty results or error, fall back to the sample.
+2. Else, if `--sample` is absent and `DATABENTO_API_KEY` is non-empty, fetch recent `GLBX.MDP3` history for the active symbol first. Source `databento` or `cache`. On empty results or error, fall back to the sample.
 3. Else the built-in sample. Source `sample`.
 
-Historical Databento window used by `serve`: snap `end` to the latest active CME Globex session (if `end` falls in the Friday 17:00–Sunday 18:00 America/New_York weekend closure, rewind `end` to Friday 17:00 New York), then set `start = end - lookback`. Default lookback is 1 day; CLI `--days` / `--hours` and the UI range selector can request up to 7 days. Symbols are `ES.FUT`, `NQ.FUT`, `ES.OPT`, and `NQ.OPT`, parent symbology. Futures schemas: definition, tbbo, mbp-10, statistics. Options schemas: definition, tbbo, statistics. An options fetch error is logged and skipped. Definition requests start at UTC midnight of the window start date, or the previous Friday if that date is Saturday or Sunday, because Databento publishes the full definition snapshot at UTC midnight Monday through Friday. Trade, book, and statistics requests are fetched in day-sized chunks. Expanding the UI range re-fetches Databento only when the requested lookback is longer than the range already loaded.
+While a load is running, `source` is `loading`. Status and snapshot envelopes include `loading`, `progress_stage`, `chunks_completed`, `chunks_total`, `cache_hit`, `cache_enabled`, and `error`.
+
+Historical Databento window used by `serve`: snap `end` to the latest active CME Globex session (if `end` falls in the Friday 17:00–Sunday 18:00 America/New_York weekend closure, rewind `end` to Friday 17:00 New York), then set `start = end - lookback`. Default lookback is 1 day; CLI `--days` / `--hours` and the UI range selector can request up to 7 days. Symbols are `ES.FUT`, `NQ.FUT`, `ES.OPT`, and `NQ.OPT`, parent symbology. Futures schemas: definition, tbbo, mbp-10, statistics. Options schemas: definition, tbbo, statistics. An options fetch error is logged and skipped. Definition requests start at UTC midnight of the window start date, or the previous Friday if that date is Saturday or Sunday, because Databento publishes the full definition snapshot at UTC midnight Monday through Friday. Trade, book, and statistics requests are fetched in day-sized chunks and ingested immediately; raw chunk buffers are dropped after aggregation. Expanding the UI range re-fetches Databento only when the requested lookback is longer than the range already loaded. At most two lookback engines stay in RAM; older ranges reload from the disk cache.
 
 Live mode without a usable Databento session emits `sample::live_tick` every 350 ms. With source `databento` and a key, the live loop connects one `LiveClient` to `GLBX.MDP3` and subscribes `ES.FUT`, `NQ.FUT`, `ES.OPT`, and `NQ.OPT` for tbbo, mbp-10, definition, and statistics. One live client is one dataset.
 
@@ -246,9 +252,11 @@ Net GEX at a strike sums signed call and put contributions. Total net GEX sums s
 | Route | Behavior |
 | --- | --- |
 | `GET /api/health` | `{"ok": true}` |
-| `GET /api/status` | `mode`, `source`, `databento_configured`, `note`, `symbols`, `last_ts`, `range`, `loading`, `candle_limit` |
-| `GET /api/snapshot?symbol=ES&candles=400&range=1d` | `mode`, `source`, `note`, `range`, `snapshot`. `candles` is clamped to 20..=45,000. `range` is `6h`, `1d`, `3d`, or `7d`. Unknown symbol returns 404. |
-| `GET /api/history?symbol=ES&range=7d` | Loads the requested lookback (Databento re-fetch when needed) and returns the snapshot envelope. The UI shows a loading banner while this request is in flight. |
+| `GET /api/status` | `mode`, `source`, `databento_configured`, `note`, `symbols`, `last_ts`, `range`, `loading`, `candle_limit`, `progress_stage`, `chunks_completed`, `chunks_total`, `cache_hit`, `cache_enabled`, `cache_dir`, `error`, `loads` |
+| `GET /api/snapshot?symbol=ES&candles=400&range=1d` | `mode`, `source`, `note`, `range`, `loading`, progress fields, `snapshot`. `candles` is clamped to 20..=45,000. `range` is `6h`, `1d`, `3d`, or `7d`. Starts a background load when needed and returns immediately. Unknown symbol returns 404 after load. |
+| `GET /api/history?symbol=ES&range=7d` | Loads the requested lookback (Databento re-fetch when needed) and returns the snapshot envelope. `refresh=true` or `cache=false` bypasses the disk cache. The UI shows a loading banner while this request is in flight. |
+| `GET /api/cache` | `{enabled, dir, ttl_secs}` |
+| `POST /api/cache` | Body `{"enabled":true|false}` and/or `{"clear":true}` |
 | `POST /api/mode` | Body `{"mode":"historical"}` or `{"mode":"live"}`, optional `symbol`. Returns the same envelope as snapshot. |
 | `GET /api/ws` | WebSocket. Server sends `{"type":"snapshot","mode","source","note","data"}`. Client may send `{"symbol":"NQ"}` to receive that symbol's snapshot. Live updates are broadcast about every 350 ms while mode is live. Snapshots include `sweep_absorptions`, options `underlying_price` / `notable`, and `gex.levels`. The broadcast snapshot is ES unless the client asked for another symbol. |
 | `/` and static files | UI |
@@ -268,7 +276,7 @@ cargo run -p flow-server -- historical --symbol ES --dataset GLBX.MDP3 --start 2
 cargo run -p flow-server -- live --symbol ES --sample --limit 30
 ```
 
-`serve` defaults: host `0.0.0.0`, port `8080`, lookback 1 day. `--days` / `--hours` set the historical lookback up to 7 days. `historical` defaults: symbol `ES`, dataset `GLBX.MDP3`. If start/end are omitted and Databento is used, the window is the selected lookback ending at the latest active Globex session. `live` defaults: symbol `ES`, dataset `GLBX.MDP3`, limit 20. Both `historical` and `live` print a JSON summary and exit.
+`serve` defaults: host `0.0.0.0`, port `8080`, lookback 1 day. `--days` / `--hours` set the historical lookback up to 7 days. Disk cache is on by default: `--cache` / `--cache=true|false`, `--no-cache`, `--cache-dir`, `--cache-ttl-secs`. Env overrides: `FLOWLINE_CACHE=0|1`, `FLOWLINE_CACHE_DIR`, `FLOWLINE_CACHE_TTL_SECS`. Default cache directory is `$HOME/.cache/flowline`. Completed past-day chunks stay cached; today's partial chunk expires after the TTL. `historical` defaults: symbol `ES`, dataset `GLBX.MDP3`. If start/end are omitted and Databento is used, the window is the selected lookback ending at the latest active Globex session. `live` defaults: symbol `ES`, dataset `GLBX.MDP3`, limit 20. Both `historical` and `live` print a JSON summary and exit.
 
 Environment:
 
@@ -276,6 +284,9 @@ Environment:
 | --- | --- |
 | `DATABENTO_API_KEY` | Optional. Empty or unset means sample mode. Read by the Databento client via `key_from_env` and by `api_key_present`. |
 | `RUST_LOG` | tracing filter. The binary defaults the `flowline` target to info. |
+| `FLOWLINE_CACHE` | `0`/`1` disk-cache toggle when CLI flags are omitted. |
+| `FLOWLINE_CACHE_DIR` | Cache directory override. |
+| `FLOWLINE_CACHE_TTL_SECS` | Intraday cache TTL in seconds. Default 300. |
 
 Do not commit `.env`, API keys, or `.dbn` files. `.gitignore` already excludes them.
 
@@ -301,7 +312,8 @@ UI changes need a browser check of historical sample, live simulated ticks, ES a
 - Snapshot root selection prefers the outright future with the most volume, then the nearest expiration. A Databento parent request such as `NQ.FUT` includes deferred months, so the first definition is often not the front month.
 - Volume-profile days are UTC days, not exchange session dates. TPO sessions are America/New_York dates.
 - Candle buy/sell volume ignores unclassified prints. Volume profile and footprint split unclassified size in half.
-- Historical mode after a live session replays only the startup tape.
+- Historical mode after a live session reloads the sample/DBN tape or restores the cached lookback engine. Databento history is not kept as a raw tick tape in RAM.
+- Finished candles store one compact footprint cell vec (`tick`, `bid`, `ask`). Snapshot JSON still emits `levels` and `rows` for the requested window.
 - The live WebSocket broadcast is ES-centric. The UI symbol switch uses `GET /api/snapshot`.
 - `public/` and `crates/flow-server/static/` can drift. Change both, including `imprint.js`.
 - Tick-interval grouping for Volume Imprint is client-side. Snapshots keep raw tick rows so Auto / 1 / 2 / 4 / 8 / 16 can change without a re-fetch.

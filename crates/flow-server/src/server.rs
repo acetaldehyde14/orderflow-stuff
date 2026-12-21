@@ -18,34 +18,68 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::cache::{CacheConfig, DiskCache};
 use crate::history::{
     clamp_candles, globex_history_window, lookback_start_ns, Lookback, DEFAULT_VISIBLE_BARS,
     MAX_CANDLES,
 };
 use crate::ingest::{
-    api_key_present, fetch_historical_bundle, load_dbn_files, load_sample, simulated_live_batch,
-    LiveFeed,
+    api_key_present, fetch_historical_bundle, history_chunk_count, load_dbn_files, load_sample,
+    simulated_live_batch, stream_historical_bundle, LiveFeed,
 };
+use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
+
+const RANGE_LRU_CAP: usize = 2;
+
+#[derive(Clone)]
+pub struct ServeOptions {
+    pub dbn: Vec<PathBuf>,
+    pub force_sample: bool,
+    pub lookback: Lookback,
+    pub cache: CacheConfig,
+}
 
 #[derive(Clone)]
 struct AppState {
     inner: Arc<RwLock<Runtime>>,
     tx: broadcast::Sender<String>,
     control: Arc<Mutex<()>>,
+    loads: Arc<LoadCoordinator>,
+}
+
+#[derive(Clone)]
+struct LoadedRange {
+    engine: Arc<AnalyticsEngine>,
+    source: String,
+    note: String,
+    cache_hit: bool,
 }
 
 struct Runtime {
-    engine: AnalyticsEngine,
+    ranges: RangeLru<LoadedRange>,
+    engine: Arc<AnalyticsEngine>,
     mode: String,
     source: String,
     live_seq: u64,
     es_px: f64,
     nq_px: f64,
-    sample_events: Vec<MarketEvent>,
     note: String,
     lookback: Lookback,
     loaded_lookback: Lookback,
     loading: bool,
+    progress: LoadProgress,
+    cache: DiskCache,
+    dbn: Vec<PathBuf>,
+    force_sample: bool,
+    replay: ReplayKind,
+}
+
+#[derive(Clone)]
+enum ReplayKind {
+    Sample,
+    Dbn,
+    Databento,
+    Empty,
 }
 
 #[derive(Serialize)]
@@ -59,6 +93,14 @@ struct Status {
     range: String,
     loading: bool,
     candle_limit: usize,
+    progress_stage: String,
+    chunks_completed: u32,
+    chunks_total: u32,
+    cache_hit: bool,
+    cache_enabled: bool,
+    cache_dir: String,
+    error: Option<String>,
+    loads: Vec<LoadProgress>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +108,8 @@ struct SnapshotQuery {
     symbol: Option<String>,
     candles: Option<usize>,
     range: Option<String>,
+    refresh: Option<bool>,
+    cache: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +117,8 @@ struct HistoryQuery {
     symbol: Option<String>,
     candles: Option<usize>,
     range: Option<String>,
+    refresh: Option<bool>,
+    cache: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -81,20 +127,23 @@ struct ModeBody {
     symbol: Option<String>,
 }
 
-pub async fn serve(
-    addr: SocketAddr,
-    dbn: Vec<PathBuf>,
-    force_sample: bool,
-    lookback: Lookback,
-) -> Result<()> {
-    let runtime = bootstrap(dbn, force_sample, lookback).await?;
+#[derive(Deserialize)]
+struct CacheBody {
+    enabled: Option<bool>,
+    clear: Option<bool>,
+}
+
+pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
+    let runtime = empty_runtime(&opts);
     let (tx, _) = broadcast::channel(64);
     let state = AppState {
         inner: Arc::new(RwLock::new(runtime)),
         tx,
         control: Arc::new(Mutex::new(())),
+        loads: Arc::new(LoadCoordinator::new()),
     };
     spawn_live_loop(state.clone());
+    spawn_bootstrap(state.clone(), opts.clone());
 
     let static_dir = static_dir();
     let index = static_dir.join("index.html");
@@ -104,6 +153,7 @@ pub async fn serve(
         .route("/api/snapshot", get(snapshot))
         .route("/api/history", get(history))
         .route("/api/mode", post(set_mode))
+        .route("/api/cache", get(cache_status).post(cache_control))
         .route("/api/ws", get(ws_handler))
         .route_service("/", ServeFile::new(index))
         .fallback_service(ServeDir::new(static_dir))
@@ -116,84 +166,42 @@ pub async fn serve(
     Ok(())
 }
 
-async fn bootstrap(dbn: Vec<PathBuf>, force_sample: bool, lookback: Lookback) -> Result<Runtime> {
-    let mut engine = AnalyticsEngine::new(EngineConfig::default());
-    let (source, note, events) = if !dbn.is_empty() {
-        let events = load_dbn_files(&dbn)?;
-        (
-            "dbn".to_string(),
-            format!("Replayed {} local DBN file(s).", dbn.len()),
-            events,
-        )
-    } else if !force_sample && api_key_present() {
-        match load_databento_history(lookback).await {
-            Ok(events) if !events.is_empty() => (
-                "databento".to_string(),
-                format!(
-                    "Loaded {} of GLBX.MDP3 history from Databento.",
-                    lookback.label()
-                ),
-                events,
-            ),
-            Ok(_) => {
-                let tape = load_sample();
-                (
-                    "sample".to_string(),
-                    "Databento returned no rows; using the built-in sample tape.".to_string(),
-                    tape.events,
-                )
-            }
-            Err(err) => {
-                tracing::warn!("Databento historical fetch failed, falling back to sample: {err:#}");
-                let tape = load_sample();
-                (
-                    "sample".to_string(),
-                    format!("Databento historical fetch failed ({err}); using sample data."),
-                    tape.events,
-                )
-            }
-        }
-    } else {
-        let tape = load_sample();
-        (
-            "sample".to_string(),
-            "Built-in ES/NQ sample tape. Set DATABENTO_API_KEY to use Databento.".to_string(),
-            tape.events,
-        )
-    };
-    engine.on_events(&events);
-    let es_px = engine
-        .snapshot("ES", 1)
-        .and_then(|s| s.last_price)
-        .unwrap_or(6125.0);
-    let nq_px = engine
-        .snapshot("NQ", 1)
-        .and_then(|s| s.last_price)
-        .unwrap_or(22140.0);
-    Ok(Runtime {
-        engine,
+fn empty_runtime(opts: &ServeOptions) -> Runtime {
+    Runtime {
+        ranges: RangeLru::new(RANGE_LRU_CAP),
+        engine: Arc::new(AnalyticsEngine::new(EngineConfig::default())),
         mode: "historical".into(),
-        source,
+        source: "loading".into(),
         live_seq: 1,
-        es_px,
-        nq_px,
-        sample_events: events,
-        note,
-        lookback,
-        loaded_lookback: lookback,
-        loading: false,
-    })
+        es_px: 6125.0,
+        nq_px: 22140.0,
+        note: "Starting Flowline…".into(),
+        lookback: opts.lookback,
+        loaded_lookback: Lookback::hours(0),
+        loading: true,
+        progress: LoadProgress::loading("ES", &opts.lookback.label(), "startup", 0, 1),
+        cache: DiskCache::new(opts.cache.clone()),
+        dbn: opts.dbn.clone(),
+        force_sample: opts.force_sample,
+        replay: ReplayKind::Empty,
+    }
 }
 
-async fn load_databento_history(lookback: Lookback) -> Result<Vec<MarketEvent>> {
-    let (start, end) = globex_history_window(OffsetDateTime::now_utc(), lookback);
-    fetch_historical_bundle(
-        "GLBX.MDP3",
-        &["ES".into(), "NQ".into()],
-        start,
-        end,
-    )
-    .await
+fn spawn_bootstrap(state: AppState, opts: ServeOptions) {
+    tokio::spawn(async move {
+        maybe_simulate_delay().await;
+        if let Err(err) = ensure_range(&state, "ES", opts.lookback, false, None, true).await {
+            tracing::warn!("background bootstrap failed: {err:#}");
+        }
+    });
+}
+
+async fn maybe_simulate_delay() {
+    if let Ok(ms) = std::env::var("FLOWLINE_SIMULATE_FETCH_MS") {
+        if let Ok(ms) = ms.parse::<u64>() {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
 }
 
 fn snapshot_for(rt: &mut Runtime, symbol: &str, candles: usize) -> Option<Snapshot> {
@@ -278,7 +286,7 @@ fn spawn_live_loop(state: AppState) {
                         .map(|d| d.as_nanos() as u64)
                         .unwrap_or(rt.engine.last_ts() + 350_000_000);
                     let batch = simulated_live_batch(rt.live_seq, now, rt.es_px, rt.nq_px);
-                    rt.engine.on_events(&batch);
+                    Arc::make_mut(&mut rt.engine).on_events(&batch);
                     refresh_prices(&mut rt);
                     batch
                 };
@@ -293,7 +301,7 @@ fn spawn_live_loop(state: AppState) {
 async fn apply_events(state: &AppState, events: &[MarketEvent]) {
     {
         let mut rt = state.inner.write().await;
-        rt.engine.on_events(events);
+        Arc::make_mut(&mut rt.engine).on_events(events);
         refresh_prices(&mut rt);
     }
     broadcast_snapshot(state).await;
@@ -311,18 +319,35 @@ fn refresh_prices(rt: &mut Runtime) {
 async fn broadcast_snapshot(state: &AppState) {
     let payload = {
         let mut rt = state.inner.write().await;
-        let limit = rt.lookback.candle_limit();
-        let snap = snapshot_for(&mut rt, "ES", limit);
-        serde_json::json!({
-            "type": "snapshot",
-            "mode": rt.mode,
-            "source": rt.source,
-            "note": rt.note,
-            "data": snap,
-        })
-        .to_string()
+        envelope_json(&mut rt, "ES", true)
     };
     let _ = state.tx.send(payload);
+}
+
+fn envelope_json(rt: &mut Runtime, symbol: &str, ws: bool) -> String {
+    let limit = rt.lookback.candle_limit();
+    let snap = snapshot_for(rt, symbol, limit);
+    let mut body = serde_json::json!({
+        "mode": rt.mode,
+        "source": rt.source,
+        "note": rt.note,
+        "range": rt.lookback.label(),
+        "loading": rt.loading,
+        "progress_stage": rt.progress.progress_stage,
+        "chunks_completed": rt.progress.chunks_completed,
+        "chunks_total": rt.progress.chunks_total,
+        "cache_hit": rt.progress.cache_hit,
+        "cache_enabled": rt.cache.enabled(),
+        "error": rt.progress.error,
+        "visible_bars": DEFAULT_VISIBLE_BARS,
+        "schema_version": snap.as_ref().map(|s| s.schema_version).unwrap_or(2),
+        "snapshot": snap,
+    });
+    if ws {
+        body["type"] = serde_json::json!("snapshot");
+        body["data"] = body["snapshot"].clone();
+    }
+    body.to_string()
 }
 
 async fn health() -> impl IntoResponse {
@@ -330,6 +355,7 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn status(State(state): State<AppState>) -> impl IntoResponse {
+    let loads = state.loads.snapshot_progress().await;
     let rt = state.inner.read().await;
     Json(Status {
         mode: rt.mode.clone(),
@@ -341,14 +367,28 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         range: rt.lookback.label(),
         loading: rt.loading,
         candle_limit: rt.lookback.candle_limit(),
+        progress_stage: rt.progress.progress_stage.clone(),
+        chunks_completed: rt.progress.chunks_completed,
+        chunks_total: rt.progress.chunks_total,
+        cache_hit: rt.progress.cache_hit,
+        cache_enabled: rt.cache.enabled(),
+        cache_dir: rt.cache.dir().display().to_string(),
+        error: rt.progress.error.clone(),
+        loads,
     })
 }
 
 async fn snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQuery>) -> impl IntoResponse {
-    let symbol = q.symbol.unwrap_or_else(|| "ES".into());
+    let symbol = q.symbol.clone().unwrap_or_else(|| "ES".into());
+    let refresh = q.refresh.unwrap_or(false);
     if let Some(range) = q.range.as_deref().and_then(Lookback::parse) {
-        if let Err(err) = ensure_lookback(&state, range).await {
+        if let Err(err) = ensure_range(&state, &symbol, range, refresh, q.cache, false).await {
             tracing::warn!("history range expand failed: {err:#}");
+        }
+    } else {
+        let lookback = { state.inner.read().await.lookback };
+        if let Err(err) = ensure_range(&state, &symbol, lookback, refresh, q.cache, false).await {
+            tracing::warn!("history load failed: {err:#}");
         }
     }
     let mut rt = state.inner.write().await;
@@ -356,24 +396,7 @@ async fn snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQuery>)
         rt.lookback = range;
     }
     let candles = clamp_candles(q.candles, rt.lookback);
-    match snapshot_for(&mut rt, &symbol, candles) {
-        Some(snap) => Json(serde_json::json!({
-            "mode": rt.mode,
-            "source": rt.source,
-            "note": rt.note,
-            "range": rt.lookback.label(),
-            "loading": rt.loading,
-            "visible_bars": DEFAULT_VISIBLE_BARS,
-            "schema_version": snap.schema_version,
-            "snapshot": snap,
-        }))
-        .into_response(),
-        None => (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("unknown symbol {symbol}")})),
-        )
-            .into_response(),
-    }
+    snapshot_response(&mut rt, &symbol, candles)
 }
 
 async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> impl IntoResponse {
@@ -383,23 +406,28 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
     } else {
         "historical"
     };
+    if mode == "historical" {
+        let lookback = { state.inner.read().await.lookback };
+        let symbol = body.symbol.clone().unwrap_or_else(|| "ES".into());
+        let _ = ensure_range(&state, &symbol, lookback, false, None, true).await;
+        let mut rt = state.inner.write().await;
+        if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
+            if let Some(loaded) = rt.ranges.get_cloned(hours) {
+                rt.engine = loaded.engine;
+                rt.source = loaded.source;
+                rt.note = loaded.note;
+                refresh_prices(&mut rt);
+            }
+        }
+    }
     {
         let mut rt = state.inner.write().await;
         rt.mode = mode.to_string();
-        if mode == "historical" {
-            // Rebuild from the loaded tape so historical view is stable.
-            let events = rt.sample_events.clone();
-            rt.engine = AnalyticsEngine::new(EngineConfig::default());
-            rt.engine.on_events(&events);
-            refresh_prices(&mut rt);
-            rt.note = if rt.source == "sample" {
-                "Historical replay of the built-in sample tape.".into()
-            } else {
-                rt.note.clone()
-            };
-        } else if rt.source != "databento" || !api_key_present() {
+        if mode == "live" && (rt.source != "databento" || !api_key_present()) {
             rt.source = if api_key_present() && rt.source == "databento" {
                 "databento".into()
+            } else if rt.source == "loading" {
+                rt.source.clone()
             } else {
                 "sample".into()
             };
@@ -408,19 +436,14 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
             } else {
                 "Live simulated tick stream on the built-in sample. No DATABENTO_API_KEY is set.".into()
             };
+        } else if mode == "historical" && rt.source == "sample" {
+            rt.note = "Historical replay of the built-in sample tape.".into();
         }
     }
     let symbol = body.symbol.unwrap_or_else(|| "ES".into());
     let mut rt = state.inner.write().await;
-    let limit = rt.lookback.candle_limit();
-    let snap = snapshot_for(&mut rt, &symbol, limit);
-    Json(serde_json::json!({
-        "mode": rt.mode,
-        "source": rt.source,
-        "note": rt.note,
-        "range": rt.lookback.label(),
-        "snapshot": snap,
-    }))
+    let candles = rt.lookback.candle_limit();
+    snapshot_response(&mut rt, &symbol, candles)
 }
 
 async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
@@ -429,27 +452,55 @@ async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -
         .as_deref()
         .and_then(Lookback::parse)
         .unwrap_or(Lookback::default_serve());
-    if let Err(err) = ensure_lookback(&state, lookback).await {
+    let symbol = q.symbol.clone().unwrap_or_else(|| "ES".into());
+    let refresh = q.refresh.unwrap_or(false) || q.cache == Some(false);
+    if let Err(err) = ensure_range(&state, &symbol, lookback, refresh, q.cache, true).await {
         return (
             axum::http::StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({"error": format!("history load failed: {err:#}")})),
         )
             .into_response();
     }
-    let symbol = q.symbol.unwrap_or_else(|| "ES".into());
     let mut rt = state.inner.write().await;
     rt.lookback = lookback;
     let candles = clamp_candles(q.candles, rt.lookback);
-    match snapshot_for(&mut rt, &symbol, candles) {
+    snapshot_response(&mut rt, &symbol, candles)
+}
+
+fn snapshot_response(rt: &mut Runtime, symbol: &str, candles: usize) -> axum::response::Response {
+    match snapshot_for(rt, symbol, candles) {
         Some(snap) => Json(serde_json::json!({
             "mode": rt.mode,
             "source": rt.source,
             "note": rt.note,
             "range": rt.lookback.label(),
             "loading": rt.loading,
+            "progress_stage": rt.progress.progress_stage,
+            "chunks_completed": rt.progress.chunks_completed,
+            "chunks_total": rt.progress.chunks_total,
+            "cache_hit": rt.progress.cache_hit,
+            "cache_enabled": rt.cache.enabled(),
+            "error": rt.progress.error,
             "visible_bars": DEFAULT_VISIBLE_BARS,
             "schema_version": snap.schema_version,
             "snapshot": snap,
+        }))
+        .into_response(),
+        None if rt.loading => Json(serde_json::json!({
+            "mode": rt.mode,
+            "source": rt.source,
+            "note": rt.note,
+            "range": rt.lookback.label(),
+            "loading": true,
+            "progress_stage": rt.progress.progress_stage,
+            "chunks_completed": rt.progress.chunks_completed,
+            "chunks_total": rt.progress.chunks_total,
+            "cache_hit": rt.progress.cache_hit,
+            "cache_enabled": rt.cache.enabled(),
+            "error": rt.progress.error,
+            "visible_bars": DEFAULT_VISIBLE_BARS,
+            "schema_version": 2,
+            "snapshot": serde_json::Value::Null,
         }))
         .into_response(),
         None => (
@@ -460,45 +511,412 @@ async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -
     }
 }
 
-async fn ensure_lookback(state: &AppState, lookback: Lookback) -> Result<()> {
-    let lookback = lookback.clamp();
-    let (source, loaded) = {
-        let rt = state.inner.read().await;
-        (rt.source.clone(), rt.loaded_lookback)
-    };
-    if source != "databento" || lookback.hours <= loaded.hours {
-        let mut rt = state.inner.write().await;
-        rt.lookback = lookback;
-        return Ok(());
+async fn cache_status(State(state): State<AppState>) -> impl IntoResponse {
+    let rt = state.inner.read().await;
+    Json(serde_json::json!({
+        "enabled": rt.cache.enabled(),
+        "dir": rt.cache.dir().display().to_string(),
+        "ttl_secs": rt.cache.config().ttl_secs,
+    }))
+}
+
+async fn cache_control(State(state): State<AppState>, Json(body): Json<CacheBody>) -> impl IntoResponse {
+    let mut rt = state.inner.write().await;
+    if let Some(enabled) = body.enabled {
+        rt.cache.set_enabled(enabled);
     }
+    let mut cleared = 0;
+    if body.clear.unwrap_or(false) {
+        cleared = rt.cache.clear().unwrap_or(0);
+    }
+    Json(serde_json::json!({
+        "enabled": rt.cache.enabled(),
+        "dir": rt.cache.dir().display().to_string(),
+        "cleared": cleared,
+    }))
+}
+
+async fn ensure_range(
+    state: &AppState,
+    symbol: &str,
+    lookback: Lookback,
+    refresh: bool,
+    cache_override: Option<bool>,
+    wait: bool,
+) -> Result<()> {
+    let lookback = lookback.clamp();
     {
         let mut rt = state.inner.write().await;
-        rt.loading = true;
-        rt.note = format!("Loading {} of GLBX.MDP3 history from Databento…", lookback.label());
+        let _ = cache_override;
+        if !refresh {
+            if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
+                if let Some(loaded) = rt.ranges.get_cloned(hours) {
+                    rt.engine = loaded.engine;
+                    rt.source = loaded.source.clone();
+                    rt.note = loaded.note;
+                    rt.loaded_lookback = Lookback::hours(hours);
+                    rt.lookback = lookback;
+                    rt.loading = false;
+                    rt.progress = LoadProgress {
+                        cache_hit: loaded.cache_hit,
+                        source: loaded.source.clone(),
+                        ..LoadProgress::idle(symbol, &lookback.label(), &loaded.source)
+                    };
+                    return Ok(());
+                }
+            }
+        }
+        rt.lookback = lookback;
     }
-    let fetched = load_databento_history(lookback).await;
+
+    let (mut rx, started) = state
+        .loads
+        .join_or_start(
+            symbol,
+            &lookback.label(),
+            LoadProgress::loading(symbol, &lookback.label(), "queued", 0, 1),
+        )
+        .await;
+    if started {
+        let state = state.clone();
+        let symbol = symbol.to_string();
+        tokio::spawn(async move {
+            let result = load_range(&state, &symbol, lookback, refresh).await;
+            let progress = match &result {
+                Ok(()) => {
+                    let rt = state.inner.read().await;
+                    rt.progress.clone()
+                }
+                Err(err) => LoadProgress {
+                    loading: false,
+                    error: Some(err.to_string()),
+                    source: "sample".into(),
+                    ..LoadProgress::idle(&symbol, &lookback.label(), "sample")
+                },
+            };
+            state.loads.finish(&symbol, &lookback.label(), progress).await;
+        });
+    }
+    if !wait {
+        let progress = rx.borrow().clone();
+        let mut rt = state.inner.write().await;
+        if !progress.loading && !rt.engine.roots().is_empty() {
+            return Ok(());
+        }
+        if rt.engine.roots().is_empty() || progress.loading {
+            rt.progress = progress.clone();
+            rt.loading = true;
+            rt.note = format_progress_note(&progress);
+            rt.source = "loading".into();
+        }
+        return Ok(());
+    }
+    loop {
+        let progress = rx.borrow().clone();
+        {
+            let mut rt = state.inner.write().await;
+            rt.progress = progress.clone();
+            rt.loading = progress.loading;
+            if progress.loading {
+                rt.note = format_progress_note(&progress);
+                rt.source = "loading".into();
+            }
+        }
+        let _ = broadcast_progress(state).await;
+        if !progress.loading {
+            if let Some(err) = progress.error {
+                anyhow::bail!(err);
+            }
+            break;
+        }
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn format_progress_note(progress: &LoadProgress) -> String {
+    let source = match progress.progress_stage.as_str() {
+        "sample" => "sample tape",
+        "dbn" => "DBN files",
+        "cache" => "cache",
+        "queued" | "starting" | "startup" => "history",
+        _ if progress.cache_hit => "cache",
+        _ => "Databento",
+    };
+    if progress.chunks_total > 0 {
+        format!(
+            "Loading {} {} from {} ({}/{} chunks)…",
+            progress.symbol,
+            progress.range.to_uppercase(),
+            source,
+            progress.chunks_completed,
+            progress.chunks_total
+        )
+    } else {
+        format!(
+            "Loading {} {} ({})…",
+            progress.symbol,
+            progress.range.to_uppercase(),
+            progress.progress_stage
+        )
+    }
+}
+
+async fn broadcast_progress(state: &AppState) -> Result<()> {
+    let payload = {
+        let mut rt = state.inner.write().await;
+        envelope_json(&mut rt, "ES", true)
+    };
+    let _ = state.tx.send(payload);
+    Ok(())
+}
+
+async fn load_range(state: &AppState, symbol: &str, lookback: Lookback, refresh: bool) -> Result<()> {
+    maybe_simulate_delay().await;
+    let (dbn, force_sample, cache) = {
+        let rt = state.inner.read().await;
+        (rt.dbn.clone(), rt.force_sample, rt.cache.clone())
+    };
+    publish(state, symbol, lookback, "starting", 0, 1).await;
+
+    if !dbn.is_empty() {
+        publish(state, symbol, lookback, "dbn", 0, 1).await;
+        let events = load_dbn_files(&dbn)?;
+        return finish_engine(
+            state,
+            symbol,
+            lookback,
+            events,
+            "dbn",
+            format!("Replayed {} local DBN file(s).", dbn.len()),
+            false,
+            ReplayKind::Dbn,
+        )
+        .await;
+    }
+
+    if !force_sample && api_key_present() {
+        match load_databento_streaming(state, symbol, lookback, &cache, refresh).await {
+            Ok((engine, cache_hit, note)) => {
+                return finish_loaded(
+                    state,
+                    symbol,
+                    lookback,
+                    engine,
+                    if cache_hit { "cache" } else { "databento" },
+                    note,
+                    cache_hit,
+                    ReplayKind::Databento,
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::warn!("Databento historical fetch failed, falling back to sample: {err:#}");
+                let tape = load_sample();
+                return finish_engine(
+                    state,
+                    symbol,
+                    lookback,
+                    tape.events,
+                    "sample",
+                    format!("Databento historical fetch failed ({err}); using sample data."),
+                    false,
+                    ReplayKind::Sample,
+                )
+                .await;
+            }
+        }
+    }
+
+    publish(state, symbol, lookback, "sample", 0, 1).await;
+    let tape = load_sample();
+    finish_engine(
+        state,
+        symbol,
+        lookback,
+        tape.events,
+        "sample",
+        "Built-in ES/NQ sample tape. Set DATABENTO_API_KEY to use Databento.".into(),
+        false,
+        ReplayKind::Sample,
+    )
+    .await
+}
+
+async fn load_databento_streaming(
+    state: &AppState,
+    symbol: &str,
+    lookback: Lookback,
+    cache: &DiskCache,
+    refresh: bool,
+) -> Result<(AnalyticsEngine, bool, String)> {
+    let (start, end) = globex_history_window(OffsetDateTime::now_utc(), lookback);
+    let roots = preferred_roots(symbol);
+    let total = history_chunk_count(start, end);
+    publish(state, symbol, lookback, "databento", 0, total).await;
+    state.loads.fetches.bump();
+
+    let cache = if refresh {
+        let mut bypass = cache.clone();
+        bypass.set_enabled(false);
+        bypass
+    } else {
+        cache.clone()
+    };
+
+    let mut engine = AnalyticsEngine::new(EngineConfig::default());
+    let state_progress = state.clone();
+    let symbol_owned = symbol.to_string();
+    let cache_hit = stream_historical_bundle(
+        "GLBX.MDP3",
+        &roots,
+        start,
+        end,
+        Some(&cache),
+        |chunk, done, total| {
+            engine.on_events(&chunk);
+            let progress = LoadProgress::loading(
+                &symbol_owned,
+                &lookback.label(),
+                "databento",
+                done,
+                total,
+            );
+            let state_progress = state_progress.clone();
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    state_progress
+                        .loads
+                        .publish(&symbol_owned, &lookback.label(), progress.clone())
+                        .await;
+                    let mut rt = state_progress.inner.write().await;
+                    rt.engine = Arc::new(engine.clone());
+                    rt.loading = true;
+                    rt.source = "loading".into();
+                    rt.progress = progress;
+                    rt.note = format_progress_note(&rt.progress);
+                    refresh_prices(&mut rt);
+                });
+            });
+            Ok(())
+        },
+    )
+    .await?;
+
+    if engine.roots().is_empty() {
+        anyhow::bail!("Databento returned no rows");
+    }
+
+    // Load the other parent in the background of this same range so ES/NQ stay aligned.
+    let other: Vec<String> = ["ES", "NQ"]
+        .into_iter()
+        .filter(|root| !roots.iter().any(|r| r == root))
+        .map(|s| s.to_string())
+        .collect();
+    if !other.is_empty() {
+        let _ = stream_historical_bundle(
+            "GLBX.MDP3",
+            &other,
+            start,
+            end,
+            Some(&cache),
+            |chunk, done, total| {
+                engine.on_events(&chunk);
+                let _ = done;
+                let _ = total;
+                Ok(())
+            },
+        )
+        .await;
+    }
+
+    let note = if cache_hit {
+        format!("Loaded {} of GLBX.MDP3 history from cache.", lookback.label())
+    } else {
+        format!(
+            "Loaded {} of GLBX.MDP3 history from Databento.",
+            lookback.label()
+        )
+    };
+    Ok((engine, cache_hit, note))
+}
+
+fn preferred_roots(symbol: &str) -> Vec<String> {
+    let root = symbol.trim().to_ascii_uppercase();
+    if root.starts_with("NQ") {
+        vec!["NQ".into()]
+    } else {
+        vec!["ES".into()]
+    }
+}
+
+async fn finish_engine(
+    state: &AppState,
+    symbol: &str,
+    lookback: Lookback,
+    events: Vec<MarketEvent>,
+    source: &str,
+    note: String,
+    cache_hit: bool,
+    replay: ReplayKind,
+) -> Result<()> {
+    let mut engine = AnalyticsEngine::new(EngineConfig::default());
+    engine.on_events(&events);
+    drop(events);
+    finish_loaded(state, symbol, lookback, engine, source, note, cache_hit, replay).await
+}
+
+async fn finish_loaded(
+    state: &AppState,
+    symbol: &str,
+    lookback: Lookback,
+    engine: AnalyticsEngine,
+    source: &str,
+    note: String,
+    cache_hit: bool,
+    replay: ReplayKind,
+) -> Result<()> {
     let mut rt = state.inner.write().await;
+    let shared = Arc::new(engine);
+    rt.ranges.insert(
+        lookback.hours,
+        LoadedRange {
+            engine: shared.clone(),
+            source: source.to_string(),
+            note: note.clone(),
+            cache_hit,
+        },
+    );
+    rt.engine = shared;
+    rt.source = source.to_string();
+    rt.note = note;
+    rt.lookback = lookback;
+    rt.loaded_lookback = lookback;
     rt.loading = false;
-    match fetched {
-        Ok(events) if !events.is_empty() => {
-            rt.engine = AnalyticsEngine::new(EngineConfig::default());
-            rt.engine.on_events(&events);
-            rt.sample_events = events;
-            rt.loaded_lookback = lookback;
-            rt.lookback = lookback;
-            rt.note = format!("Loaded {} of GLBX.MDP3 history from Databento.", lookback.label());
-            refresh_prices(&mut rt);
-            Ok(())
-        }
-        Ok(_) => {
-            rt.note = "Databento returned no rows for the requested range.".into();
-            Ok(())
-        }
-        Err(err) => {
-            rt.note = format!("Databento history fetch failed ({err}).");
-            Err(err)
-        }
-    }
+    rt.replay = replay;
+    rt.progress = LoadProgress {
+        cache_hit,
+        ..LoadProgress::idle(symbol, &lookback.label(), source)
+    };
+    refresh_prices(&mut rt);
+    drop(rt);
+    broadcast_snapshot(state).await;
+    Ok(())
+}
+
+async fn publish(state: &AppState, symbol: &str, lookback: Lookback, stage: &str, done: u32, total: u32) {
+    let progress = LoadProgress::loading(symbol, &lookback.label(), stage, done, total);
+    state
+        .loads
+        .publish(symbol, &lookback.label(), progress.clone())
+        .await;
+    let mut rt = state.inner.write().await;
+    rt.loading = true;
+    rt.source = "loading".into();
+    rt.progress = progress;
+    rt.note = format_progress_note(&rt.progress);
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -545,16 +963,7 @@ async fn client_ws(socket: WebSocket, state: AppState) {
 
 async fn current_payload(state: &AppState, symbol: &str) -> Result<String> {
     let mut rt = state.inner.write().await;
-    let limit = rt.lookback.candle_limit();
-    let snap = snapshot_for(&mut rt, symbol, limit);
-    Ok(serde_json::json!({
-        "type": "snapshot",
-        "mode": rt.mode,
-        "source": rt.source,
-        "note": rt.note,
-        "data": snap,
-    })
-    .to_string())
+    Ok(envelope_json(&mut rt, symbol, true))
 }
 
 pub async fn run_historical(

@@ -161,26 +161,47 @@ impl CandleBuilder {
     }
 
     pub fn candles(&self) -> Vec<Candle> {
-        let mut out = self.finished.clone();
-        if let Some(cur) = &self.current {
-            let mut footprint = cur.footprint.clone();
-            footprint.finalize();
-            out.push(Candle {
-                start_ns: cur.start_ns,
-                open: cur.open,
-                high: cur.high,
-                low: cur.low,
-                close: cur.close,
-                volume: cur.volume,
-                buy_volume: cur.buy_volume,
-                sell_volume: cur.sell_volume,
-                delta: cur.buy_volume as i64 - cur.sell_volume as i64,
-                trade_count: cur.trade_count,
-                cvd: self.cvd,
-                min_delta: cur.min_delta,
-                max_delta: cur.max_delta,
-                footprint,
-            });
+        self.candles_tail(self.finished.len() + usize::from(self.current.is_some()))
+    }
+
+    /// Clone only the newest `limit` bars. Historical candles stay compact in
+    /// the builder; callers that need API `levels`/`rows` serialize the result.
+    pub fn candles_tail(&self, limit: usize) -> Vec<Candle> {
+        let extra = usize::from(self.current.is_some());
+        let total = self.finished.len() + extra;
+        let take = limit.min(total);
+        if take == 0 {
+            return Vec::new();
+        }
+        let finished_take = take.saturating_sub(extra).min(self.finished.len());
+        let skip_finished = self.finished.len().saturating_sub(finished_take);
+        let mut out = Vec::with_capacity(take);
+        if extra == 1 && take > self.finished.len() {
+            out.extend(self.finished.iter().cloned());
+        } else {
+            out.extend(self.finished.iter().skip(skip_finished).cloned());
+        }
+        if extra == 1 && out.len() < take {
+            if let Some(cur) = &self.current {
+                let mut footprint = cur.footprint.clone();
+                footprint.finalize();
+                out.push(Candle {
+                    start_ns: cur.start_ns,
+                    open: cur.open,
+                    high: cur.high,
+                    low: cur.low,
+                    close: cur.close,
+                    volume: cur.volume,
+                    buy_volume: cur.buy_volume,
+                    sell_volume: cur.sell_volume,
+                    delta: cur.buy_volume as i64 - cur.sell_volume as i64,
+                    trade_count: cur.trade_count,
+                    cvd: self.cvd,
+                    min_delta: cur.min_delta,
+                    max_delta: cur.max_delta,
+                    footprint,
+                });
+            }
         }
         out
     }
@@ -250,8 +271,9 @@ mod tests {
         assert_eq!(bars[0].trade_count, 3);
         assert_eq!(bars[0].min_delta, -1);
         assert_eq!(bars[0].max_delta, 2);
-        assert_eq!(bars[0].footprint.levels.len(), 3);
-        assert_eq!(bars[0].footprint.rows.len(), 3);
+        assert_eq!(bars[0].footprint.levels().len(), 3);
+        assert_eq!(bars[0].footprint.rows().len(), 3);
+        assert!(bars[0].footprint.cells.len() == 3);
         assert_eq!(bars[1].volume, 4);
         assert_eq!(bars[1].cvd, 4);
         assert_eq!(bars[1].min_delta, 0);
@@ -269,8 +291,8 @@ mod tests {
         let restored: Candle = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.min_delta, candle.min_delta);
         assert_eq!(restored.max_delta, candle.max_delta);
-        assert_eq!(restored.footprint.rows, candle.footprint.rows);
-        assert_eq!(restored.footprint.levels.len(), 2);
+        assert_eq!(restored.footprint.rows(), candle.footprint.rows());
+        assert_eq!(restored.footprint.levels().len(), 2);
         assert!(json.contains("\"rows\""));
         assert!(json.contains("\"min_delta\""));
     }
