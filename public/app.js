@@ -25,6 +25,9 @@ const state = {
   view: defaultView(),
   scrollLock: false,
   invertScroll: false,
+  headerCollapsed: false,
+  headerReclaimPx: 0,
+  headerExpandedPx: 0,
   wsSeq: 0,
   wsOpen: false,
   liveFeed: "idle",
@@ -160,10 +163,82 @@ function layerOn(id) {
 }
 
 function chartHeight() {
-  if (typeof imprintActive === "function" && imprintActive()) {
-    return window.innerWidth <= 640 ? 540 : 640;
+  const base = (typeof imprintActive === "function" && imprintActive())
+    ? (window.innerWidth <= 640 ? 540 : 640)
+    : (window.innerWidth <= 640 ? 360 : 500);
+  return base + (state.headerCollapsed ? Math.max(0, state.headerReclaimPx || 0) : 0);
+}
+
+function syncHeaderMini() {
+  setText("header-mini-symbol", state.symbol);
+  const last = state.snapshot?.last_price;
+  setText("header-mini-last", last == null ? "—" : fmt(last));
+  const mini = $("header-mini");
+  if (mini) mini.classList.toggle("live", state.mode === "live");
+}
+
+function measureExpandedHeaderHeight() {
+  const topbar = document.querySelector(".topbar");
+  if (!topbar) return 0;
+  const collapsed = document.body.classList.contains("header-collapsed")
+    || document.documentElement.classList.contains("header-collapsed");
+  if (!collapsed) return topbar.getBoundingClientRect().height;
+  document.documentElement.classList.remove("header-collapsed");
+  document.body.classList.remove("header-collapsed");
+  const height = topbar.getBoundingClientRect().height;
+  document.documentElement.classList.add("header-collapsed");
+  document.body.classList.add("header-collapsed");
+  return height;
+}
+
+function updateHeaderReclaim() {
+  const mini = $("header-mini");
+  if (!state.headerCollapsed) {
+    const topbar = document.querySelector(".topbar");
+    state.headerExpandedPx = topbar ? topbar.getBoundingClientRect().height : 0;
+    state.headerReclaimPx = 0;
+    return;
   }
-  return window.innerWidth <= 640 ? 360 : 500;
+  const expanded = state.headerExpandedPx > 0 ? state.headerExpandedPx : measureExpandedHeaderHeight();
+  state.headerExpandedPx = expanded;
+  if (mini) mini.hidden = false;
+  const miniH = mini ? Math.max(mini.getBoundingClientRect().height, 28) : 28;
+  state.headerReclaimPx = Math.max(0, expanded - miniH);
+}
+
+function resizeChart() {
+  updateHeaderReclaim();
+  if (state.snapshot) {
+    drawChart(state.snapshot);
+    if (layerOn("show-vp")) drawProfile(state.snapshot);
+  }
+  scheduleDraw();
+}
+
+function setHeaderCollapsed(collapsed, opts = {}) {
+  const persist = opts.persist !== false;
+  if (collapsed && !state.headerCollapsed) {
+    const topbar = document.querySelector(".topbar");
+    const visibleH = topbar ? topbar.getBoundingClientRect().height : 0;
+    state.headerExpandedPx = visibleH > 0 ? visibleH : measureExpandedHeaderHeight();
+  }
+  state.headerCollapsed = !!collapsed;
+  document.documentElement.classList.toggle("header-collapsed", state.headerCollapsed);
+  document.body.classList.toggle("header-collapsed", state.headerCollapsed);
+  const mini = $("header-mini");
+  if (mini) mini.hidden = !state.headerCollapsed;
+  updateHeaderReclaim();
+  syncHeaderMini();
+  if (persist) {
+    try { localStorage.setItem("flowline.headerCollapsed", state.headerCollapsed ? "1" : "0"); } catch {}
+  }
+  if (opts.redraw !== false) resizeChart();
+}
+
+function loadHeaderCollapsed() {
+  let collapsed = false;
+  try { collapsed = localStorage.getItem("flowline.headerCollapsed") === "1"; } catch {}
+  setHeaderCollapsed(collapsed, { persist: false, redraw: false });
 }
 
 function prepareCanvas(canvas, cssHeight) {
@@ -398,6 +473,7 @@ function applySnapshot(snap, note, opts = {}) {
   state.snapshot = snap;
   reanchorView(prev, snap.candles || []);
   setText("last-price", fmt(snap.last_price));
+  syncHeaderMini();
   setText("cvd", snap.cvd);
   $("cvd").style.color = snap.cvd >= 0 ? "var(--green)" : "var(--red)";
   setText("poc", fmt(snap.volume_profile?.poc));
@@ -1551,7 +1627,9 @@ function onPointerMove(ev) {
   state.view.start = state.view.dragStart - dx / slot;
   if (Math.abs(dy) > 0) {
     const span = state.view.dragYHi - state.view.dragYLo;
-    const shift = (-dy / Math.max(1, state.chartGeom.bottom - state.chartGeom.top)) * span;
+    // TradingView grab-hand: drag down (dy > 0) moves the grabbed candle down,
+    // which raises yLo/yHi so higher prices come into view.
+    const shift = (dy / Math.max(1, state.chartGeom.bottom - state.chartGeom.top)) * span;
     state.view.yAuto = false;
     state.view.yLo = state.view.dragYLo + shift;
     state.view.yHi = state.view.dragYHi + shift;
@@ -1848,6 +1926,7 @@ function startStaticLive() {
 async function setMode(mode) {
   snapshotSeq += 1;
   state.mode = mode;
+  syncHeaderMini();
   if (mode === "live") {
     state.liveFeed = state.liveFeed === "idle" ? "connecting" : state.liveFeed;
     $("banner").textContent = bannerText();
@@ -1935,6 +2014,7 @@ $("symbol").onchange = async (e) => {
   snapshotSeq += 1;
   releaseSnapshotMemory();
   state.symbol = e.target.value;
+  syncHeaderMini();
   state.liveSnap = null;
   state.liveStep = 0;
   state.wsSeq = 0;
@@ -1989,6 +2069,13 @@ if ($("scroll-lock")) {
   syncScrollLockUi();
 }
 loadInvertScroll();
+loadHeaderCollapsed();
+if ($("header-collapse")) {
+  $("header-collapse").onclick = () => setHeaderCollapsed(true);
+}
+if ($("header-expand")) {
+  $("header-expand").onclick = () => setHeaderCollapsed(false);
+}
 if ($("invert-scroll")) {
   $("invert-scroll").onclick = () => {
     state.invertScroll = !state.invertScroll;
@@ -2058,7 +2145,16 @@ document.querySelectorAll(".tab").forEach((btn) => {
 let resizeTimer = null;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(redraw, 120);
+  resizeTimer = setTimeout(() => {
+    if (!state.headerCollapsed) {
+      const topbar = document.querySelector(".topbar");
+      state.headerExpandedPx = topbar ? topbar.getBoundingClientRect().height : 0;
+    } else {
+      state.headerExpandedPx = measureExpandedHeaderHeight();
+    }
+    updateHeaderReclaim();
+    redraw();
+  }, 120);
 });
 
 if (typeof bindImprintControls === "function") bindImprintControls();
@@ -2078,3 +2174,4 @@ setInterval(() => {
 setInterval(() => {
   if (state.mode === "historical" && !state.staticMode && !state.loading) loadSnapshot().catch(() => {});
 }, 8000);
+window.state = state;

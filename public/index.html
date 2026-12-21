@@ -5,7 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=11" />
+  <link rel="stylesheet" href="/styles.css?v=12" />
+  <script>
+    try {
+      if (localStorage.getItem("flowline.headerCollapsed") === "1") {
+        document.documentElement.classList.add("header-collapsed");
+      }
+    } catch {}
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -74,7 +81,14 @@
       <div><span>Source</span><b id="source">sample</b></div>
       <div><span>Cache</span><b id="cache-badge">—</b></div>
     </div>
+    <button id="header-collapse" class="header-toggle" type="button" title="Collapse header" aria-label="Collapse header">−</button>
   </header>
+  <div id="header-mini" class="header-mini" hidden>
+    <span id="header-mini-symbol">ES</span>
+    <b id="header-mini-last">—</b>
+    <span id="header-mini-dot" class="live-dot" title="Live status"></span>
+    <button id="header-expand" class="header-toggle" type="button" title="Expand header" aria-label="Expand header">+</button>
+  </div>
   <div class="cache-bar" role="group" aria-label="Disk cache">
     <button id="cache-toggle" type="button">Cache: On</button>
     <button id="cache-refresh" type="button">Refresh / Bypass Cache</button>
@@ -202,7 +216,7 @@
     </section>
   </main>
 
-  <script src="/imprint.js?v=11"></script>
-  <script src="/app.js?v=11"></script>
+  <script src="/imprint.js?v=12"></script>
+  <script src="/app.js?v=12"></script>
 </body>
 </html>
