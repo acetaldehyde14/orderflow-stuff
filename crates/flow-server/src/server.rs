@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -15,6 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, Mutex, RwLock};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -22,6 +24,9 @@ use crate::cache::{CacheConfig, DiskCache};
 use crate::history::{
     clamp_candles, globex_history_window, lookback_start_ns, Lookback, DEFAULT_VISIBLE_BARS,
     MAX_CANDLES,
+};
+use crate::live_delta::{
+    init_cursor, maybe_live_delta, snapshot_message, EnvelopeMeta, LiveCursor,
 };
 use crate::ingest::{
     api_key_present, fetch_historical_bundle, history_chunk_count, load_dbn_files, load_sample,
@@ -61,6 +66,10 @@ struct Runtime {
     mode: String,
     source: String,
     live_seq: u64,
+    live_cursors: HashMap<String, LiveCursor>,
+    live_feed: String,
+    live_error: Option<String>,
+    last_live_recv: Option<Instant>,
     es_px: f64,
     nq_px: f64,
     note: String,
@@ -100,6 +109,9 @@ struct Status {
     cache_enabled: bool,
     cache_dir: String,
     error: Option<String>,
+    live_feed: String,
+    live_error: Option<String>,
+    last_live_age_ms: Option<u64>,
     loads: Vec<LoadProgress>,
 }
 
@@ -157,6 +169,7 @@ pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
         .route("/api/ws", get(ws_handler))
         .route_service("/", ServeFile::new(index))
         .fallback_service(ServeDir::new(static_dir))
+        .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -173,6 +186,10 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
         mode: "historical".into(),
         source: "loading".into(),
         live_seq: 1,
+        live_cursors: HashMap::new(),
+        live_feed: "idle".into(),
+        live_error: None,
+        last_live_recv: None,
         es_px: 6125.0,
         nq_px: 22140.0,
         note: "Starting Flowline…".into(),
@@ -226,19 +243,75 @@ fn snapshot_for(rt: &mut Runtime, symbol: &str, candles: usize) -> Option<Snapsh
     Some(snap)
 }
 
+fn wants_databento_live(rt: &Runtime) -> bool {
+    rt.mode == "live" && api_key_present() && !rt.force_sample && rt.dbn.is_empty()
+}
+
+fn live_age_ms(rt: &Runtime) -> Option<u64> {
+    rt.last_live_recv
+        .map(|at| at.elapsed().as_millis() as u64)
+}
+
+fn refresh_live_note(rt: &mut Runtime) {
+    if rt.mode != "live" {
+        return;
+    }
+    rt.note = match rt.live_feed.as_str() {
+        "connecting" => "LIVE · connecting...".into(),
+        "streaming" => {
+            let age = live_age_ms(rt)
+                .map(|ms| format!("{:.1}s ago", ms as f64 / 1000.0))
+                .unwrap_or_else(|| "waiting for first tick".into());
+            format!("LIVE · streaming (last tick {age})")
+        }
+        "simulated" => {
+            if let Some(err) = rt.live_error.as_deref() {
+                format!("LIVE · simulated after Databento error: {err}")
+            } else if !api_key_present() {
+                "LIVE · simulated tick stream on the built-in sample. No DATABENTO_API_KEY is set.".into()
+            } else {
+                "LIVE · simulated tick stream".into()
+            }
+        }
+        "error" => format!(
+            "LIVE · {}",
+            rt.live_error
+                .as_deref()
+                .unwrap_or("Databento live feed error")
+        ),
+        _ => rt.note.clone(),
+    };
+}
+
 fn spawn_live_loop(state: AppState) {
     tokio::spawn(async move {
         let mut databento: Option<LiveFeed> = None;
+        let mut last_broadcast = Instant::now() - Duration::from_millis(350);
         loop {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            let mode = { state.inner.read().await.mode.clone() };
+            let (mode, use_databento) = {
+                let rt = state.inner.read().await;
+                (rt.mode.clone(), wants_databento_live(&rt))
+            };
             if mode != "live" {
                 databento = None;
+                let mut rt = state.inner.write().await;
+                if rt.live_feed != "idle" {
+                    rt.live_feed = "idle".into();
+                    rt.live_error = None;
+                }
+                drop(rt);
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
-            let source = { state.inner.read().await.source.clone() };
-            if source == "databento" && api_key_present() {
+            if use_databento {
                 if databento.is_none() {
+                    {
+                        let mut rt = state.inner.write().await;
+                        rt.source = "databento".into();
+                        rt.live_feed = "connecting".into();
+                        rt.live_error = None;
+                        refresh_live_note(&mut rt);
+                    }
                     match LiveFeed::connect(
                         "GLBX.MDP3",
                         &[
@@ -256,29 +329,92 @@ fn spawn_live_loop(state: AppState) {
                     )
                     .await
                     {
-                        Ok(feed) => databento = Some(feed),
+                        Ok(feed) => {
+                            databento = Some(feed);
+                            let mut rt = state.inner.write().await;
+                            rt.live_feed = "streaming".into();
+                            rt.live_error = None;
+                            refresh_live_note(&mut rt);
+                        }
                         Err(err) => {
                             tracing::warn!("live Databento connect failed: {err:#}");
                             let mut rt = state.inner.write().await;
-                            rt.source = "sample".into();
-                            rt.note = format!("Live Databento unavailable ({err}); simulating ticks.");
+                            rt.live_feed = "error".into();
+                            rt.live_error = Some(format!("{err:#}"));
+                            refresh_live_note(&mut rt);
+                            drop(rt);
+                            tokio::time::sleep(Duration::from_secs(2)).await;
                             continue;
                         }
                     }
                 }
                 if let Some(feed) = databento.as_mut() {
-                    match tokio::time::timeout(Duration::from_millis(200), feed.next_event()).await {
-                        Ok(Ok(Some(event))) => apply_events(&state, &[event]).await,
-                        Ok(Ok(None)) => databento = None,
+                    let mut batch = Vec::new();
+                    match tokio::time::timeout(Duration::from_millis(50), feed.next_event()).await {
+                        Ok(Ok(Some(event))) => {
+                            batch.push(event);
+                            let drain_until = tokio::time::Instant::now() + Duration::from_millis(20);
+                            while tokio::time::Instant::now() < drain_until {
+                                match tokio::time::timeout(Duration::from_millis(1), feed.next_event()).await {
+                                    Ok(Ok(Some(event))) => batch.push(event),
+                                    Ok(Ok(None)) => {
+                                        databento = None;
+                                        let mut rt = state.inner.write().await;
+                                        rt.live_feed = "error".into();
+                                        rt.live_error = Some("Databento live session closed".into());
+                                        refresh_live_note(&mut rt);
+                                        break;
+                                    }
+                                    Ok(Err(err)) => {
+                                        tracing::warn!("live read error: {err:#}");
+                                        databento = None;
+                                        let mut rt = state.inner.write().await;
+                                        rt.live_feed = "error".into();
+                                        rt.live_error = Some(format!("{err:#}"));
+                                        refresh_live_note(&mut rt);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Ok(Ok(None)) => {
+                            databento = None;
+                            let mut rt = state.inner.write().await;
+                            rt.live_feed = "error".into();
+                            rt.live_error = Some("Databento live session closed".into());
+                            refresh_live_note(&mut rt);
+                        }
                         Ok(Err(err)) => {
                             tracing::warn!("live read error: {err:#}");
                             databento = None;
+                            let mut rt = state.inner.write().await;
+                            rt.live_feed = "error".into();
+                            rt.live_error = Some(format!("{err:#}"));
+                            refresh_live_note(&mut rt);
                         }
                         Err(_) => {}
                     }
+                    if !batch.is_empty() {
+                        apply_events(&state, &batch).await;
+                        let mut rt = state.inner.write().await;
+                        rt.last_live_recv = Some(Instant::now());
+                        rt.live_feed = "streaming".into();
+                        refresh_live_note(&mut rt);
+                    } else {
+                        let mut rt = state.inner.write().await;
+                        if rt.live_feed == "streaming" {
+                            refresh_live_note(&mut rt);
+                        }
+                    }
+                }
+                if last_broadcast.elapsed() >= Duration::from_millis(50) {
+                    broadcast_live_deltas(&state).await;
+                    last_broadcast = Instant::now();
                 }
             } else {
-                let batch = {
+                databento = None;
+                {
                     let mut rt = state.inner.write().await;
                     rt.live_seq += 1;
                     let now = std::time::SystemTime::now()
@@ -288,46 +424,161 @@ fn spawn_live_loop(state: AppState) {
                     let batch = simulated_live_batch(rt.live_seq, now, rt.es_px, rt.nq_px);
                     Arc::make_mut(&mut rt.engine).on_events(&batch);
                     refresh_prices(&mut rt);
-                    batch
-                };
-                if !batch.is_empty() {
-                    broadcast_snapshot(&state).await;
+                    rt.last_live_recv = Some(Instant::now());
+                    rt.live_feed = "simulated".into();
+                    if !api_key_present() || rt.force_sample {
+                        rt.live_error = None;
+                    }
+                    refresh_live_note(&mut rt);
                 }
+                broadcast_live_deltas(&state).await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
             }
         }
     });
 }
 
 async fn apply_events(state: &AppState, events: &[MarketEvent]) {
-    {
-        let mut rt = state.inner.write().await;
-        Arc::make_mut(&mut rt.engine).on_events(events);
-        refresh_prices(&mut rt);
-    }
-    broadcast_snapshot(state).await;
+    let mut rt = state.inner.write().await;
+    Arc::make_mut(&mut rt.engine).on_events(events);
+    refresh_prices(&mut rt);
+    rt.last_live_recv = Some(Instant::now());
 }
 
 fn refresh_prices(rt: &mut Runtime) {
-    if let Some(px) = rt.engine.snapshot("ES", 1).and_then(|s| s.last_price) {
+    if let Some(px) = rt.engine.last_price_for("ES") {
         rt.es_px = px;
     }
-    if let Some(px) = rt.engine.snapshot("NQ", 1).and_then(|s| s.last_price) {
+    if let Some(px) = rt.engine.last_price_for("NQ") {
         rt.nq_px = px;
     }
 }
 
+fn envelope_meta(rt: &Runtime) -> EnvelopeMeta {
+    EnvelopeMeta {
+        mode: rt.mode.clone(),
+        source: rt.source.clone(),
+        note: rt.note.clone(),
+        range: rt.lookback.label(),
+        loading: rt.loading,
+        progress_stage: rt.progress.progress_stage.clone(),
+        chunks_completed: rt.progress.chunks_completed,
+        chunks_total: rt.progress.chunks_total,
+        cache_hit: rt.progress.cache_hit,
+        cache_enabled: rt.cache.enabled(),
+        error: rt.progress.error.clone(),
+        visible_bars: DEFAULT_VISIBLE_BARS,
+        live_feed: rt.live_feed.clone(),
+        live_error: rt.live_error.clone(),
+        last_live_age_ms: live_age_ms(rt),
+    }
+}
+
+fn reset_live_cursors(rt: &mut Runtime) {
+    rt.live_cursors.clear();
+}
+
+fn ensure_cursor(rt: &mut Runtime, symbol: &str) -> u64 {
+    if let Some(cursor) = rt.live_cursors.get(symbol) {
+        if cursor.initialized {
+            return cursor.seq;
+        }
+    }
+    let seq = rt
+        .live_cursors
+        .get(symbol)
+        .map(|c| c.seq)
+        .unwrap_or(0)
+        .max(1);
+    if let Some(cursor) = init_cursor(&rt.engine, symbol, seq, Instant::now()) {
+        let seq = cursor.seq;
+        rt.live_cursors.insert(symbol.to_string(), cursor);
+        seq
+    } else {
+        seq
+    }
+}
+
 async fn broadcast_snapshot(state: &AppState) {
-    let payload = {
+    let payloads = {
         let mut rt = state.inner.write().await;
-        envelope_json(&mut rt, "ES", true)
+        reset_live_cursors(&mut rt);
+        let mut out = Vec::new();
+        for symbol in ["ES", "NQ"] {
+            if let Some(payload) = ws_snapshot_payload(&mut rt, symbol) {
+                out.push(payload);
+            }
+        }
+        out
     };
-    let _ = state.tx.send(payload);
+    for payload in payloads {
+        let _ = state.tx.send(payload);
+    }
+}
+
+async fn broadcast_live_deltas(state: &AppState) {
+    if state.tx.receiver_count() == 0 {
+        return;
+    }
+    let payloads = {
+        let mut rt = state.inner.write().await;
+        if rt.mode != "live" {
+            return;
+        }
+        let meta = envelope_meta(&rt);
+        let now = Instant::now();
+        let symbols: Vec<String> = rt.engine.roots();
+        let mut out = Vec::new();
+        for symbol in symbols {
+            if !rt
+                .live_cursors
+                .get(&symbol)
+                .map(|c| c.initialized)
+                .unwrap_or(false)
+            {
+                let _ = ensure_cursor(&mut rt, &symbol);
+            }
+            let Some(cursor) = rt.live_cursors.get(&symbol).cloned() else {
+                continue;
+            };
+            if let Some((next, payload)) = maybe_live_delta(&rt.engine, &symbol, &cursor, &meta, now)
+            {
+                rt.live_cursors.insert(symbol, next);
+                out.push(payload);
+            }
+        }
+        out
+    };
+    for payload in payloads {
+        let _ = state.tx.send(payload);
+    }
+}
+
+fn ws_snapshot_payload(rt: &mut Runtime, symbol: &str) -> Option<String> {
+    let limit = rt.lookback.candle_limit();
+    let snap = snapshot_for(rt, symbol, limit)?;
+    let seq = ensure_cursor(rt, symbol);
+    Some(snapshot_message(&envelope_meta(rt), &snap, seq))
 }
 
 fn envelope_json(rt: &mut Runtime, symbol: &str, ws: bool) -> String {
+    if ws {
+        return ws_snapshot_payload(rt, symbol).unwrap_or_else(|| {
+            serde_json::json!({
+                "type": "snapshot",
+                "symbol": symbol,
+                "mode": rt.mode,
+                "source": rt.source,
+                "note": rt.note,
+                "loading": rt.loading,
+                "data": serde_json::Value::Null,
+            })
+            .to_string()
+        });
+    }
     let limit = rt.lookback.candle_limit();
     let snap = snapshot_for(rt, symbol, limit);
-    let mut body = serde_json::json!({
+    serde_json::json!({
         "mode": rt.mode,
         "source": rt.source,
         "note": rt.note,
@@ -340,14 +591,13 @@ fn envelope_json(rt: &mut Runtime, symbol: &str, ws: bool) -> String {
         "cache_enabled": rt.cache.enabled(),
         "error": rt.progress.error,
         "visible_bars": DEFAULT_VISIBLE_BARS,
+        "live_feed": rt.live_feed,
+        "live_error": rt.live_error,
+        "last_live_age_ms": live_age_ms(rt),
         "schema_version": snap.as_ref().map(|s| s.schema_version).unwrap_or(2),
         "snapshot": snap,
-    });
-    if ws {
-        body["type"] = serde_json::json!("snapshot");
-        body["data"] = body["snapshot"].clone();
-    }
-    body.to_string()
+    })
+    .to_string()
 }
 
 async fn health() -> impl IntoResponse {
@@ -374,6 +624,9 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         cache_enabled: rt.cache.enabled(),
         cache_dir: rt.cache.dir().display().to_string(),
         error: rt.progress.error.clone(),
+        live_feed: rt.live_feed.clone(),
+        live_error: rt.live_error.clone(),
+        last_live_age_ms: live_age_ms(&rt),
         loads,
     })
 }
@@ -423,21 +676,27 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
     {
         let mut rt = state.inner.write().await;
         rt.mode = mode.to_string();
-        if mode == "live" && (rt.source != "databento" || !api_key_present()) {
-            rt.source = if api_key_present() && rt.source == "databento" {
-                "databento".into()
+        if mode == "live" {
+            if wants_databento_live(&rt) {
+                rt.source = "databento".into();
+                rt.live_feed = "connecting".into();
+                rt.live_error = None;
+                refresh_live_note(&mut rt);
             } else if rt.source == "loading" {
-                rt.source.clone()
+                rt.live_feed = "connecting".into();
+                refresh_live_note(&mut rt);
             } else {
-                "sample".into()
-            };
-            rt.note = if api_key_present() {
-                "Live mode: Databento stream when the gateway accepts the session, otherwise simulated ticks.".into()
-            } else {
-                "Live simulated tick stream on the built-in sample. No DATABENTO_API_KEY is set.".into()
-            };
-        } else if mode == "historical" && rt.source == "sample" {
-            rt.note = "Historical replay of the built-in sample tape.".into();
+                rt.source = "sample".into();
+                rt.live_feed = "simulated".into();
+                rt.live_error = None;
+                refresh_live_note(&mut rt);
+            }
+        } else {
+            rt.live_feed = "idle".into();
+            rt.live_error = None;
+            if rt.source == "sample" {
+                rt.note = "Historical replay of the built-in sample tape.".into();
+            }
         }
     }
     let symbol = body.symbol.unwrap_or_else(|| "ES".into());
@@ -482,6 +741,9 @@ fn snapshot_response(rt: &mut Runtime, symbol: &str, candles: usize) -> axum::re
             "cache_enabled": rt.cache.enabled(),
             "error": rt.progress.error,
             "visible_bars": DEFAULT_VISIBLE_BARS,
+            "live_feed": rt.live_feed,
+            "live_error": rt.live_error,
+            "last_live_age_ms": live_age_ms(rt),
             "schema_version": snap.schema_version,
             "snapshot": snap,
         }))
@@ -498,6 +760,9 @@ fn snapshot_response(rt: &mut Runtime, symbol: &str, candles: usize) -> axum::re
             "cache_hit": rt.progress.cache_hit,
             "cache_enabled": rt.cache.enabled(),
             "error": rt.progress.error,
+            "live_feed": rt.live_feed,
+            "live_error": rt.live_error,
+            "last_live_age_ms": live_age_ms(rt),
             "visible_bars": DEFAULT_VISIBLE_BARS,
             "schema_version": 2,
             "snapshot": serde_json::Value::Null,
@@ -891,12 +1156,25 @@ async fn finish_loaded(
         },
     );
     rt.engine = shared;
-    rt.source = source.to_string();
-    rt.note = note;
     rt.lookback = lookback;
     rt.loaded_lookback = lookback;
     rt.loading = false;
     rt.replay = replay;
+    if rt.mode == "live" {
+        if wants_databento_live(&rt) {
+            rt.source = "databento".into();
+            if rt.live_feed == "idle" {
+                rt.live_feed = "connecting".into();
+            }
+        } else {
+            rt.source = "sample".into();
+            rt.live_feed = "simulated".into();
+        }
+        refresh_live_note(&mut rt);
+    } else {
+        rt.source = source.to_string();
+        rt.note = note;
+    }
     rt.progress = LoadProgress {
         cache_hit,
         ..LoadProgress::idle(symbol, &lookback.label(), source)
@@ -924,10 +1202,19 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
     ws.on_upgrade(move |socket| client_ws(socket, state))
 }
 
+fn ws_payload_symbol(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value
+        .get("symbol")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string())
+}
+
 async fn client_ws(socket: WebSocket, state: AppState) {
     let (mut sink, mut stream) = socket.split();
     let mut rx = state.tx.subscribe();
-    if let Ok(text) = current_payload(&state, "ES").await {
+    let mut symbol = "ES".to_string();
+    if let Ok(text) = current_payload(&state, &symbol).await {
         let _ = sink.send(Message::Text(text.into())).await;
     }
     loop {
@@ -935,10 +1222,14 @@ async fn client_ws(socket: WebSocket, state: AppState) {
             msg = rx.recv() => {
                 match msg {
                     Ok(text) => {
+                        if ws_payload_symbol(&text).is_some_and(|s| s != symbol) {
+                            continue;
+                        }
                         if sink.send(Message::Text(text.into())).await.is_err() {
                             break;
                         }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 }
             }
@@ -947,8 +1238,9 @@ async fn client_ws(socket: WebSocket, state: AppState) {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if let Some(symbol) = v.get("symbol").and_then(|s| s.as_str()) {
-                                if let Ok(payload) = current_payload(&state, symbol).await {
+                            if let Some(next) = v.get("symbol").and_then(|s| s.as_str()) {
+                                symbol = next.to_string();
+                                if let Ok(payload) = current_payload(&state, &symbol).await {
                                     let _ = sink.send(Message::Text(payload.into())).await;
                                 }
                             }
@@ -1065,6 +1357,19 @@ fn parse_time(value: Option<&str>) -> Result<Option<OffsetDateTime>> {
     let parsed = OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .with_context(|| format!("expected RFC3339 timestamp, got {value}"))?;
     Ok(Some(parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ws_payload_symbol;
+
+    #[test]
+    fn ws_payload_symbol_reads_envelope_root_not_nested_contract() {
+        let payload = r#"{"data":{"options_flow":[{"symbol":"ESZ6 C6350"}],"root":"ES"},"symbol":"ES","type":"delta"}"#;
+        assert_eq!(ws_payload_symbol(payload).as_deref(), Some("ES"));
+        let nq = r#"{"symbol":"NQ","type":"snapshot","data":{"symbol":"NQZ6"}}"#;
+        assert_eq!(ws_payload_symbol(nq).as_deref(), Some("NQ"));
+    }
 }
 
 fn static_dir() -> PathBuf {

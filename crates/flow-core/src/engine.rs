@@ -87,6 +87,41 @@ pub struct Snapshot {
     pub symbols: Vec<SymbolInfo>,
 }
 
+/// Cheap live-update view: tail candles and recent events, with optional heavy sections.
+#[derive(Debug, Clone)]
+pub struct LiveHead {
+    pub schema_version: u32,
+    pub symbol: String,
+    pub root: String,
+    pub last_price: Option<f64>,
+    pub last_ts: u64,
+    pub cvd: i64,
+    pub poc: f64,
+    pub candles: Vec<Candle>,
+    pub candle_count: usize,
+    pub volume_profile: Option<VolumeProfile>,
+    pub tpo: Option<TpoProfile>,
+    pub sweeps: Vec<SweepEvent>,
+    pub absorptions: Vec<AbsorptionEvent>,
+    pub sweep_absorptions: Vec<SweepAbsorptionEvent>,
+    pub big_trades: Vec<BigTrade>,
+    pub options_flow: Vec<OptionsPrint>,
+    pub gex: Option<GexProfile>,
+    pub symbols: Vec<SymbolInfo>,
+    pub sweeps_len: usize,
+    pub absorptions_len: usize,
+    pub sweep_absorptions_len: usize,
+    pub big_trades_len: usize,
+    pub options_flow_len: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveHeadParts {
+    pub volume_profile: bool,
+    pub tpo: bool,
+    pub gex: bool,
+}
+
 fn default_schema_version() -> u32 {
     FOOTPRINT_SCHEMA_VERSION
 }
@@ -161,6 +196,10 @@ impl AnalyticsEngine {
 
     pub fn last_ts(&self) -> u64 {
         self.last_ts
+    }
+
+    pub fn last_price_for(&self, root: &str) -> Option<f64> {
+        self.front_month_price(root)
     }
 
     pub fn on_event(&mut self, event: &MarketEvent) {
@@ -310,6 +349,66 @@ impl AnalyticsEngine {
         })
     }
 
+    /// Live tail used for incremental WebSocket deltas. Avoids cloning the full
+    /// candle history, options tape, and GEX surface on every tick.
+    pub fn live_head(
+        &self,
+        root: &str,
+        candle_tail: usize,
+        event_tail: usize,
+        parts: LiveHeadParts,
+    ) -> Option<LiveHead> {
+        let fut_id = self.front_month_id(root)?;
+        let symbols = self.symbol_infos();
+        let fut = self.futures.get(&fut_id)?;
+        let mut candles = fut.candles.candles_tail(candle_tail.max(1));
+        for candle in &mut candles {
+            candle.footprint.hydrate_from_rows();
+        }
+        let last_price = fut.last_price.map(price_to_f64);
+        let candle_count = fut.candles.len();
+        let volume_profile = parts.volume_profile.then(|| fut.volume.snapshot());
+        let poc = volume_profile.as_ref().map(|vp| vp.poc).unwrap_or(0.0);
+        let tpo = if parts.tpo { fut.tpo.snapshot() } else { None };
+        let gex = if parts.gex {
+            let mut gex_engine = self.gex.clone();
+            Some(gex_engine.profile_for(Some(root), last_price.unwrap_or(0.0), self.last_ts.max(1)))
+        } else {
+            None
+        };
+        let fut = self.futures.get(&fut_id)?;
+        Some(LiveHead {
+            schema_version: FOOTPRINT_SCHEMA_VERSION,
+            symbol: fut.def.symbol.clone(),
+            root: fut.def.root.clone(),
+            last_price,
+            last_ts: fut.last_ts,
+            cvd: fut.candles.cvd(),
+            poc,
+            candles,
+            candle_count,
+            volume_profile,
+            tpo,
+            sweeps: tail_clone(&fut.sweeps.events, event_tail),
+            absorptions: tail_clone(&fut.absorption.events, event_tail),
+            sweep_absorptions: tail_clone(&fut.absorption.sweep_absorptions, event_tail.max(24)),
+            big_trades: tail_clone(&fut.big_trades.events, event_tail),
+            options_flow: tail_options(&self.options.tape, root, event_tail.max(16)),
+            gex,
+            symbols,
+            sweeps_len: fut.sweeps.events.len(),
+            absorptions_len: fut.absorption.events.len(),
+            sweep_absorptions_len: fut.absorption.sweep_absorptions.len(),
+            big_trades_len: fut.big_trades.events.len(),
+            options_flow_len: self
+                .options
+                .tape
+                .iter()
+                .filter(|p| print_matches_root(p, root))
+                .count(),
+        })
+    }
+
     pub fn roots(&self) -> Vec<String> {
         let mut roots: Vec<String> = self.root_to_future.keys().cloned().collect();
         roots.sort();
@@ -395,6 +494,23 @@ impl AnalyticsEngine {
     }
 }
 
+fn tail_clone<T: Clone>(items: &[T], n: usize) -> Vec<T> {
+    let start = items.len().saturating_sub(n);
+    items[start..].to_vec()
+}
+
+fn tail_options(tape: &[OptionsPrint], root: &str, n: usize) -> Vec<OptionsPrint> {
+    let mut out: Vec<OptionsPrint> = tape
+        .iter()
+        .rev()
+        .filter(|p| print_matches_root(p, root))
+        .take(n)
+        .cloned()
+        .collect();
+    out.reverse();
+    out
+}
+
 fn print_matches_root(print: &OptionsPrint, root: &str) -> bool {
     matches_parent_root(&print.parent_root, root)
         || matches_parent_root(&print.underlying, root)
@@ -466,6 +582,31 @@ mod tests {
             bid_sz: None,
             ask_sz: None,
         }
+    }
+
+    #[test]
+    fn live_head_returns_tail_candles_without_full_history() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        for i in 0..8 {
+            engine.on_event(&MarketEvent::Trade(trade(
+                2,
+                1_000 + i * 15_000_000_000,
+                22_140.0 + i as f64 * 0.25,
+                2,
+            )));
+        }
+        let full = engine.snapshot("NQ", 20).unwrap();
+        let head = engine
+            .live_head("NQ", 3, 8, LiveHeadParts::default())
+            .unwrap();
+        assert_eq!(full.candles.len(), 8);
+        assert_eq!(head.candle_count, 8);
+        assert_eq!(head.candles.len(), 3);
+        assert_eq!(head.candles.last().unwrap().start_ns, full.candles.last().unwrap().start_ns);
+        assert!(head.volume_profile.is_none());
+        assert!(head.gex.is_none());
+        assert_eq!(head.last_price, full.last_price);
     }
 
     #[test]

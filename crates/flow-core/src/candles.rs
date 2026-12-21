@@ -164,6 +164,10 @@ impl CandleBuilder {
         self.candles_tail(self.finished.len() + usize::from(self.current.is_some()))
     }
 
+    pub fn len(&self) -> usize {
+        self.finished.len() + usize::from(self.current.is_some())
+    }
+
     /// Clone only the newest `limit` bars. Historical candles stay compact in
     /// the builder; callers that need API `levels`/`rows` serialize the result.
     pub fn candles_tail(&self, limit: usize) -> Vec<Candle> {

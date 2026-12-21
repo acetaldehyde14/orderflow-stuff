@@ -2,6 +2,7 @@ mod cache;
 mod dbn_map;
 mod history;
 mod ingest;
+mod live_delta;
 mod loader;
 mod server;
 

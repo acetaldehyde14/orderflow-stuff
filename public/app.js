@@ -24,11 +24,20 @@ const state = {
   chartGeom: null,
   view: defaultView(),
   scrollLock: false,
+  invertScroll: false,
+  wsSeq: 0,
+  wsOpen: false,
+  liveFeed: "idle",
+  liveError: null,
+  lastLiveAgeMs: null,
 };
 
 const $ = (id) => document.getElementById(id);
 let staticLiveTimer = null;
 let snapshotSeq = 0;
+let drawQueued = false;
+let lastPanelMs = 0;
+let liveSocket = null;
 
 function defaultView() {
   return {
@@ -62,7 +71,7 @@ function fmt(n, d = 2) {
 
 function fmtTs(ns) {
   if (!ns) return "—";
-  return new Date(ns / 1e6).toLocaleTimeString();
+  return `${fmtNyTime(ns, true)} ET`;
 }
 
 function nyParts(ns) {
@@ -100,7 +109,39 @@ function fmtNyDate(ns) {
 
 function fmtExpiry(ns) {
   if (!ns) return "—";
-  return new Date(ns / 1e6).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return `${fmtNyDate(ns)} ET`;
+}
+
+function nyZoneLabel(ns) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: NY_TZ,
+    timeZoneName: "short",
+  }).formatToParts(new Date((ns || Date.now() * 1e6) / 1e6));
+  return parts.find((p) => p.type === "timeZoneName")?.value || "ET";
+}
+
+function liveStatusText() {
+  if (state.mode !== "live") return state.source;
+  if (state.liveFeed === "connecting") return "LIVE · connecting...";
+  if (state.liveFeed === "error") return `LIVE · ${state.liveError || "feed error"}`;
+  if (state.liveFeed === "streaming" || state.liveFeed === "simulated") {
+    const age = state.lastLiveAgeMs;
+    const ageText = age == null ? "waiting for first tick" : `${(age / 1000).toFixed(1)}s ago`;
+    const kind = state.liveFeed === "simulated" || state.source === "sample" || state.staticMode ? "simulated" : "streaming";
+    if (state.liveError) return `LIVE · ${kind} (last tick ${ageText}) · ${state.liveError}`;
+    return `LIVE · ${kind} (last tick ${ageText})`;
+  }
+  return state.mode === "live" && (state.source === "sample" || state.staticMode) ? "simulated" : state.source;
+}
+
+function applyLiveMeta(msg) {
+  if (!msg) return;
+  if (msg.live_feed) state.liveFeed = msg.live_feed;
+  if (msg.live_error !== undefined) state.liveError = msg.live_error;
+  if (msg.last_live_age_ms !== undefined) state.lastLiveAgeMs = msg.last_live_age_ms;
+  if (msg.note && state.mode === "live") {
+    if ($("banner").textContent !== msg.note) $("banner").textContent = msg.note;
+  }
 }
 
 function fmtGex(n) {
@@ -242,14 +283,15 @@ async function loadSnapshot() {
     if (seq !== snapshotSeq || symbol !== state.symbol) return;
     state.mode = body.mode;
     state.source = body.source;
+    applyLiveMeta(body);
     updateCacheUi(body);
     if (body.loading) {
       setLoading(true, progressMessage(body, symbol, state.range));
-      if (body.snapshot) applySnapshot(body.snapshot, body.note);
+      if (body.snapshot) applySnapshot(body.snapshot, body.note, { forcePanels: true });
       return;
     }
     setLoading(false);
-    applySnapshot(body.snapshot, body.note);
+    applySnapshot(body.snapshot, body.note, { forcePanels: true });
     return;
   }
   state.source = "sample";
@@ -257,11 +299,11 @@ async function loadSnapshot() {
   if (seq !== snapshotSeq || symbol !== state.symbol) return;
   if (state.mode === "live") {
     if (!state.liveSnap) state.liveSnap = structuredClone(body.snapshot);
-    applySnapshot(state.liveSnap, staticNote());
+    applySnapshot(state.liveSnap, staticNote(), { forcePanels: true });
     return;
   }
   state.liveSnap = null;
-  applySnapshot(filterSnapshotRange(structuredClone(body.snapshot)), staticNote());
+  applySnapshot(filterSnapshotRange(structuredClone(body.snapshot)), staticNote(), { forcePanels: true });
 }
 
 async function loadHistory(range) {
@@ -287,15 +329,16 @@ async function loadHistory(range) {
       if (seq !== snapshotSeq || symbol !== state.symbol || range !== state.range) return;
       updateCacheUi(body);
       setLoading(true, progressMessage(body, symbol, range));
-      if (body.snapshot) applySnapshot(body.snapshot, body.note);
+      if (body.snapshot) applySnapshot(body.snapshot, body.note, { forcePanels: true });
       await new Promise((resolve) => setTimeout(resolve, 400));
       body = await readJson(`/api/snapshot?symbol=${symbol}&candles=${candles}&range=${range}`);
     }
     if (seq !== snapshotSeq || symbol !== state.symbol || range !== state.range) return;
     state.mode = body.mode;
     state.source = body.source;
+    applyLiveMeta(body);
     updateCacheUi(body);
-    applySnapshot(body.snapshot, body.note);
+    applySnapshot(body.snapshot, body.note, { forcePanels: true });
     if (typeof ensureImprintViewport === "function") ensureImprintViewport();
     if (state.snapshot) drawChart(state.snapshot);
   } catch (err) {
@@ -315,17 +358,55 @@ function staticNote() {
   return "Published sample view of the built-in ES/NQ tape. Run the Rust server locally for Databento history, DBN files, and live streaming.";
 }
 
-function applySnapshot(snap, note) {
+function scheduleDraw() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => {
+    drawQueued = false;
+    if (state.snapshot) drawChart(state.snapshot);
+  });
+}
+
+function setText(id, value) {
+  const el = $(id);
+  if (el && el.textContent !== String(value)) el.textContent = value;
+}
+
+function resetPriceScale() {
+  state.view.yAuto = true;
+  state.view.yLo = null;
+  state.view.yHi = null;
+  const autoY = $("zoom-autoy");
+  if (autoY) autoY.classList.add("active");
+}
+
+function priceScaleMissesSnapshot(snap) {
+  if (state.view.yAuto || state.view.yLo == null || state.view.yHi == null) return false;
+  const candles = snap?.candles || [];
+  if (!candles.length) return false;
+  const last = candles[candles.length - 1];
+  return last.high < state.view.yLo || last.low > state.view.yHi;
+}
+
+function applySnapshot(snap, note, opts = {}) {
   if (!snap) return;
+  const prevRoot = state.snapshot?.root;
+  if ((prevRoot && snap.root && prevRoot !== snap.root) || priceScaleMissesSnapshot(snap)) {
+    resetPriceScale();
+  }
   const prev = state.snapshot?.candles || [];
   state.snapshot = snap;
   reanchorView(prev, snap.candles || []);
-  $("last-price").textContent = fmt(snap.last_price);
-  $("cvd").textContent = snap.cvd;
+  setText("last-price", fmt(snap.last_price));
+  setText("cvd", snap.cvd);
   $("cvd").style.color = snap.cvd >= 0 ? "var(--green)" : "var(--red)";
-  $("poc").textContent = fmt(snap.volume_profile?.poc);
-  $("source").textContent = state.mode === "live" && (state.source === "sample" || state.staticMode) ? "simulated" : state.source;
-  $("banner").textContent = note || bannerText();
+  setText("poc", fmt(snap.volume_profile?.poc));
+  setText("source", liveStatusText());
+  let banner = note || bannerText();
+  if (state.mode === "live" && !String(banner).startsWith("LIVE")) {
+    banner = $("banner").textContent.startsWith("LIVE") ? $("banner").textContent : bannerText();
+  }
+  if ($("banner").textContent !== banner) $("banner").textContent = banner;
   $("mode-hist").classList.toggle("active", state.mode === "historical");
   $("mode-live").classList.toggle("active", state.mode === "live");
   document.querySelectorAll(".range-switch button").forEach((btn) => {
@@ -334,10 +415,17 @@ function applySnapshot(snap, note) {
   const autoY = $("zoom-autoy");
   if (autoY) autoY.classList.toggle("active", state.view.yAuto);
   syncScrollLockUi();
-  $("vp-meta").textContent = `7-day range · VA ${fmt(snap.volume_profile.val)} – ${fmt(snap.volume_profile.vah)}`;
+  syncInvertScrollUi();
+  if (snap.volume_profile) {
+    setText("vp-meta", `7-day range · VA ${fmt(snap.volume_profile.val)} – ${fmt(snap.volume_profile.vah)}`);
+  }
   $("vp-panel").classList.toggle("hidden-panel", !layerOn("show-vp"));
   $("tpo-panel").classList.toggle("hidden-panel", !layerOn("show-tpo"));
-  drawChart(snap);
+  scheduleDraw();
+  const liveTick = state.mode === "live" && !opts.forcePanels;
+  const now = Date.now();
+  if (liveTick && now - lastPanelMs < 1000) return;
+  lastPanelMs = now;
   if (layerOn("show-vp")) drawProfile(snap);
   if (layerOn("show-tpo")) drawTpo(snap);
   renderFeeds(snap);
@@ -346,10 +434,80 @@ function applySnapshot(snap, note) {
   renderFootprint(snap);
 }
 
+function eventKey(item) {
+  return `${item.ts_event || 0}:${item.instrument_id || 0}:${item.price || item.strike || 0}:${item.size || item.total_size || item.aggressive_volume || 0}`;
+}
+
+function mergeEvents(existing, incoming) {
+  if (!incoming) return existing || [];
+  const map = new Map();
+  for (const item of existing || []) map.set(eventKey(item), item);
+  for (const item of incoming) map.set(eventKey(item), item);
+  return [...map.values()].sort((a, b) => (a.ts_event || 0) - (b.ts_event || 0));
+}
+
+function mergeTailCandles(existing, tail) {
+  const out = existing ? existing.slice() : [];
+  for (const candle of tail || []) {
+    let found = -1;
+    for (let i = out.length - 1; i >= 0 && i >= out.length - 8; i--) {
+      if (out[i].start_ns === candle.start_ns) {
+        found = i;
+        break;
+      }
+    }
+    if (found >= 0) out[found] = candle;
+    else if (!out.length || candle.start_ns >= out[out.length - 1].start_ns) out.push(candle);
+  }
+  if (out.length > 45000) out.splice(0, out.length - 45000);
+  return out;
+}
+
+function applyDelta(msg) {
+  if (!state.snapshot) {
+    loadSnapshot().catch(() => {});
+    return;
+  }
+  if (msg.seq != null && state.wsSeq && msg.seq > state.wsSeq + 1) {
+    if (liveSocket && liveSocket.readyState === 1) {
+      liveSocket.send(JSON.stringify({ symbol: state.symbol, resync: true }));
+    } else {
+      loadSnapshot().catch(() => {});
+    }
+    return;
+  }
+  if (msg.seq != null) state.wsSeq = msg.seq;
+  const snap = state.snapshot;
+  if (msg.last_price !== undefined) snap.last_price = msg.last_price;
+  if (msg.last_ts !== undefined) snap.last_ts = msg.last_ts;
+  if (msg.cvd !== undefined) snap.cvd = msg.cvd;
+  if (msg.poc !== undefined) {
+    snap.volume_profile = snap.volume_profile || {};
+    snap.volume_profile.poc = msg.poc;
+  }
+  if (msg.candles) snap.candles = mergeTailCandles(snap.candles, msg.candles);
+  if (msg.sweeps) snap.sweeps = mergeEvents(snap.sweeps, msg.sweeps);
+  if (msg.absorptions) snap.absorptions = mergeEvents(snap.absorptions, msg.absorptions);
+  if (msg.sweep_absorptions) snap.sweep_absorptions = mergeEvents(snap.sweep_absorptions, msg.sweep_absorptions);
+  if (msg.big_trades) snap.big_trades = mergeEvents(snap.big_trades, msg.big_trades);
+  if (msg.options_flow) snap.options_flow = mergeEvents(snap.options_flow, msg.options_flow);
+  if (msg.volume_profile) snap.volume_profile = msg.volume_profile;
+  if (msg.gex) snap.gex = msg.gex;
+  if (msg.tpo !== undefined) snap.tpo = msg.tpo;
+  if (msg.symbols) snap.symbols = msg.symbols;
+  applyLiveMeta(msg);
+  applySnapshot(snap, msg.note);
+}
+
 function bannerText() {
   if (state.staticMode) return staticNote();
-  if (state.mode === "live" && state.source === "sample") {
-    return "Live simulated tick stream on the built-in sample. No DATABENTO_API_KEY is set.";
+  if (state.mode === "live") {
+    if (state.liveFeed === "connecting") return "LIVE · connecting...";
+    if (state.liveFeed === "error") return `LIVE · ${state.liveError || "feed error"}`;
+    if (state.source === "sample" || state.liveFeed === "simulated") {
+      return "LIVE · simulated tick stream on the built-in sample. No DATABENTO_API_KEY is set.";
+    }
+    return "LIVE · streaming";
   }
   return `${state.mode} · ${state.source}`;
 }
@@ -421,7 +579,7 @@ function resetChartView() {
   updateFollowButton();
   const autoY = $("zoom-autoy");
   if (autoY) autoY.classList.add("active");
-  if (state.snapshot) drawChart(state.snapshot);
+  if (state.snapshot) scheduleDraw();
 }
 
 function followLatest() {
@@ -432,7 +590,7 @@ function followLatest() {
   state.view.start = Math.max(0, candles.length - count);
   state.view.startNs = candles[Math.floor(state.view.start)]?.start_ns ?? null;
   updateFollowButton();
-  if (state.snapshot) drawChart(state.snapshot);
+  if (state.snapshot) scheduleDraw();
 }
 
 function keyGexLevels(snap) {
@@ -717,6 +875,7 @@ function buildTimeTicks(candles, geom) {
 
   const ticks = [];
   let lastLabelX = -Infinity;
+  let lastWidth = 0;
   let prevDate = null;
   for (let i = i0; i <= i1; i++) {
     const ts = candles[i].start_ns;
@@ -727,15 +886,27 @@ function buildTimeTicks(candles, geom) {
     const onStep = secOfDay % stepSec === 0;
     if (!onStep && !dateChanged && i !== i0) continue;
     const x = left + (i - start + 0.5) * slot;
+    const zone = nyZoneLabel(ts);
+    const showZone = Boolean(dateChanged || ticks.length === 0);
     const label = dateChanged || (i === i0 && ticks.length === 0 && slot < 8)
-      ? `${fmtNyDate(ts)} ${fmtNyTime(ts, withSeconds)}`
-      : fmtNyTime(ts, withSeconds);
-    const width = Math.max(36, label.length * 6.2);
-    if (x - lastLabelX < width && !dateChanged) continue;
-    ticks.push({ i, x, ts, label, dateChanged: Boolean(dateChanged || (i === i0 && slot < 8)), withSeconds });
+      ? `${fmtNyDate(ts)} ${fmtNyTime(ts, withSeconds)}${showZone ? ` ${zone}` : ""}`
+      : `${fmtNyTime(ts, withSeconds)}${showZone ? ` ${zone}` : ""}`;
+    const width = Math.max(36, label.length * 6.4);
+    if (x - lastLabelX < (lastWidth + width) / 2 + 10 && !dateChanged) continue;
+    ticks.push({ i, x, ts, label, dateChanged: Boolean(dateChanged || (i === i0 && slot < 8)), withSeconds, width });
     lastLabelX = x;
+    lastWidth = width;
   }
-  return ticks;
+  const kept = [];
+  for (const tick of ticks) {
+    const prev = kept.at(-1);
+    if (prev && Math.abs(tick.x - prev.x) < (prev.width + tick.width) / 2 + 10) {
+      if (tick.dateChanged && !prev.dateChanged) kept[kept.length - 1] = tick;
+      continue;
+    }
+    kept.push(tick);
+  }
+  return kept;
 }
 
 function drawTimescale(ctx, geom, ticks, h) {
@@ -784,14 +955,14 @@ function drawCrosshair(ctx, snap, geom) {
 
   const price = geom.hi - (my - top) / (bottom - top) * (geom.hi - geom.lo);
   drawAxisPill(ctx, fmt(price), (geom.axisX || right + 4), my, "#1f6feb", "#e7eef7", "left");
-  const timeLabel = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)}`;
+  const timeLabel = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}`;
   const axisY = (geom.h || bottom + 28) - 14;
   drawAxisPill(ctx, timeLabel, x, axisY, "#1f6feb", "#e7eef7", "center");
 
   const ohlc = $("chart-ohlc");
   if (ohlc) {
     const deltaColor = candle.delta >= 0 ? "var(--green)" : "var(--red)";
-    ohlc.innerHTML = `<b>${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)}</b> · O ${fmt(candle.open)} H ${fmt(candle.high)} L ${fmt(candle.low)} C ${fmt(candle.close)} · Vol ${candle.volume} · Δ <span style="color:${deltaColor}">${candle.delta}</span>`;
+    ohlc.innerHTML = `<b>${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}</b> · O ${fmt(candle.open)} H ${fmt(candle.high)} L ${fmt(candle.low)} C ${fmt(candle.close)} · Vol ${candle.volume} · Δ <span style="color:${deltaColor}">${candle.delta}</span>`;
   }
 }
 
@@ -904,20 +1075,31 @@ function drawGexLines(ctx, snap, geom) {
 }
 
 function drawGexEdgeMarkers(ctx, snap, geom) {
-  const { left, right, lo, hi, bottom } = geom;
+  const { left, lo, hi, bottom } = geom;
+  const above = [];
+  const below = [];
   keyGexLevels(snap).filter((lvl) => lvl.price < lo || lvl.price > hi).forEach((lvl) => {
-    const above = lvl.price > hi;
-    const yy = above ? 12 : bottom - 6;
-    const style = gexStyle(lvl.kind, lvl.net_gex);
-    const text = `${lvl.label} ${above ? "↑" : "↓"}`;
-    ctx.font = "10px sans-serif";
-    const tw = ctx.measureText(text).width;
-    const tx = left + 6;
-    ctx.fillStyle = "rgba(13,20,28,.9)";
-    ctx.fillRect(tx - 3, yy - 10, tw + 6, 13);
-    ctx.fillStyle = style.color;
-    ctx.fillText(text, tx, yy);
+    (lvl.price > hi ? above : below).push(lvl);
   });
+  above.sort((a, b) => a.price - b.price);
+  below.sort((a, b) => b.price - a.price);
+  const drawStack = (levels, startY, step) => {
+    levels.forEach((lvl, i) => {
+      const yy = startY + i * step;
+      const up = lvl.price > hi;
+      const style = gexStyle(lvl.kind, lvl.net_gex);
+      const text = `${lvl.label} ${up ? "↑" : "↓"}`;
+      ctx.font = "10px sans-serif";
+      const tw = ctx.measureText(text).width;
+      const tx = left + 6;
+      ctx.fillStyle = "rgba(13,20,28,.9)";
+      ctx.fillRect(tx - 3, yy - 10, tw + 6, 13);
+      ctx.fillStyle = style.color;
+      ctx.fillText(text, tx, yy);
+    });
+  };
+  drawStack(above, 12, 16);
+  drawStack(below, bottom - 6 - Math.max(0, below.length - 1) * 16, 16);
 }
 
 function placeLeftLabels(items) {
@@ -1129,7 +1311,7 @@ function drawOptionsLayer(ctx, snap, geom) {
       lines: [
         `${fmt(p.strike, 0)}${cp} · ${fmtExpiry(p.expiration_ns)} · ${p.size} lots`,
         `${p.aggressor} · ${p.classification} · prem ${fmt(p.premium, 0)}`,
-        `Underlying ${fmt(px)} · ${fmtNyDate(p.ts_event)} ${fmtNyTime(p.ts_event, true)} NY`,
+        `Underlying ${fmt(px)} · ${fmtNyDate(p.ts_event)} ${fmtNyTime(p.ts_event, true)} ${nyZoneLabel(p.ts_event)}`,
       ],
     });
   });
@@ -1172,7 +1354,7 @@ function onChartMove(ev) {
   const hit = hitAt(mx, my);
   const nextStrike = hit?.kind === "option" ? hit.strike : null;
   if (nextStrike !== state.hoverStrike) state.hoverStrike = nextStrike;
-  drawChart(state.snapshot);
+  scheduleDraw();
   if (!hit) {
     tip.classList.add("hidden");
     return;
@@ -1205,7 +1387,7 @@ function zoomAt(mx, factor) {
     state.view.startNs = candles[Math.floor(state.view.start)]?.start_ns ?? null;
     updateFollowButton();
   }
-  drawChart(state.snapshot);
+  scheduleDraw();
 }
 
 function currentYSpan() {
@@ -1224,7 +1406,7 @@ function panPriceByPixels(dy) {
   state.view.yHi = geom.hi + shift;
   const autoY = $("zoom-autoy");
   if (autoY) autoY.classList.remove("active");
-  drawChart(state.snapshot);
+  scheduleDraw();
 }
 
 function panTimeByPixels(dx) {
@@ -1234,7 +1416,7 @@ function panTimeByPixels(dx) {
   const slot = geom.slot || 1;
   state.view.start = state.view.start - dx / slot;
   syncFollowFromStart(candles);
-  drawChart(state.snapshot);
+  scheduleDraw();
 }
 
 function syncScrollLockUi() {
@@ -1247,13 +1429,30 @@ function syncScrollLockUi() {
   if (chart) chart.style.touchAction = state.scrollLock ? "auto" : "none";
 }
 
+function syncInvertScrollUi() {
+  const btn = $("invert-scroll");
+  if (!btn) return;
+  btn.classList.toggle("active", state.invertScroll);
+  btn.setAttribute("aria-pressed", state.invertScroll ? "true" : "false");
+}
+
+function loadInvertScroll() {
+  try {
+    state.invertScroll = localStorage.getItem("flowline.invertScroll") === "1";
+  } catch {
+    state.invertScroll = false;
+  }
+  syncInvertScrollUi();
+}
+
 function onChartWheel(ev) {
   if (state.scrollLock || !state.snapshot) return;
   ev.preventDefault();
   const { mx } = canvasPoint(ev);
-  // Inverted wheel/trackpad: negate deltas so zoom, vertical pan, and horizontal pan reverse together.
-  const deltaX = -ev.deltaX;
-  const deltaY = -ev.deltaY;
+  // Default is the opposite of the previous inverted mapping. Invert Scroll flips it.
+  const dir = state.invertScroll ? -1 : 1;
+  const deltaX = dir * ev.deltaX;
+  const deltaY = dir * ev.deltaY;
   if (ev.shiftKey || ev.altKey) {
     panPriceByPixels(deltaY);
     return;
@@ -1324,7 +1523,7 @@ function onPointerMove(ev) {
       state.view.count = nextCount;
       state.view.start = idxAtCursor - frac * nextCount;
       syncFollowFromStart(candles);
-      drawChart(state.snapshot);
+      scheduleDraw();
     }
     return;
   }
@@ -1345,7 +1544,7 @@ function onPointerMove(ev) {
     state.view.yAuto = false;
     state.view.yLo = mid - nextSpan / 2;
     state.view.yHi = mid + nextSpan / 2;
-    drawChart(state.snapshot);
+    scheduleDraw();
     return;
   }
   const slot = state.chartGeom.slot || 1;
@@ -1360,7 +1559,7 @@ function onPointerMove(ev) {
     if (autoY) autoY.classList.remove("active");
   }
   syncFollowFromStart(candles);
-  drawChart(state.snapshot);
+  scheduleDraw();
 }
 
 function onPointerUp(ev) {
@@ -1380,8 +1579,8 @@ function onChartDblClick(ev) {
   if (!state.chartGeom) return;
   const { mx } = canvasPoint(ev);
   if (mx >= (state.chartGeom.axisX ? state.chartGeom.axisX - 8 : state.chartGeom.right)) {
-    state.view.yAuto = true;
-    if (state.snapshot) drawChart(state.snapshot);
+    resetPriceScale();
+    if (state.snapshot) scheduleDraw();
     return;
   }
   resetChartView();
@@ -1648,6 +1847,14 @@ function startStaticLive() {
 
 async function setMode(mode) {
   snapshotSeq += 1;
+  state.mode = mode;
+  if (mode === "live") {
+    state.liveFeed = state.liveFeed === "idle" ? "connecting" : state.liveFeed;
+    $("banner").textContent = bannerText();
+    setText("source", liveStatusText());
+    $("mode-hist").classList.toggle("active", false);
+    $("mode-live").classList.toggle("active", true);
+  }
   if (!state.staticMode) {
     try {
       const body = await readJson("/api/mode", {
@@ -1657,7 +1864,11 @@ async function setMode(mode) {
       });
       state.mode = body.mode;
       state.source = body.source;
-      applySnapshot(body.snapshot, body.note);
+      applyLiveMeta(body);
+      applySnapshot(body.snapshot, body.note, { forcePanels: true });
+      if (liveSocket && liveSocket.readyState === 1) {
+        liveSocket.send(JSON.stringify({ symbol: state.symbol, resync: true }));
+      }
       if (mode === "historical") await loadHistory(state.range);
       return;
     } catch {
@@ -1677,36 +1888,47 @@ function connectWs() {
   if (state.staticMode) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/api/ws`);
-  ws.onopen = () => ws.send(JSON.stringify({ symbol: state.symbol }));
+  liveSocket = ws;
+  ws.onopen = () => {
+    state.wsOpen = true;
+    ws.send(JSON.stringify({ symbol: state.symbol }));
+  };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     state.source = msg.source || state.source;
+    applyLiveMeta(msg);
     updateCacheUi(msg);
+    if (msg.symbol && msg.symbol !== state.symbol && msg.type !== "snapshot") return;
+    if (msg.type === "delta") {
+      if (state.mode !== "live" || state.loading) return;
+      applyDelta(msg);
+      return;
+    }
+    if (msg.seq != null) state.wsSeq = msg.seq;
     if (msg.loading) {
       setLoading(true, progressMessage(msg));
-      if (msg.data) applySnapshot(msg.data, msg.note);
+      if (msg.data) applySnapshot(msg.data, msg.note, { forcePanels: true });
       return;
     }
     if (state.loading && msg.data) {
       setLoading(false);
-      applySnapshot(msg.data, msg.note);
+      applySnapshot(msg.data, msg.note, { forcePanels: true });
       return;
     }
     if (!msg.data || state.mode !== "live") return;
-    if (msg.data.root && msg.data.root !== state.symbol) {
-      loadSnapshot().catch(() => {});
-      return;
-    }
-    applySnapshot(msg.data, msg.note);
+    if (msg.data.root && msg.data.root !== state.symbol) return;
+    applySnapshot(msg.data, msg.note, { forcePanels: true });
   };
   ws.onclose = () => {
+    state.wsOpen = false;
+    if (liveSocket === ws) liveSocket = null;
     if (!state.staticMode) setTimeout(connectWs, 1500);
   };
   ws.onerror = () => ws.close();
 }
 
 function redraw() {
-  if (state.snapshot) applySnapshot(state.snapshot, $("banner").textContent);
+  if (state.snapshot) applySnapshot(state.snapshot, $("banner").textContent, { forcePanels: true });
 }
 
 $("symbol").onchange = async (e) => {
@@ -1715,15 +1937,25 @@ $("symbol").onchange = async (e) => {
   state.symbol = e.target.value;
   state.liveSnap = null;
   state.liveStep = 0;
+  state.wsSeq = 0;
   state.view = defaultView();
+  resetPriceScale();
+  if (liveSocket && liveSocket.readyState === 1) {
+    liveSocket.send(JSON.stringify({ symbol: state.symbol, resync: true }));
+  }
   await loadHistory(state.range);
   if (typeof ensureImprintViewport === "function") ensureImprintViewport();
-  if (state.snapshot) drawChart(state.snapshot);
+  if (state.snapshot) scheduleDraw();
   if (state.staticMode && state.mode === "live") startStaticLive();
 };
 setInterval(() => {
-  if (state.mode === "live" && !state.staticMode) loadSnapshot().catch(() => {});
+  if (state.mode === "live" && !state.staticMode && !state.wsOpen) loadSnapshot().catch(() => {});
 }, 1000);
+setInterval(() => {
+  if (state.mode !== "live") return;
+  if (state.lastLiveAgeMs != null) state.lastLiveAgeMs += 250;
+  setText("source", liveStatusText());
+}, 250);
 $("mode-hist").onclick = () => setMode("historical");
 $("mode-live").onclick = () => setMode("live");
 ["show-footprint", "show-absorption", "show-options", "show-gex", "show-big", "show-vp", "show-tpo"].forEach((id) => {
@@ -1744,11 +1976,8 @@ $("zoom-out").onclick = () => {
 $("zoom-reset").onclick = () => resetChartView();
 $("zoom-follow").onclick = () => followLatest();
 $("zoom-autoy").onclick = () => {
-  state.view.yAuto = true;
-  state.view.yLo = null;
-  state.view.yHi = null;
-  $("zoom-autoy").classList.add("active");
-  if (state.snapshot) drawChart(state.snapshot);
+  resetPriceScale();
+  if (state.snapshot) scheduleDraw();
 };
 $("pan-up").onclick = () => panPriceByPixels(-48);
 $("pan-down").onclick = () => panPriceByPixels(48);
@@ -1758,6 +1987,14 @@ if ($("scroll-lock")) {
     syncScrollLockUi();
   };
   syncScrollLockUi();
+}
+loadInvertScroll();
+if ($("invert-scroll")) {
+  $("invert-scroll").onclick = () => {
+    state.invertScroll = !state.invertScroll;
+    try { localStorage.setItem("flowline.invertScroll", state.invertScroll ? "1" : "0"); } catch {}
+    syncInvertScrollUi();
+  };
 }
 document.querySelectorAll(".range-switch button").forEach((btn) => {
   btn.onclick = () => {
@@ -1785,8 +2022,9 @@ if ($("cache-refresh")) {
       const body = await readJson(`/api/history?symbol=${state.symbol}&candles=${candles}&range=${state.range}&refresh=true`);
       state.mode = body.mode;
       state.source = body.source;
+      applyLiveMeta(body);
       updateCacheUi(body);
-      applySnapshot(body.snapshot, body.note);
+      applySnapshot(body.snapshot, body.note, { forcePanels: true });
     } catch (err) {
       $("banner").textContent = String(err);
     } finally {
@@ -1805,7 +2043,7 @@ $("chart").addEventListener("mouseleave", () => {
   state.view.hoverX = null;
   state.view.hoverY = null;
   if (state.hoverStrike != null) state.hoverStrike = null;
-  if (state.snapshot) drawChart(state.snapshot);
+  if (state.snapshot) scheduleDraw();
 });
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.onclick = () => {
@@ -1829,7 +2067,7 @@ detectBackend()
   .then(() => loadHistory(state.range))
   .then(() => {
     if (typeof ensureImprintViewport === "function") ensureImprintViewport();
-    if (state.snapshot) drawChart(state.snapshot);
+    if (state.snapshot) scheduleDraw();
     connectWs();
   })
   .catch((err) => { $("banner").textContent = String(err); });

@@ -184,16 +184,29 @@ function absorptionAt(candle, lvl, tickSize) {
   return null;
 }
 
+const imprintPrepCache = new Map();
+
 function preparedBars(snap, candles, i0, i1, interval) {
   const tick = imprintTickSize(snap);
   const out = [];
+  const stamp = `${interval}:${tick}:${imprintState.imbalancePct}:${imprintState.vaPct}:${imprintState.imbalances ? 1 : 0}`;
   for (let i = i0; i <= i1; i++) {
     const candle = candles[i];
-    const levels = markImbalances(bucketFootprint(footprintLevels(candle), tick, interval), interval);
-    const va = valueAreaRange(levels, imprintState.vaPct / 100);
-    const maxAbs = Math.max(1, ...levels.map((lvl) => Math.abs(lvl.delta)));
-    const maxVol = Math.max(1, ...levels.map((lvl) => lvl.volume));
-    out.push({ i, candle, levels, va, maxAbs, maxVol, tick });
+    const key = `${candle.start_ns}:${candle.volume}:${candle.trade_count}:${candle.close}:${stamp}`;
+    let prepared = imprintPrepCache.get(key);
+    if (!prepared) {
+      const levels = markImbalances(bucketFootprint(footprintLevels(candle), tick, interval), interval);
+      const va = valueAreaRange(levels, imprintState.vaPct / 100);
+      const maxAbs = Math.max(1, ...levels.map((lvl) => Math.abs(lvl.delta)));
+      const maxVol = Math.max(1, ...levels.map((lvl) => lvl.volume));
+      prepared = { levels, va, maxAbs, maxVol, tick };
+      imprintPrepCache.set(key, prepared);
+      if (imprintPrepCache.size > 400) {
+        const first = imprintPrepCache.keys().next().value;
+        imprintPrepCache.delete(first);
+      }
+    }
+    out.push({ i, candle, ...prepared });
   }
   return out;
 }
