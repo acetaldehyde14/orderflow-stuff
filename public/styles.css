@@ -63,6 +63,13 @@ select, .mode-switch button, .tab {
 .mode-switch { display: flex; gap: 4px; }
 .mode-switch button.active, .tab.active { background: #1d3b2e; border-color: #2f6f52; color: var(--green); }
 .range-switch button { min-width: 40px; }
+.compact-input {
+  width: 58px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 8px; color: var(--text);
+}
+.tf-switch { display: flex; gap: 6px; align-items: center; }
+.tf-switch select { min-width: 72px; }
+.hidden { display: none !important; }
 .chart-tools button.active { background: #1d3b2e; border-color: #2f6f52; color: var(--green); }
 .banner.loading { color: #9ad0ff; background: #101a28; border-bottom-color: #243b55; }
 .toggle { display: flex; gap: 6px; align-items: center; white-space: nowrap; }

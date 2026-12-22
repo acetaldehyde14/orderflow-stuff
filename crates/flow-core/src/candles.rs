@@ -5,6 +5,9 @@ use crate::types::{tick_index, Side, Trade};
 use crate::price_to_f64;
 
 pub const CANDLE_NS: u64 = 15_000_000_000;
+pub const DEFAULT_BAR_SECS: u32 = 15;
+pub const MIN_BAR_SECS: u32 = 1;
+pub const MAX_BAR_SECS: u32 = 3_600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candle {
@@ -36,6 +39,7 @@ pub struct CandleBuilder {
     finished: Vec<Candle>,
     cvd: i64,
     max_bars: usize,
+    bar_ns: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +61,15 @@ struct WorkingCandle {
 
 impl CandleBuilder {
     pub fn new(tick_size: f64, footprint_cfg: FootprintConfig, max_bars: usize) -> Self {
+        Self::with_bar_ns(tick_size, footprint_cfg, max_bars, CANDLE_NS)
+    }
+
+    pub fn with_bar_ns(
+        tick_size: f64,
+        footprint_cfg: FootprintConfig,
+        max_bars: usize,
+        bar_ns: u64,
+    ) -> Self {
         Self {
             tick_size,
             footprint_cfg,
@@ -64,6 +77,7 @@ impl CandleBuilder {
             finished: Vec::new(),
             cvd: 0,
             max_bars,
+            bar_ns: bar_ns.max(1),
         }
     }
 
@@ -77,7 +91,7 @@ impl CandleBuilder {
     }
 
     pub fn on_trade(&mut self, trade: &Trade, side: Side) {
-        let start = trade.ts_event / CANDLE_NS * CANDLE_NS;
+        let start = trade.ts_event / self.bar_ns * self.bar_ns;
         if let Some(cur) = &self.current {
             if start > cur.start_ns {
                 self.close_current();
@@ -219,7 +233,91 @@ impl CandleBuilder {
 }
 
 pub fn bucket_start(ts_event: u64) -> u64 {
-    ts_event / CANDLE_NS * CANDLE_NS
+    bucket_start_ns(ts_event, CANDLE_NS)
+}
+
+pub fn bucket_start_ns(ts_event: u64, bar_ns: u64) -> u64 {
+    let bar_ns = bar_ns.max(1);
+    ts_event / bar_ns * bar_ns
+}
+
+pub fn clamp_bar_secs(bar_secs: u32) -> u32 {
+    bar_secs.clamp(MIN_BAR_SECS, MAX_BAR_SECS)
+}
+
+pub fn parse_bar_secs(value: &str) -> Option<u32> {
+    let raw = value.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let secs = if let Some(hours) = raw.strip_suffix('h') {
+        hours.parse::<u32>().ok()?.saturating_mul(3_600)
+    } else if let Some(mins) = raw.strip_suffix('m') {
+        mins.parse::<u32>().ok()?.saturating_mul(60)
+    } else if let Some(secs) = raw.strip_suffix('s') {
+        secs.parse::<u32>().ok()?
+    } else {
+        raw.parse::<u32>().ok()?
+    };
+    if secs == 0 {
+        None
+    } else {
+        Some(clamp_bar_secs(secs))
+    }
+}
+
+/// Re-bucket finished candles into `bar_secs` bars by summing OHLCV, delta,
+/// CVD, and footprint bid/ask cells. Sub-source intervals cannot be split, so
+/// the original series is returned when `bar_secs` is finer than the input.
+pub fn aggregate_candles(candles: &[Candle], bar_secs: u32) -> Vec<Candle> {
+    if candles.is_empty() {
+        return Vec::new();
+    }
+    let bar_secs = clamp_bar_secs(bar_secs);
+    let bar_ns = u64::from(bar_secs) * 1_000_000_000;
+    if candles.len() >= 2 {
+        let spacing = candles[1].start_ns.saturating_sub(candles[0].start_ns);
+        if spacing > 0 && bar_ns < spacing {
+            return candles.to_vec();
+        }
+        if spacing > 0 && bar_ns == spacing && candles.iter().all(|c| c.start_ns % bar_ns == 0) {
+            return candles.to_vec();
+        }
+    } else if candles[0].start_ns % bar_ns == 0 && bar_secs == DEFAULT_BAR_SECS {
+        return candles.to_vec();
+    }
+
+    let mut out: Vec<Candle> = Vec::new();
+    for candle in candles {
+        let start = bucket_start_ns(candle.start_ns, bar_ns);
+        if let Some(last) = out.last_mut() {
+            if last.start_ns == start {
+                merge_candle(last, candle);
+                continue;
+            }
+        }
+        let mut next = candle.clone();
+        next.start_ns = start;
+        next.footprint.hydrate_from_rows();
+        out.push(next);
+    }
+    out
+}
+
+fn merge_candle(into: &mut Candle, next: &Candle) {
+    let offset = into.delta;
+    into.high = into.high.max(next.high);
+    into.low = into.low.min(next.low);
+    into.close = next.close;
+    into.volume = into.volume.saturating_add(next.volume);
+    into.buy_volume = into.buy_volume.saturating_add(next.buy_volume);
+    into.sell_volume = into.sell_volume.saturating_add(next.sell_volume);
+    into.delta = into.buy_volume as i64 - into.sell_volume as i64;
+    into.trade_count = into.trade_count.saturating_add(next.trade_count);
+    into.cvd = next.cvd;
+    into.min_delta = into.min_delta.min(offset + next.min_delta);
+    into.max_delta = into.max_delta.max(offset + next.max_delta);
+    into.footprint.absorb(&next.footprint);
 }
 
 #[allow(dead_code)]
@@ -282,6 +380,70 @@ mod tests {
         assert_eq!(bars[1].cvd, 4);
         assert_eq!(bars[1].min_delta, 0);
         assert_eq!(bars[1].max_delta, 4);
+    }
+
+    #[test]
+    fn builder_honors_custom_five_second_buckets() {
+        let mut b = CandleBuilder::with_bar_ns(0.25, FootprintConfig::default(), 100, 5_000_000_000);
+        let t0 = 1_700_000_000_000_000_000;
+        b.on_trade(&trade(t0, 100.00, 2, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 + 5_000_000_000, 100.25, 3, Side::Sell), Side::Sell);
+        let bars = b.candles();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].start_ns, t0 / 5_000_000_000 * 5_000_000_000);
+        assert_eq!(bars[1].volume, 3);
+        assert_eq!(bars[1].delta, -3);
+    }
+
+    #[test]
+    fn aggregate_thirty_second_bars_sums_ohlcv_delta_cvd_and_footprint() {
+        let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 100);
+        let t0 = 1_700_000_000_000_000_000 / 30_000_000_000 * 30_000_000_000;
+        b.on_trade(&trade(t0, 100.00, 4, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 + 1_000_000_000, 100.50, 2, Side::Sell), Side::Sell);
+        b.on_trade(&trade(t0 + CANDLE_NS, 100.25, 5, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 + CANDLE_NS + 1_000_000_000, 99.75, 1, Side::Sell), Side::Sell);
+        let base = b.candles();
+        assert_eq!(base.len(), 2);
+        let merged = aggregate_candles(&base, 30);
+        assert_eq!(merged.len(), 1);
+        let bar = &merged[0];
+        assert_eq!(bar.start_ns, t0);
+        assert_eq!(bar.open, 100.00);
+        assert_eq!(bar.high, 100.50);
+        assert_eq!(bar.low, 99.75);
+        assert_eq!(bar.close, 99.75);
+        assert_eq!(bar.volume, 12);
+        assert_eq!(bar.buy_volume, 9);
+        assert_eq!(bar.sell_volume, 3);
+        assert_eq!(bar.delta, 6);
+        assert_eq!(bar.trade_count, 4);
+        assert_eq!(bar.cvd, 6);
+        assert_eq!(bar.min_delta, 0);
+        assert_eq!(bar.max_delta, 7);
+        let rows = bar.footprint.rows();
+        let at = |px: f64| {
+            rows.iter()
+                .find(|r| (r.0 - px).abs() < 1e-9)
+                .copied()
+                .unwrap()
+        };
+        assert_eq!(at(100.00), crate::footprint::FootprintRow(100.00, 0, 4));
+        assert_eq!(at(100.50), crate::footprint::FootprintRow(100.50, 2, 0));
+        assert_eq!(at(100.25), crate::footprint::FootprintRow(100.25, 0, 5));
+        assert_eq!(at(99.75), crate::footprint::FootprintRow(99.75, 1, 0));
+    }
+
+    #[test]
+    fn parse_bar_secs_accepts_presets_and_custom_units() {
+        assert_eq!(parse_bar_secs("15s"), Some(15));
+        assert_eq!(parse_bar_secs("1m"), Some(60));
+        assert_eq!(parse_bar_secs("2m"), Some(120));
+        assert_eq!(parse_bar_secs("1h"), Some(3600));
+        assert_eq!(parse_bar_secs("45"), Some(45));
+        assert_eq!(parse_bar_secs("5s"), Some(5));
+        assert_eq!(parse_bar_secs("0s"), None);
+        assert_eq!(parse_bar_secs("nope"), None);
     }
 
     #[test]

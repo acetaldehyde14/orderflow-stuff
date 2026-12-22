@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=12" />
+  <link rel="stylesheet" href="/styles.css?v=13" />
   <script>
     try {
       if (localStorage.getItem("flowline.headerCollapsed") === "1") {
@@ -27,19 +27,32 @@
       <label>Symbol
         <select id="symbol">
           <option value="ES">ES</option>
-          <option value="NQ">NQ</option>
+          <option value="NQ" selected>NQ</option>
         </select>
       </label>
       <div class="mode-switch" role="group" aria-label="Mode">
-        <button id="mode-hist" class="active" type="button">Historical</button>
-        <button id="mode-live" type="button">Live</button>
+        <button id="mode-hist" type="button">Historical</button>
+        <button id="mode-live" class="active" type="button">Live</button>
       </div>
       <div class="mode-switch range-switch" role="group" aria-label="Lookback range">
         <button id="range-6h" type="button" data-range="6h">6H</button>
         <button id="range-1d" class="active" type="button" data-range="1d">1D</button>
         <button id="range-3d" type="button" data-range="3d">3D</button>
         <button id="range-7d" type="button" data-range="7d">7D</button>
+        <button id="range-custom" type="button" data-range="custom">Custom</button>
+        <input id="range-custom-input" class="compact-input" type="text" placeholder="12h" maxlength="8" title="Custom lookback such as 2h, 12h, 36h, 2d, or 5d" />
       </div>
+      <label class="tf-switch">TF
+        <select id="bar-tf">
+          <option value="15" selected>15s</option>
+          <option value="30">30s</option>
+          <option value="60">1m</option>
+          <option value="300">5m</option>
+          <option value="900">15m</option>
+          <option value="custom">Custom</option>
+        </select>
+        <input id="bar-tf-custom" class="compact-input hidden" type="text" placeholder="2m" maxlength="8" title="Custom bar size such as 5s, 45s, 2m, 10m, or 1h" />
+      </label>
       <div class="layer-toggles" role="group" aria-label="Chart layers">
         <label class="toggle"><input id="show-footprint" type="checkbox" checked /> Footprint</label>
         <label class="toggle"><input id="show-absorption" type="checkbox" checked /> Sweeps / Absorption</label>
@@ -84,7 +97,7 @@
     <button id="header-collapse" class="header-toggle" type="button" title="Collapse header" aria-label="Collapse header">−</button>
   </header>
   <div id="header-mini" class="header-mini" hidden>
-    <span id="header-mini-symbol">ES</span>
+    <span id="header-mini-symbol">NQ</span>
     <b id="header-mini-last">—</b>
     <span id="header-mini-dot" class="live-dot" title="Live status"></span>
     <button id="header-expand" class="header-toggle" type="button" title="Expand header" aria-label="Expand header">+</button>
@@ -125,7 +138,7 @@
   <main class="layout">
     <section class="panel chart-panel">
       <div class="panel-head">
-        <h2>15-second candles</h2>
+        <h2 id="candle-title">15-second candles</h2>
         <div class="chart-tools" role="group" aria-label="Chart navigation">
           <button id="zoom-in" type="button" title="Zoom in">+</button>
           <button id="zoom-out" type="button" title="Zoom out">−</button>
@@ -154,7 +167,7 @@
         <span><i class="swatch gex-flip"></i> Gamma flip</span>
       </div>
       <div class="panel-head footprint-head">
-        <h2>Volume imprint · latest 15s candle</h2>
+        <h2 id="fp-title">Volume imprint · latest 15s candle</h2>
         <span id="fp-meta"></span>
       </div>
       <div id="footprint" class="footprint"></div>
@@ -216,7 +229,7 @@
     </section>
   </main>
 
-  <script src="/imprint.js?v=12"></script>
-  <script src="/app.js?v=12"></script>
+  <script src="/imprint.js?v=13"></script>
+  <script src="/app.js?v=13"></script>
 </body>
 </html>

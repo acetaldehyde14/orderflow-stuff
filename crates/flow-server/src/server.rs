@@ -10,6 +10,7 @@ use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use flow_core::candles::{aggregate_candles, clamp_bar_secs, parse_bar_secs, DEFAULT_BAR_SECS};
 use flow_core::engine::{AnalyticsEngine, EngineConfig, Snapshot};
 use flow_core::types::MarketEvent;
 use futures_util::{SinkExt, StreamExt};
@@ -22,8 +23,8 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::cache::{CacheConfig, DiskCache};
 use crate::history::{
-    clamp_candles, globex_history_window, lookback_start_ns, Lookback, DEFAULT_VISIBLE_BARS,
-    MAX_CANDLES,
+    candle_limit_for, clamp_candles, globex_history_window, lookback_start_ns, resolve_lookback,
+    Lookback, DEFAULT_VISIBLE_BARS, MAX_CANDLES,
 };
 use crate::live_delta::{
     init_cursor, maybe_live_delta, snapshot_message, EnvelopeMeta, LiveCursor,
@@ -36,6 +37,7 @@ use crate::ingest::{
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
 
 const RANGE_LRU_CAP: usize = 2;
+const DEFAULT_SYMBOL: &str = "NQ";
 
 #[derive(Clone)]
 pub struct ServeOptions {
@@ -59,6 +61,7 @@ struct LoadedRange {
     source: String,
     note: String,
     cache_hit: bool,
+    bar_secs: u32,
 }
 
 struct Runtime {
@@ -76,6 +79,7 @@ struct Runtime {
     note: String,
     lookback: Lookback,
     loaded_lookback: Lookback,
+    bar_secs: u32,
     loading: bool,
     progress: LoadProgress,
     cache: DiskCache,
@@ -121,6 +125,8 @@ struct SnapshotQuery {
     symbol: Option<String>,
     candles: Option<usize>,
     range: Option<String>,
+    lookback_hours: Option<u32>,
+    bar_secs: Option<String>,
     refresh: Option<bool>,
     cache: Option<bool>,
 }
@@ -130,6 +136,8 @@ struct HistoryQuery {
     symbol: Option<String>,
     candles: Option<usize>,
     range: Option<String>,
+    lookback_hours: Option<u32>,
+    bar_secs: Option<String>,
     refresh: Option<bool>,
     cache: Option<bool>,
 }
@@ -184,11 +192,11 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
     Runtime {
         ranges: RangeLru::new(RANGE_LRU_CAP),
         engine: Arc::new(AnalyticsEngine::new(EngineConfig::default())),
-        mode: "historical".into(),
+        mode: "live".into(),
         source: "loading".into(),
         live_seq: 1,
         live_cursors: HashMap::new(),
-        live_feed: "idle".into(),
+        live_feed: "connecting".into(),
         live_error: None,
         last_live_recv: None,
         es_px: 6125.0,
@@ -196,8 +204,9 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
         note: "Starting Flowline…".into(),
         lookback: opts.lookback,
         loaded_lookback: Lookback::hours(0),
+        bar_secs: DEFAULT_BAR_SECS,
         loading: true,
-        progress: LoadProgress::loading("ES", &opts.lookback.label(), "startup", 0, 1),
+        progress: LoadProgress::loading(DEFAULT_SYMBOL, &opts.lookback.label(), "startup", 0, 1),
         cache: DiskCache::new(opts.cache.clone()),
         dbn: opts.dbn.clone(),
         force_sample: opts.force_sample,
@@ -208,7 +217,7 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
 fn spawn_bootstrap(state: AppState, opts: ServeOptions) {
     tokio::spawn(async move {
         maybe_simulate_delay().await;
-        if let Err(err) = ensure_range(&state, "ES", opts.lookback, false, None, true).await {
+        if let Err(err) = ensure_range(&state, DEFAULT_SYMBOL, opts.lookback, false, None, true).await {
             tracing::warn!("background bootstrap failed: {err:#}");
         }
     });
@@ -223,6 +232,15 @@ async fn maybe_simulate_delay() {
 }
 
 fn snapshot_for(rt: &mut Runtime, symbol: &str, candles: usize) -> Option<Snapshot> {
+    snapshot_for_bars(rt, symbol, candles, rt.bar_secs)
+}
+
+fn snapshot_for_bars(
+    rt: &mut Runtime,
+    symbol: &str,
+    candles: usize,
+    bar_secs: u32,
+) -> Option<Snapshot> {
     let mut snap = rt.engine.snapshot(symbol, MAX_CANDLES)?;
     if rt.mode == "historical" {
         let last = snap
@@ -238,10 +256,34 @@ fn snapshot_for(rt: &mut Runtime, symbol: &str, candles: usize) -> Option<Snapsh
         snap.big_trades.retain(|e| e.ts_event >= start_ns);
         snap.options_flow.retain(|p| p.ts_event >= start_ns);
     }
+    let engine_bar = clamp_bar_secs(rt.engine.config().bar_secs);
+    let bar_secs = clamp_bar_secs(bar_secs);
+    if bar_secs != engine_bar && bar_secs > engine_bar && bar_secs % engine_bar == 0 {
+        snap.candles = aggregate_candles(&snap.candles, bar_secs);
+    }
     if snap.candles.len() > candles {
         snap.candles = snap.candles.split_off(snap.candles.len() - candles);
     }
     Some(snap)
+}
+
+fn engine_config(bar_secs: u32) -> EngineConfig {
+    let mut cfg = EngineConfig::default();
+    cfg.bar_secs = clamp_bar_secs(bar_secs);
+    cfg
+}
+
+fn parse_requested_bar_secs(value: Option<&str>) -> Option<u32> {
+    value.and_then(parse_bar_secs)
+}
+
+fn native_bar_secs(requested: u32) -> u32 {
+    let requested = clamp_bar_secs(requested);
+    if requested >= DEFAULT_BAR_SECS && requested % DEFAULT_BAR_SECS == 0 {
+        DEFAULT_BAR_SECS
+    } else {
+        requested
+    }
 }
 
 fn wants_databento_live(rt: &Runtime) -> bool {
@@ -570,8 +612,8 @@ async fn broadcast_live_deltas(state: &AppState) {
 }
 
 fn ws_snapshot_payload(rt: &mut Runtime, symbol: &str) -> Option<String> {
-    let limit = rt.lookback.candle_limit();
-    let snap = snapshot_for(rt, symbol, limit)?;
+    let limit = candle_limit_for(rt.lookback, rt.engine.config().bar_secs);
+    let snap = snapshot_for_bars(rt, symbol, limit, rt.engine.config().bar_secs)?;
     let seq = ensure_cursor(rt, symbol);
     Some(snapshot_message(&envelope_meta(rt), &snap, seq))
 }
@@ -591,13 +633,14 @@ fn envelope_json(rt: &mut Runtime, symbol: &str, ws: bool) -> String {
             .to_string()
         });
     }
-    let limit = rt.lookback.candle_limit();
+    let limit = candle_limit_for(rt.lookback, rt.bar_secs);
     let snap = snapshot_for(rt, symbol, limit);
     serde_json::json!({
         "mode": rt.mode,
         "source": rt.source,
         "note": rt.note,
         "range": rt.lookback.label(),
+        "bar_secs": rt.bar_secs,
         "loading": rt.loading,
         "progress_stage": rt.progress.progress_stage,
         "chunks_completed": rt.progress.chunks_completed,
@@ -631,7 +674,7 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         last_ts: rt.engine.last_ts(),
         range: rt.lookback.label(),
         loading: rt.loading,
-        candle_limit: rt.lookback.candle_limit(),
+        candle_limit: candle_limit_for(rt.lookback, rt.bar_secs),
         progress_stage: rt.progress.progress_stage.clone(),
         chunks_completed: rt.progress.chunks_completed,
         chunks_total: rt.progress.chunks_total,
@@ -647,9 +690,19 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQuery>) -> impl IntoResponse {
-    let symbol = q.symbol.clone().unwrap_or_else(|| "ES".into());
+    let symbol = q.symbol.clone().unwrap_or_else(|| DEFAULT_SYMBOL.into());
     let refresh = q.refresh.unwrap_or(false);
-    if let Some(range) = q.range.as_deref().and_then(Lookback::parse) {
+    let requested_lookback = if q.range.is_some() || q.lookback_hours.is_some() {
+        Some(resolve_lookback(q.range.as_deref(), q.lookback_hours))
+    } else {
+        None
+    };
+    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
+        if let Err(err) = ensure_bar_secs(&state, &symbol, bar_secs).await {
+            tracing::warn!("bar timeframe rebuild failed: {err:#}");
+        }
+    }
+    if let Some(range) = requested_lookback {
         if let Err(err) = ensure_range(&state, &symbol, range, refresh, q.cache, false).await {
             tracing::warn!("history range expand failed: {err:#}");
         }
@@ -660,10 +713,18 @@ async fn snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQuery>)
         }
     }
     let mut rt = state.inner.write().await;
-    if let Some(range) = q.range.as_deref().and_then(Lookback::parse) {
+    if let Some(range) = requested_lookback {
         rt.lookback = range;
     }
-    let candles = clamp_candles(q.candles, rt.lookback);
+    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
+        rt.bar_secs = bar_secs;
+    } else {
+        rt.bar_secs = clamp_bar_secs(rt.engine.config().bar_secs);
+    }
+    let candles = q
+        .candles
+        .map(|n| clamp_candles(Some(n), rt.lookback))
+        .unwrap_or_else(|| candle_limit_for(rt.lookback, rt.bar_secs));
     snapshot_response(&mut rt, &symbol, candles)
 }
 
@@ -676,7 +737,7 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
     };
     if mode == "historical" {
         let lookback = { state.inner.read().await.lookback };
-        let symbol = body.symbol.clone().unwrap_or_else(|| "ES".into());
+        let symbol = body.symbol.clone().unwrap_or_else(|| DEFAULT_SYMBOL.into());
         let _ = ensure_range(&state, &symbol, lookback, false, None, true).await;
         let mut rt = state.inner.write().await;
         if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
@@ -714,20 +775,27 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
             }
         }
     }
-    let symbol = body.symbol.unwrap_or_else(|| "ES".into());
+    let symbol = body.symbol.unwrap_or_else(|| DEFAULT_SYMBOL.into());
     let mut rt = state.inner.write().await;
-    let candles = rt.lookback.candle_limit();
+    let candles = candle_limit_for(rt.lookback, rt.bar_secs);
     snapshot_response(&mut rt, &symbol, candles)
 }
 
 async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
-    let lookback = q
-        .range
-        .as_deref()
-        .and_then(Lookback::parse)
-        .unwrap_or(Lookback::default_serve());
-    let symbol = q.symbol.clone().unwrap_or_else(|| "ES".into());
+    let lookback = if q.range.is_some() || q.lookback_hours.is_some() {
+        resolve_lookback(q.range.as_deref(), q.lookback_hours)
+    } else {
+        Lookback::default_serve()
+    };
+    let symbol = q.symbol.clone().unwrap_or_else(|| DEFAULT_SYMBOL.into());
     let refresh = q.refresh.unwrap_or(false) || q.cache == Some(false);
+    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
+        if let Err(err) = ensure_bar_secs(&state, &symbol, bar_secs).await {
+            tracing::warn!("bar timeframe rebuild failed: {err:#}");
+        }
+        let mut rt = state.inner.write().await;
+        rt.bar_secs = bar_secs;
+    }
     if let Err(err) = ensure_range(&state, &symbol, lookback, refresh, q.cache, true).await {
         return (
             axum::http::StatusCode::BAD_GATEWAY,
@@ -737,7 +805,15 @@ async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -
     }
     let mut rt = state.inner.write().await;
     rt.lookback = lookback;
-    let candles = clamp_candles(q.candles, rt.lookback);
+    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
+        rt.bar_secs = bar_secs;
+    } else {
+        rt.bar_secs = clamp_bar_secs(rt.engine.config().bar_secs);
+    }
+    let candles = q
+        .candles
+        .map(|n| clamp_candles(Some(n), rt.lookback))
+        .unwrap_or_else(|| candle_limit_for(rt.lookback, rt.bar_secs));
     snapshot_response(&mut rt, &symbol, candles)
 }
 
@@ -748,6 +824,7 @@ fn snapshot_response(rt: &mut Runtime, symbol: &str, candles: usize) -> axum::re
             "source": rt.source,
             "note": rt.note,
             "range": rt.lookback.label(),
+            "bar_secs": rt.bar_secs,
             "loading": rt.loading,
             "progress_stage": rt.progress.progress_stage,
             "chunks_completed": rt.progress.chunks_completed,
@@ -768,6 +845,7 @@ fn snapshot_response(rt: &mut Runtime, symbol: &str, candles: usize) -> axum::re
             "source": rt.source,
             "note": rt.note,
             "range": rt.lookback.label(),
+            "bar_secs": rt.bar_secs,
             "loading": true,
             "progress_stage": rt.progress.progress_stage,
             "chunks_completed": rt.progress.chunks_completed,
@@ -816,6 +894,20 @@ async fn cache_control(State(state): State<AppState>, Json(body): Json<CacheBody
     }))
 }
 
+async fn ensure_bar_secs(state: &AppState, symbol: &str, requested: u32) -> Result<()> {
+    let requested = clamp_bar_secs(requested);
+    let native = native_bar_secs(requested);
+    let (lookback, current_native) = {
+        let mut rt = state.inner.write().await;
+        rt.bar_secs = requested;
+        (rt.lookback, clamp_bar_secs(rt.engine.config().bar_secs))
+    };
+    if current_native == native {
+        return Ok(());
+    }
+    ensure_range(state, symbol, lookback, false, None, false).await
+}
+
 async fn ensure_range(
     state: &AppState,
     symbol: &str,
@@ -831,18 +923,20 @@ async fn ensure_range(
         if !refresh {
             if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
                 if let Some(loaded) = rt.ranges.get_cloned(hours) {
-                    rt.engine = loaded.engine;
-                    rt.source = loaded.source.clone();
-                    rt.note = loaded.note;
-                    rt.loaded_lookback = Lookback::hours(hours);
-                    rt.lookback = lookback;
-                    rt.loading = false;
-                    rt.progress = LoadProgress {
-                        cache_hit: loaded.cache_hit,
-                        source: loaded.source.clone(),
-                        ..LoadProgress::idle(symbol, &lookback.label(), &loaded.source)
-                    };
-                    return Ok(());
+                    if loaded.bar_secs == native_bar_secs(rt.bar_secs) {
+                        rt.engine = loaded.engine;
+                        rt.source = loaded.source.clone();
+                        rt.note = loaded.note;
+                        rt.loaded_lookback = Lookback::hours(hours);
+                        rt.lookback = lookback;
+                        rt.loading = false;
+                        rt.progress = LoadProgress {
+                            cache_hit: loaded.cache_hit,
+                            source: loaded.source.clone(),
+                            ..LoadProgress::idle(symbol, &lookback.label(), &loaded.source)
+                        };
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -947,7 +1041,7 @@ fn format_progress_note(progress: &LoadProgress) -> String {
 async fn broadcast_progress(state: &AppState) -> Result<()> {
     let payload = {
         let mut rt = state.inner.write().await;
-        envelope_json(&mut rt, "ES", true)
+        envelope_json(&mut rt, DEFAULT_SYMBOL, true)
     };
     let _ = state.tx.send(payload);
     Ok(())
@@ -1047,7 +1141,11 @@ async fn load_databento_streaming(
         cache.clone()
     };
 
-    let mut engine = AnalyticsEngine::new(EngineConfig::default());
+    let native = {
+        let rt = state.inner.read().await;
+        native_bar_secs(rt.bar_secs)
+    };
+    let mut engine = AnalyticsEngine::new(engine_config(native));
     let state_progress = state.clone();
     let symbol_owned = symbol.to_string();
     let cache_hit = stream_historical_bundle(
@@ -1143,7 +1241,11 @@ async fn finish_engine(
     cache_hit: bool,
     replay: ReplayKind,
 ) -> Result<()> {
-    let mut engine = AnalyticsEngine::new(EngineConfig::default());
+    let native = {
+        let rt = state.inner.read().await;
+        native_bar_secs(rt.bar_secs)
+    };
+    let mut engine = AnalyticsEngine::new(engine_config(native));
     engine.on_events(&events);
     drop(events);
     finish_loaded(state, symbol, lookback, engine, source, note, cache_hit, replay).await
@@ -1168,6 +1270,7 @@ async fn finish_loaded(
             source: source.to_string(),
             note: note.clone(),
             cache_hit,
+            bar_secs: clamp_bar_secs(shared.config().bar_secs),
         },
     );
     rt.engine = shared;
@@ -1228,7 +1331,7 @@ fn ws_payload_symbol(text: &str) -> Option<String> {
 async fn client_ws(socket: WebSocket, state: AppState) {
     let (mut sink, mut stream) = socket.split();
     let mut rx = state.tx.subscribe();
-    let mut symbol = "ES".to_string();
+    let mut symbol = DEFAULT_SYMBOL.to_string();
     if let Ok(text) = current_payload(&state, &symbol).await {
         let _ = sink.send(Message::Text(text.into())).await;
     }

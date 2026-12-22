@@ -32,6 +32,10 @@ impl Lookback {
         }
     }
 
+    pub fn from_hours(hours: u32) -> Self {
+        Self::hours(hours).clamp()
+    }
+
     pub fn candle_limit(self) -> usize {
         match self.clamp().hours {
             0..=6 => 2_000,
@@ -69,6 +73,26 @@ pub fn clamp_candles(requested: Option<usize>, lookback: Lookback) -> usize {
     requested
         .unwrap_or_else(|| lookback.candle_limit())
         .clamp(MIN_CANDLES, MAX_CANDLES)
+}
+
+pub fn candle_limit_for(lookback: Lookback, bar_secs: u32) -> usize {
+    let bar_secs = bar_secs.max(1) as usize;
+    let needed = (lookback.clamp().hours as usize)
+        .saturating_mul(3_600)
+        .saturating_div(bar_secs)
+        .saturating_add(32);
+    lookback.candle_limit().max(needed).clamp(MIN_CANDLES, MAX_CANDLES)
+}
+
+/// Prefer `lookback_hours` when present, otherwise parse `range`.
+/// Invalid or missing values fall back to the 1-day serve default.
+pub fn resolve_lookback(range: Option<&str>, lookback_hours: Option<u32>) -> Lookback {
+    if let Some(hours) = lookback_hours {
+        return Lookback::from_hours(hours);
+    }
+    range
+        .and_then(Lookback::parse)
+        .unwrap_or_else(Lookback::default_serve)
 }
 
 /// Snap `end` out of the CME Globex weekend closure (Friday 17:00 – Sunday 18:00 New York).
@@ -163,5 +187,24 @@ mod tests {
         assert_eq!(Lookback::parse("7D").unwrap().hours, 168);
         assert_eq!(Lookback::parse("30d").unwrap().hours, 168);
         assert_eq!(Lookback::days(7).candle_limit(), MAX_CANDLES);
+    }
+
+    #[test]
+    fn parse_custom_lookback_and_clamp_bounds() {
+        assert_eq!(Lookback::parse("12h").unwrap().hours, 12);
+        assert_eq!(Lookback::parse("36h").unwrap().hours, 36);
+        assert_eq!(Lookback::parse("2d").unwrap().hours, 48);
+        assert_eq!(Lookback::parse("5d").unwrap().hours, 120);
+        assert_eq!(Lookback::from_hours(12).hours, 12);
+        assert_eq!(Lookback::from_hours(0).hours, 1);
+        assert_eq!(Lookback::from_hours(400).hours, 168);
+        assert!(Lookback::parse("").is_none());
+        assert!(Lookback::parse("custom").is_none());
+        assert!(Lookback::parse("nope").is_none());
+        assert_eq!(Lookback::parse("200h").unwrap().hours, 168);
+        assert_eq!(resolve_lookback(Some("12h"), None).hours, 12);
+        assert_eq!(resolve_lookback(None, Some(36)).hours, 36);
+        assert_eq!(resolve_lookback(Some("2d"), Some(12)).hours, 12);
+        assert_eq!(resolve_lookback(Some("bogus"), None).hours, 24);
     }
 }
