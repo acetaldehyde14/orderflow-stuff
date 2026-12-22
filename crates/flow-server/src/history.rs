@@ -38,7 +38,8 @@ impl Lookback {
 
     pub fn candle_limit(self) -> usize {
         match self.clamp().hours {
-            0..=6 => 2_000,
+            0..=1 => 400,
+            2..=6 => 2_000,
             7..=24 => 8_000,
             25..=72 => 24_000,
             _ => MAX_CANDLES,
@@ -182,8 +183,11 @@ mod tests {
 
     #[test]
     fn parse_range_labels() {
+        assert_eq!(Lookback::parse("1h").unwrap().hours, 1);
         assert_eq!(Lookback::parse("6h").unwrap().hours, 6);
         assert_eq!(Lookback::parse("1d").unwrap().hours, 24);
+        assert_eq!(Lookback::hours(1).candle_limit(), 400);
+        assert_eq!(Lookback::hours(1).label(), "1h");
         assert_eq!(Lookback::parse("7D").unwrap().hours, 168);
         assert_eq!(Lookback::parse("30d").unwrap().hours, 168);
         assert_eq!(Lookback::days(7).candle_limit(), MAX_CANDLES);

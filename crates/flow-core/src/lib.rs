@@ -12,6 +12,7 @@ pub mod options_flow;
 pub mod profile;
 pub mod roots;
 pub mod sample;
+pub mod session;
 pub mod sweeps;
 pub mod tpo;
 pub mod types;

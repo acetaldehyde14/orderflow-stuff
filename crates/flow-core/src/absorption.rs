@@ -27,6 +27,31 @@ impl Default for AbsorptionConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsorptionMode {
+    BookReload,
+    TbboRejection,
+}
+
+impl AbsorptionMode {
+    pub fn from_book(has_depth: bool) -> Self {
+        if has_depth {
+            Self::BookReload
+        } else {
+            Self::TbboRejection
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsorbedSide {
+    Buyer,
+    Seller,
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbsorptionEvent {
     pub ts_event: u64,
@@ -38,7 +63,7 @@ pub struct AbsorptionEvent {
     pub displayed_after: u32,
     pub reloaded: bool,
     pub iceberg: bool,
-    pub mode: String,
+    pub mode: AbsorptionMode,
     pub held: bool,
     #[serde(default)]
     pub from_sweep: bool,
@@ -58,8 +83,8 @@ pub struct SweepAbsorptionEvent {
     pub absorbed_contracts: u32,
     pub aggressor: Side,
     /// `buyer` when resting bids absorbed a sell sweep; `seller` when resting asks absorbed a buy sweep.
-    pub absorbed_side: String,
-    pub mode: String,
+    pub absorbed_side: AbsorbedSide,
+    pub mode: AbsorptionMode,
     pub reloaded: bool,
     pub iceberg: bool,
     pub zone_start_ns: u64,
@@ -275,9 +300,9 @@ impl AbsorptionDetector {
             return;
         }
         let absorbed_side = match sweep.direction {
-            Side::Buy => "seller",
-            Side::Sell => "buyer",
-            Side::None => "none",
+            Side::Buy => AbsorbedSide::Seller,
+            Side::Sell => AbsorbedSide::Buyer,
+            Side::None => AbsorbedSide::None,
         };
         let event = SweepAbsorptionEvent {
             ts_event: trade.ts_event,
@@ -290,12 +315,8 @@ impl AbsorptionDetector {
             swept_size: sweep.total_size,
             absorbed_contracts: sweep.total_size,
             aggressor: sweep.direction,
-            absorbed_side: absorbed_side.into(),
-            mode: if book_mode {
-                "book_reload".into()
-            } else {
-                "tbbo_rejection".into()
-            },
+            absorbed_side,
+            mode: AbsorptionMode::from_book(book_mode),
             reloaded,
             iceberg,
             zone_start_ns: sweep.ts_event,
@@ -374,11 +395,7 @@ impl AbsorptionDetector {
             displayed_after: after,
             reloaded,
             iceberg,
-            mode: if book_mode {
-                "book_reload".into()
-            } else {
-                "tbbo_rejection".into()
-            },
+            mode: AbsorptionMode::from_book(book_mode),
             held,
             from_sweep: cluster.from_sweep,
         };
@@ -424,7 +441,7 @@ mod tests {
         let t2 = trade(2_000, 100.25, 2, Side::Sell);
         d.evaluate(&t2, &book);
         assert_eq!(d.events.len(), 1);
-        assert_eq!(d.events[0].mode, "tbbo_rejection");
+        assert_eq!(d.events[0].mode, AbsorptionMode::TbboRejection);
         assert_eq!(d.events[0].aggressive_volume, 30);
     }
 
@@ -443,7 +460,7 @@ mod tests {
         assert_eq!(d.events.len(), 1);
         assert!(d.events[0].reloaded);
         assert!(d.events[0].iceberg);
-        assert_eq!(d.events[0].mode, "book_reload");
+        assert_eq!(d.events[0].mode, AbsorptionMode::BookReload);
         let _ = BookLevel {
             price: 0,
             size: 0,
@@ -473,7 +490,7 @@ mod tests {
         d.evaluate(&reject, &book);
         assert_eq!(d.sweep_absorptions.len(), 1);
         let ev = &d.sweep_absorptions[0];
-        assert_eq!(ev.absorbed_side, "seller");
+        assert_eq!(ev.absorbed_side, AbsorbedSide::Seller);
         assert_eq!(ev.levels_swept, 4);
         assert_eq!(ev.absorbed_contracts, 30);
         assert!((ev.price - 100.75).abs() < 1e-9);

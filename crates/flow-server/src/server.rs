@@ -29,6 +29,7 @@ use crate::history::{
 use crate::live_delta::{
     init_cursor, maybe_live_delta, snapshot_message, EnvelopeMeta, LiveCursor,
 };
+use crate::live_merge::{merge_live_buffer, TradeDeduper};
 use crate::ingest::{
     api_key_present, fetch_historical_bundle, history_chunk_count, is_mbp10_unauthorized,
     live_depth_from_env, live_depth_schema, live_reconnect_backoff, live_schemas, load_dbn_files,
@@ -37,6 +38,7 @@ use crate::ingest::{
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
 
 const RANGE_LRU_CAP: usize = 2;
+const LIVE_LRU_CAP: usize = 1;
 const DEFAULT_SYMBOL: &str = "NQ";
 
 #[derive(Clone)]
@@ -67,6 +69,11 @@ struct LoadedRange {
 struct Runtime {
     ranges: RangeLru<LoadedRange>,
     engine: Arc<AnalyticsEngine>,
+    live_engine: Arc<AnalyticsEngine>,
+    live_buffer: Vec<MarketEvent>,
+    backfilling: bool,
+    history_end_ns: u64,
+    trade_deduper: TradeDeduper,
     mode: String,
     source: String,
     live_seq: u64,
@@ -192,6 +199,11 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
     Runtime {
         ranges: RangeLru::new(RANGE_LRU_CAP),
         engine: Arc::new(AnalyticsEngine::new(EngineConfig::default())),
+        live_engine: Arc::new(AnalyticsEngine::new(EngineConfig::default())),
+        live_buffer: Vec::new(),
+        backfilling: true,
+        history_end_ns: 0,
+        trade_deduper: TradeDeduper::default(),
         mode: "live".into(),
         source: "loading".into(),
         live_seq: 1,
@@ -217,6 +229,17 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
 fn spawn_bootstrap(state: AppState, opts: ServeOptions) {
     tokio::spawn(async move {
         maybe_simulate_delay().await;
+        {
+            let tape = load_sample();
+            let mut rt = state.inner.write().await;
+            let engine = live_engine_mut(&mut rt);
+            for event in &tape.events {
+                if matches!(event, MarketEvent::Definition(_)) {
+                    engine.on_event(event);
+                }
+            }
+            rt.engine = Arc::clone(&rt.live_engine);
+        }
         if let Err(err) = ensure_range(&state, DEFAULT_SYMBOL, opts.lookback, false, None, true).await {
             tracing::warn!("background bootstrap failed: {err:#}");
         }
@@ -473,13 +496,18 @@ fn spawn_live_loop(state: AppState) {
                 databento = None;
                 {
                     let mut rt = state.inner.write().await;
+                    if rt.backfilling || rt.engine.roots().is_empty() {
+                        drop(rt);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                     rt.live_seq += 1;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
                         .unwrap_or(rt.engine.last_ts() + 350_000_000);
                     let batch = simulated_live_batch(rt.live_seq, now, rt.es_px, rt.nq_px);
-                    Arc::make_mut(&mut rt.engine).on_events(&batch);
+                    apply_live_batch(&mut rt, &batch);
                     refresh_prices(&mut rt);
                     rt.last_live_recv = Some(Instant::now());
                     rt.live_feed = "simulated".into();
@@ -497,9 +525,39 @@ fn spawn_live_loop(state: AppState) {
 
 async fn apply_events(state: &AppState, events: &[MarketEvent]) {
     let mut rt = state.inner.write().await;
-    Arc::make_mut(&mut rt.engine).on_events(events);
+    apply_live_batch(&mut rt, events);
     refresh_prices(&mut rt);
     rt.last_live_recv = Some(Instant::now());
+}
+
+fn live_engine_mut(rt: &mut Runtime) -> &mut AnalyticsEngine {
+    if Arc::get_mut(&mut rt.live_engine).is_none() {
+        rt.live_engine = Arc::new((*rt.live_engine).clone());
+    }
+    Arc::get_mut(&mut rt.live_engine).expect("live engine is uniquely owned")
+}
+
+fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
+    let mut accepted = Vec::with_capacity(events.len());
+    for event in events {
+        if rt.trade_deduper.accept(event) {
+            accepted.push(event.clone());
+        }
+    }
+    if accepted.is_empty() {
+        return;
+    }
+    if rt.backfilling {
+        rt.live_buffer.extend(accepted.iter().cloned());
+        if rt.live_buffer.len() > 250_000 {
+            let drop = rt.live_buffer.len() - 250_000;
+            rt.live_buffer.drain(0..drop);
+        }
+    }
+    live_engine_mut(rt).on_events(&accepted);
+    if rt.mode == "live" {
+        rt.engine = Arc::clone(&rt.live_engine);
+    }
 }
 
 fn refresh_prices(rt: &mut Runtime) {
@@ -735,11 +793,12 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
     } else {
         "historical"
     };
-    if mode == "historical" {
+        if mode == "historical" {
         let lookback = { state.inner.read().await.lookback };
         let symbol = body.symbol.clone().unwrap_or_else(|| DEFAULT_SYMBOL.into());
         let _ = ensure_range(&state, &symbol, lookback, false, None, true).await;
         let mut rt = state.inner.write().await;
+        rt.ranges.set_capacity(RANGE_LRU_CAP);
         if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
             if let Some(loaded) = rt.ranges.get_cloned(hours) {
                 rt.engine = loaded.engine;
@@ -753,6 +812,8 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
         let mut rt = state.inner.write().await;
         rt.mode = mode.to_string();
         if mode == "live" {
+            rt.engine = Arc::clone(&rt.live_engine);
+            rt.ranges.set_capacity(LIVE_LRU_CAP);
             if wants_databento_live(&rt) {
                 rt.source = "databento".into();
                 rt.live_feed = "connecting".into();
@@ -857,7 +918,7 @@ fn snapshot_response(rt: &mut Runtime, symbol: &str, candles: usize) -> axum::re
             "live_error": rt.live_error,
             "last_live_age_ms": live_age_ms(rt),
             "visible_bars": DEFAULT_VISIBLE_BARS,
-            "schema_version": 2,
+            "schema_version": flow_core::FOOTPRINT_SCHEMA_VERSION,
             "snapshot": serde_json::Value::Null,
         }))
         .into_response(),
@@ -924,11 +985,17 @@ async fn ensure_range(
             if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
                 if let Some(loaded) = rt.ranges.get_cloned(hours) {
                     if loaded.bar_secs == native_bar_secs(rt.bar_secs) {
+                        rt.lookback = lookback;
+                        rt.loaded_lookback = Lookback::hours(hours);
+                        if rt.mode == "live" {
+                            // Never replace the live engine with a stale history LRU entry.
+                            rt.engine = Arc::clone(&rt.live_engine);
+                            rt.loading = rt.backfilling;
+                            return Ok(());
+                        }
                         rt.engine = loaded.engine;
                         rt.source = loaded.source.clone();
                         rt.note = loaded.note;
-                        rt.loaded_lookback = Lookback::hours(hours);
-                        rt.lookback = lookback;
                         rt.loading = false;
                         rt.progress = LoadProgress {
                             cache_hit: loaded.cache_hit,
@@ -939,6 +1006,9 @@ async fn ensure_range(
                     }
                 }
             }
+        }
+        if rt.mode == "live" {
+            rt.backfilling = true;
         }
         rt.lookback = lookback;
     }
@@ -1171,11 +1241,14 @@ async fn load_databento_streaming(
                         .publish(&symbol_owned, &lookback.label(), progress.clone())
                         .await;
                     let mut rt = state_progress.inner.write().await;
-                    rt.engine = Arc::new(engine.clone());
                     rt.loading = true;
+                    rt.backfilling = true;
                     rt.source = "loading".into();
                     rt.progress = progress;
                     rt.note = format_progress_note(&rt.progress);
+                    if rt.mode == "live" {
+                        rt.engine = Arc::clone(&rt.live_engine);
+                    }
                     refresh_prices(&mut rt);
                 });
             });
@@ -1262,18 +1335,31 @@ async fn finish_loaded(
     replay: ReplayKind,
 ) -> Result<()> {
     let mut rt = state.inner.write().await;
-    let shared = Arc::new(engine);
+    let history_end = engine.last_ts();
+    let history_arc = Arc::new(engine.clone());
     rt.ranges.insert(
         lookback.hours,
         LoadedRange {
-            engine: shared.clone(),
+            engine: history_arc,
             source: source.to_string(),
             note: note.clone(),
             cache_hit,
-            bar_secs: clamp_bar_secs(shared.config().bar_secs),
+            bar_secs: clamp_bar_secs(engine.config().bar_secs),
         },
     );
-    rt.engine = shared;
+    if rt.mode == "live" {
+        rt.ranges.set_capacity(LIVE_LRU_CAP);
+        let mut merged = engine;
+        let buffered = std::mem::take(&mut rt.live_buffer);
+        merge_live_buffer(&mut merged, buffered, history_end);
+        rt.live_engine = Arc::new(merged);
+        rt.engine = Arc::clone(&rt.live_engine);
+        rt.history_end_ns = history_end;
+        rt.backfilling = false;
+    } else {
+        rt.engine = Arc::new(engine);
+        rt.backfilling = false;
+    }
     rt.lookback = lookback;
     rt.loaded_lookback = lookback;
     rt.loading = false;
@@ -1347,7 +1433,13 @@ async fn client_ws(socket: WebSocket, state: AppState) {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Ok(text) = current_payload(&state, &symbol).await {
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     Err(_) => break,
                 }
             }

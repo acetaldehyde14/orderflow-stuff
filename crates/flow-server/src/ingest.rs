@@ -3,7 +3,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use databento::dbn::decode::{DecodeRecordRef, DynDecoder};
+use databento::dbn::decode::{DbnMetadata, DecodeRecordRef, DynDecoder};
+use databento::dbn::Record;
 use databento::dbn::{
     compat::{ErrorMsgV1, SystemMsgV1},
     ErrorMsg, ErrorRec, RecordRef, SType, Schema, SystemMsg, SystemRec, VersionUpgradePolicy,
@@ -33,7 +34,7 @@ struct CachedDatasetRange {
 
 static DATASET_RANGE_CACHE: Mutex<Option<CachedDatasetRange>> = Mutex::new(None);
 
-use crate::dbn_map::map_record;
+use crate::dbn_map::map_record_with_schema;
 
 pub fn api_key_present() -> bool {
     std::env::var("DATABENTO_API_KEY")
@@ -60,9 +61,10 @@ pub fn load_dbn_files(paths: &[PathBuf]) -> Result<Vec<MarketEvent>> {
 fn read_dbn(path: &Path) -> Result<Vec<MarketEvent>> {
     let mut decoder = DynDecoder::from_file(path, VersionUpgradePolicy::default())
         .with_context(|| format!("opening DBN file {}", path.display()))?;
+    let schema = decoder.metadata().schema;
     let mut events = Vec::new();
     while let Some(rec) = decoder.decode_record_ref()? {
-        if let Some(event) = map_record(rec) {
+        if let Some(event) = map_record_with_schema(rec, schema) {
             events.push(event);
         }
     }
@@ -91,7 +93,7 @@ async fn fetch_historical_with_client(
         .await?;
     let mut events = Vec::new();
     while let Some(rec) = decoder.decode_record_ref().await? {
-        if let Some(event) = map_record(rec) {
+        if let Some(event) = map_record_with_schema(rec, Some(schema)) {
             events.push(event);
         }
     }
@@ -135,18 +137,49 @@ pub async fn fetch_historical(
 /// A historical window that starts later in the day misses those records, and
 /// trades for unknown instruments are dropped.
 fn day_chunks(start: OffsetDateTime, end: OffsetDateTime) -> Vec<(OffsetDateTime, OffsetDateTime)> {
+    aligned_chunks(start, end, false)
+}
+
+fn hour_chunks(start: OffsetDateTime, end: OffsetDateTime) -> Vec<(OffsetDateTime, OffsetDateTime)> {
+    aligned_chunks(start, end, true)
+}
+
+fn aligned_chunks(
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    hourly: bool,
+) -> Vec<(OffsetDateTime, OffsetDateTime)> {
     let mut chunks = Vec::new();
-    let mut cursor = start;
-    while cursor < end {
-        let next_midnight = (cursor.date().next_day().unwrap_or(cursor.date()))
+    let mut cursor = if hourly {
+        OffsetDateTime::from_unix_timestamp(crate::cache::align_hour_secs(start.unix_timestamp()))
+            .unwrap_or(start)
+    } else {
+        start
+            .date()
             .midnight()
-            .assume_utc();
-        let chunk_end = next_midnight.min(end);
+            .assume_utc()
+    };
+    if cursor > start && !hourly {
+        cursor = start;
+    }
+    if hourly && cursor > start {
+        cursor = start;
+    }
+    while cursor < end {
+        let next = if hourly {
+            let hour = crate::cache::align_hour_secs(cursor.unix_timestamp()) + 3_600;
+            OffsetDateTime::from_unix_timestamp(hour).unwrap_or(end)
+        } else {
+            (cursor.date().next_day().unwrap_or(cursor.date()))
+                .midnight()
+                .assume_utc()
+        };
+        let chunk_end = next.min(end);
         if chunk_end > cursor {
             chunks.push((cursor, chunk_end));
         }
         cursor = chunk_end;
-        if chunks.len() > 16 {
+        if chunks.len() > 200 {
             break;
         }
     }
@@ -368,7 +401,13 @@ pub async fn fetch_historical_bundle(
 }
 
 pub fn history_chunk_count(start: OffsetDateTime, end: OffsetDateTime) -> u32 {
-    (day_chunks(start, end).len() as u32).saturating_add(1)
+    let hourly = (end - start).whole_hours() <= 2;
+    let chunks = if hourly {
+        hour_chunks(start, end)
+    } else {
+        day_chunks(start, end)
+    };
+    (chunks.len() as u32).saturating_add(1)
 }
 
 /// Stream Databento history one definition snapshot plus day-sized chunks.
@@ -389,16 +428,23 @@ where
     let fut_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.FUT")).collect();
     let opt_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.OPT")).collect();
     let def_start = definition_fetch_start(start);
-    let days = day_chunks(start, end);
+    let hourly = (end - start).whole_hours() <= 2;
+    let mut days = if hourly {
+        hour_chunks(start, end)
+    } else {
+        day_chunks(start, end)
+    };
+    days.reverse();
     let total = days.len() as u32 + 1;
     let mut cache_hit = cache.map(|c| c.enabled()).unwrap_or(false);
+    let roots_owned: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
 
-    let def_key = crate::cache::chunk_key(
+    let def_key = crate::cache::aligned_chunk_key(
         dataset,
         "definition",
-        &roots.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
-        &def_start.to_string(),
-        &end.to_string(),
+        &roots_owned,
+        def_start.unix_timestamp(),
+        false,
     );
     let mut defs = if let Some(cache) = cache {
         cache.read_chunk(&def_key, true)?.unwrap_or_default()
@@ -422,19 +468,22 @@ where
     });
     on_chunk(defs, 1, total)?;
 
+    let mut fetched: Vec<(OffsetDateTime, Vec<MarketEvent>)> = Vec::new();
     for (i, (chunk_start, chunk_end)) in days.into_iter().enumerate() {
         tracing::info!("fetching GLBX history {chunk_start} .. {chunk_end}");
-        let key = crate::cache::chunk_key(
+        let key = crate::cache::aligned_chunk_key(
             dataset,
-            "day",
-            &roots.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
-            &chunk_start.to_string(),
-            &chunk_end.to_string(),
+            if hourly { "hour" } else { "day" },
+            &roots_owned,
+            chunk_start.unix_timestamp(),
+            hourly,
         );
-        let complete = crate::cache::chunk_is_complete_day(
-            chunk_end.unix_timestamp(),
-            OffsetDateTime::now_utc().unix_timestamp(),
-        );
+        let now_secs = OffsetDateTime::now_utc().unix_timestamp();
+        let complete = if hourly {
+            crate::cache::chunk_is_complete_hour(chunk_end.unix_timestamp(), now_secs)
+        } else {
+            crate::cache::chunk_is_complete_day(chunk_end.unix_timestamp(), now_secs)
+        };
         let mut chunk = if let Some(cache) = cache {
             cache.read_chunk(&key, false)?.unwrap_or_default()
         } else {
@@ -458,6 +507,11 @@ where
             }
         }
         chunk.sort_by_key(|e| e.ts_event());
+        fetched.push((chunk_start, chunk));
+        let _ = i;
+    }
+    fetched.sort_by_key(|(start, _)| *start);
+    for (i, (_, chunk)) in fetched.into_iter().enumerate() {
         on_chunk(chunk, i as u32 + 2, total)?;
     }
     Ok(cache_hit)
@@ -528,7 +582,16 @@ pub fn classify_live_record(rec: RecordRef<'_>) -> LiveRecordAction {
     if let Some((heartbeat, message)) = databento_system_text(rec) {
         return LiveRecordAction::System { heartbeat, message };
     }
-    if let Some(event) = map_record(rec) {
+    // Live TBBO historically shares rtype 1 with MBP-1. Treat L1 records as
+    // TBBO so trades still emit; MBP-10 trades are dropped in `map_mbp10`.
+    // Duplicate L1 prints from a simultaneous mbp-1 subscription are removed
+    // later by sequence / (ts, price, size).
+    let schema = rec.rtype().ok().and_then(|rtype| match rtype {
+        databento::dbn::RType::Mbp10 => Some(Schema::Mbp10),
+        databento::dbn::RType::Tbbo | databento::dbn::RType::Mbp1 => Some(Schema::Tbbo),
+        other => databento::dbn::RType::try_into_schema(other as u16),
+    });
+    if let Some(event) = map_record_with_schema(rec, schema) {
         return LiveRecordAction::Event(event);
     }
     LiveRecordAction::Skip
@@ -607,8 +670,8 @@ pub fn simulated_live_batch(seq: u64, ts_event: u64, es_px: f64, nq_px: f64) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        available_end_for_schemas, clamp_history_window, definition_fetch_start, parse_available_end,
-        retry_end_after_available,
+        available_end_for_schemas, clamp_history_window, definition_fetch_start, history_chunk_count,
+        parse_available_end, retry_end_after_available,
     };
     use databento::dbn::Schema;
     use databento::historical::metadata::DatasetRange;
@@ -814,6 +877,12 @@ mod tests {
         );
         assert!(HISTORY_SCHEMAS.contains(&Schema::Mbp10));
         assert!(!HISTORY_SCHEMAS.contains(&Schema::Mbp1));
+        let start = datetime!(2026-12-18 14:30:00 UTC);
+        let end = datetime!(2026-12-18 15:30:00 UTC);
+        assert!(history_chunk_count(start, end) >= 2);
+        let day_start = datetime!(2026-12-17 15:30:00 UTC);
+        let day_end = datetime!(2026-12-18 15:30:00 UTC);
+        assert!(history_chunk_count(day_start, day_end) >= 2);
     }
 
     #[test]
