@@ -1,7 +1,7 @@
 use std::ffi::c_char;
 
 use databento::dbn::{
-    InstrumentDefMsg, MboMsg, Mbp10Msg, Mbp1Msg, RecordRef, StatMsg, UNDEF_PRICE,
+    InstrumentDefMsg, MboMsg, Mbp10Msg, Mbp1Msg, RecordRef, Schema, StatMsg, UNDEF_PRICE,
 };
 use flow_core::types::{
     Action, BookLevel, BookUpdate, Instrument, InstrumentKind, MarketEvent, OpenInterest, Quote,
@@ -11,15 +11,22 @@ use flow_core::price_to_f64;
 
 const STAT_OPEN_INTEREST: u16 = 9;
 
+/// Trades come from TBBO (and the dedicated trades schema). Depth schemas
+/// contribute book/quote updates only so the same print is not counted twice.
+#[allow(dead_code)]
 pub fn map_record(rec: RecordRef<'_>) -> Option<MarketEvent> {
+    map_record_with_schema(rec, None)
+}
+
+pub fn map_record_with_schema(rec: RecordRef<'_>, schema: Option<Schema>) -> Option<MarketEvent> {
     if let Some(msg) = rec.get::<TradeMsgAlias>() {
         return Some(MarketEvent::Trade(trade_from_trade(msg)));
     }
     if let Some(msg) = rec.get::<Mbp1Msg>() {
-        return Some(map_mbp1(msg));
+        return Some(map_mbp1(msg, mbp1_emits_trade(schema, msg.hd.rtype)));
     }
     if let Some(msg) = rec.get::<Mbp10Msg>() {
-        return Some(map_mbp10(msg));
+        return map_mbp10(msg);
     }
     if let Some(msg) = rec.get::<MboMsg>() {
         return Some(map_mbo(msg));
@@ -52,7 +59,32 @@ fn trade_from_trade(msg: &TradeMsgAlias) -> Trade {
     }
 }
 
-fn map_mbp1(msg: &Mbp1Msg) -> MarketEvent {
+/// TBBO records historically shared rtype 1 with MBP-1. Prefer the request
+/// schema; fall back to rtype 197 (`Tbbo`) when the schema is unknown.
+pub fn mbp1_emits_trade(schema: Option<Schema>, rtype: u8) -> bool {
+    match schema {
+        Some(Schema::Tbbo) => true,
+        Some(Schema::Mbp1) => false,
+        Some(_) => false,
+        None => rtype == 197 || rtype == 1, // DBN TBBO historically used rtype 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tbbo_emits_trades_and_depth_schemas_do_not() {
+        assert!(mbp1_emits_trade(Some(Schema::Tbbo), 1));
+        assert!(!mbp1_emits_trade(Some(Schema::Mbp1), 1));
+        assert!(!mbp1_emits_trade(Some(Schema::Mbp10), 10));
+        assert!(mbp1_emits_trade(None, 197));
+        assert!(mbp1_emits_trade(None, 1));
+    }
+}
+
+fn map_mbp1(msg: &Mbp1Msg, emit_trade: bool) -> MarketEvent {
     let level = &msg.levels[0];
     let quote = Quote {
         bid_px: level.bid_px,
@@ -60,7 +92,7 @@ fn map_mbp1(msg: &Mbp1Msg) -> MarketEvent {
         bid_sz: level.bid_sz,
         ask_sz: level.ask_sz,
     };
-    if action_char(msg.action) == 'T' {
+    if emit_trade && action_char(msg.action) == 'T' {
         MarketEvent::Trade(Trade {
             ts_event: msg.hd.ts_event,
             ts_recv: msg.ts_recv,
@@ -84,25 +116,11 @@ fn map_mbp1(msg: &Mbp1Msg) -> MarketEvent {
     }
 }
 
-fn map_mbp10(msg: &Mbp10Msg) -> MarketEvent {
-    let top = &msg.levels[0];
+fn map_mbp10(msg: &Mbp10Msg) -> Option<MarketEvent> {
     if action_char(msg.action) == 'T' {
-        return MarketEvent::Trade(Trade {
-            ts_event: msg.hd.ts_event,
-            ts_recv: msg.ts_recv,
-            instrument_id: msg.hd.instrument_id,
-            price: msg.price,
-            size: msg.size,
-            side: map_side(msg.side),
-            flags: msg.flags.raw(),
-            sequence: msg.sequence,
-            bid_px: Some(top.bid_px),
-            ask_px: Some(top.ask_px),
-            bid_sz: Some(top.bid_sz),
-            ask_sz: Some(top.ask_sz),
-        });
+        return None;
     }
-    MarketEvent::Book(BookUpdate {
+    Some(MarketEvent::Book(BookUpdate {
         ts_event: msg.hd.ts_event,
         ts_recv: msg.ts_recv,
         instrument_id: msg.hd.instrument_id,
@@ -132,7 +150,7 @@ fn map_mbp10(msg: &Mbp10Msg) -> MarketEvent {
                 count: l.ask_ct,
             })
             .collect(),
-    })
+    }))
 }
 
 fn map_mbo(msg: &MboMsg) -> MarketEvent {

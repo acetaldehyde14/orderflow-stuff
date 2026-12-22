@@ -34,18 +34,28 @@ function imprintTickSize(snap) {
 
 function footprintLevels(candle) {
   const fp = candle?.footprint || {};
-  if (Array.isArray(fp.levels) && fp.levels.length) return fp.levels;
-  return (fp.rows || []).map((row) => {
-    const price = Array.isArray(row) ? row[0] : row.price;
-    const bid = Array.isArray(row) ? row[1] : row.bid_volume;
-    const ask = Array.isArray(row) ? row[2] : row.ask_volume;
+  const rows = (Array.isArray(fp.rows) && fp.rows.length)
+    ? fp.rows.map((row) => [
+        Array.isArray(row) ? row[0] : row.price,
+        Array.isArray(row) ? row[1] : row.bid_volume,
+        Array.isArray(row) ? row[2] : row.ask_volume,
+      ])
+    : (fp.levels || []).map((lvl) => [lvl.price, lvl.bid_volume || 0, lvl.ask_volume || 0]);
+  const tick = fp.tick_size || 0.25;
+  const byTick = new Map(rows.map((row) => [Math.round(row[0] / tick), row]));
+  return rows.map((row) => {
+    const t = Math.round(row[0] / tick);
+    const below = byTick.get(t - 1);
+    const above = byTick.get(t + 1);
+    const bid = row[1] || 0;
+    const ask = row[2] || 0;
     return {
-      price,
-      bid_volume: bid || 0,
-      ask_volume: ask || 0,
-      delta: (ask || 0) - (bid || 0),
-      buy_imbalance: false,
-      sell_imbalance: false,
+      price: row[0],
+      bid_volume: bid,
+      ask_volume: ask,
+      delta: ask - bid,
+      buy_imbalance: ask >= 6 && below && (below[1] || 0) > 0 && ask >= 3 * below[1],
+      sell_imbalance: bid >= 6 && above && (above[2] || 0) > 0 && bid >= 3 * above[2],
       high_volume_node: false,
     };
   });

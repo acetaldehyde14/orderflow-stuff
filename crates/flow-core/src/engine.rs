@@ -57,8 +57,8 @@ impl Default for EngineConfig {
             options_flow: OptionsFlowConfig::default(),
             dealer_convention: DealerConvention::CallsPositivePutsNegative,
             pricing_model: PricingModel::Black76,
-            event_capacity: 20_000,
-            options_tape_capacity: 50_000,
+            event_capacity: 5_000,
+            options_tape_capacity: 10_000,
             bar_secs: crate::candles::DEFAULT_BAR_SECS,
         }
     }
@@ -76,7 +76,7 @@ pub struct SymbolInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// Footprint/cache schema. Version 2 adds compact rows plus min/max delta.
+    /// Footprint/cache schema. Version 3 serializes compact rows without verbose levels.
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub symbol: String,
@@ -94,6 +94,16 @@ pub struct Snapshot {
     pub options_flow: Vec<OptionsPrint>,
     pub gex: GexProfile,
     pub symbols: Vec<SymbolInfo>,
+    #[serde(default)]
+    pub session: crate::session::SessionMap,
+    #[serde(default)]
+    pub hvn: Vec<crate::session::VolumeNode>,
+    #[serde(default)]
+    pub lvn: Vec<crate::session::VolumeNode>,
+    #[serde(default)]
+    pub old_hvn: Vec<crate::session::VolumeNode>,
+    #[serde(default)]
+    pub confluence: Vec<crate::session::ConfluenceHit>,
 }
 
 /// Cheap live-update view: tail candles and recent events, with optional heavy sections.
@@ -344,6 +354,35 @@ impl AnalyticsEngine {
         let mut gex_engine = self.gex.clone();
         let gex = gex_engine.profile_for(Some(root), spot, self.last_ts.max(1));
         let fut = self.futures.get(&fut_id)?;
+        let volume_profile = fut.volume.snapshot();
+        let session = crate::session::build_session_map(&candles, fut.last_ts);
+        let (hvn, lvn) = crate::session::volume_nodes(&volume_profile);
+        let prior = crate::session::prior_day_profile(
+            &candles,
+            fut.def.tick_size,
+            &session.prior_date,
+        );
+        let (old_hvn, _) = crate::session::volume_nodes(&prior);
+        let mut prints: Vec<(u64, f64, &str)> = fut
+            .big_trades
+            .events
+            .iter()
+            .map(|e| (e.ts_event, e.price, "big_trade"))
+            .collect();
+        prints.extend(
+            fut.absorption
+                .events
+                .iter()
+                .map(|e| (e.ts_event, e.price, "absorption")),
+        );
+        prints.extend(
+            fut.absorption
+                .sweep_absorptions
+                .iter()
+                .map(|e| (e.ts_event, e.price, "absorption")),
+        );
+        let confluence =
+            crate::session::confluence_hits(&prints, &session, &hvn, &gex, fut.def.tick_size);
         Some(Snapshot {
             schema_version: FOOTPRINT_SCHEMA_VERSION,
             symbol: fut.def.symbol.clone(),
@@ -352,7 +391,7 @@ impl AnalyticsEngine {
             last_ts: fut.last_ts,
             cvd: fut.candles.cvd(),
             candles,
-            volume_profile: fut.volume.snapshot(),
+            volume_profile,
             tpo: fut.tpo.snapshot(),
             sweeps: fut.sweeps.events.clone(),
             absorptions: fut.absorption.events.clone(),
@@ -367,6 +406,11 @@ impl AnalyticsEngine {
                 .collect(),
             gex,
             symbols,
+            session,
+            hvn,
+            lvn,
+            old_hvn,
+            confluence,
         })
     }
 

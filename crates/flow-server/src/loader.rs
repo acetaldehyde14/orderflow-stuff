@@ -155,6 +155,20 @@ impl<T> RangeLru<T> {
         self.get(key).cloned()
     }
 
+    pub fn set_capacity(&mut self, capacity: usize) -> Vec<u32> {
+        self.capacity = capacity.max(1);
+        let mut evicted = Vec::new();
+        while self.items.len() > self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.items.remove(&old);
+                evicted.push(old);
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
     pub fn insert(&mut self, key: u32, value: T) -> Vec<u32> {
         if self.items.contains_key(&key) {
             self.items.insert(key, value);

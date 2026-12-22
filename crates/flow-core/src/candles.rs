@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::footprint::{FootprintBar, FootprintConfig};
@@ -36,7 +38,7 @@ pub struct CandleBuilder {
     tick_size: f64,
     footprint_cfg: FootprintConfig,
     current: Option<WorkingCandle>,
-    finished: Vec<Candle>,
+    finished: VecDeque<Candle>,
     cvd: i64,
     max_bars: usize,
     bar_ns: u64,
@@ -74,7 +76,7 @@ impl CandleBuilder {
             tick_size,
             footprint_cfg,
             current: None,
-            finished: Vec::new(),
+            finished: VecDeque::new(),
             cvd: 0,
             max_bars,
             bar_ns: bar_ns.max(1),
@@ -95,6 +97,14 @@ impl CandleBuilder {
         if let Some(cur) = &self.current {
             if start > cur.start_ns {
                 self.close_current();
+            } else if start < cur.start_ns {
+                self.apply_late_trade(start, trade, side);
+                return;
+            }
+        } else if let Some(last) = self.finished.back() {
+            if start < last.start_ns {
+                self.apply_late_trade(start, trade, side);
+                return;
             }
         }
         if self.current.is_none() {
@@ -166,10 +176,9 @@ impl CandleBuilder {
                 max_delta: cur.max_delta,
                 footprint,
             };
-            self.finished.push(candle);
-            if self.finished.len() > self.max_bars {
-                let drop = self.finished.len() - self.max_bars;
-                self.finished.drain(0..drop);
+            self.finished.push_back(candle);
+            while self.finished.len() > self.max_bars {
+                self.finished.pop_front();
             }
         }
     }
@@ -228,7 +237,56 @@ impl CandleBuilder {
         self.current
             .as_ref()
             .map(|c| c.close)
-            .or_else(|| self.finished.last().map(|c| c.close))
+            .or_else(|| self.finished.back().map(|c| c.close))
+    }
+
+    fn apply_late_trade(&mut self, start: u64, trade: &Trade, side: Side) {
+        // Late / out-of-order print: keep it on the matching finished bar when
+        // that bar is still the latest closed bucket; otherwise ignore so the
+        // active live candle is not rewritten backward.
+        let Some(last) = self.finished.back_mut() else {
+            return;
+        };
+        if last.start_ns != start {
+            return;
+        }
+        Self::apply_trade_to_finished(last, trade, side, self.tick_size);
+        match side {
+            Side::Buy => {
+                self.cvd += trade.size as i64;
+                last.cvd += trade.size as i64;
+            }
+            Side::Sell => {
+                self.cvd -= trade.size as i64;
+                last.cvd -= trade.size as i64;
+            }
+            Side::None => {}
+        }
+    }
+
+    fn apply_trade_to_finished(candle: &mut Candle, trade: &Trade, side: Side, tick_size: f64) {
+        let px = trade.price_f64();
+        let size = trade.size as u64;
+        candle.high = candle.high.max(px);
+        candle.low = candle.low.min(px);
+        candle.close = px;
+        candle.volume += size;
+        candle.trade_count += 1;
+        match side {
+            Side::Buy => {
+                candle.buy_volume += size;
+                candle.delta += size as i64;
+            }
+            Side::Sell => {
+                candle.sell_volume += size;
+                candle.delta -= size as i64;
+            }
+            Side::None => {}
+        }
+        candle.min_delta = candle.min_delta.min(candle.delta);
+        candle.max_delta = candle.max_delta.max(candle.delta);
+        candle.footprint.add(tick_index(trade.price, tick_size), side, trade.size);
+        candle.footprint.finalize();
     }
 }
 
@@ -461,5 +519,23 @@ mod tests {
         assert_eq!(restored.footprint.levels().len(), 2);
         assert!(json.contains("\"rows\""));
         assert!(json.contains("\"min_delta\""));
+        assert!(!json.contains("\"levels\""));
+    }
+
+    #[test]
+    fn late_trade_updates_matching_closed_bar_and_ignores_older_bucket() {
+        let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 100);
+        let t0 = 1_700_000_000_000_000_000 / CANDLE_NS * CANDLE_NS;
+        b.on_trade(&trade(t0, 100.00, 2, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 + CANDLE_NS, 100.50, 3, Side::Sell), Side::Sell);
+        b.on_trade(&trade(t0 + 1_000_000_000, 100.25, 4, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 - CANDLE_NS, 99.00, 50, Side::Buy), Side::Buy);
+        let bars = b.candles();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].volume, 6);
+        assert_eq!(bars[0].high, 100.25);
+        assert_eq!(bars[1].volume, 3);
+        assert_eq!(bars[1].close, 100.50);
+        assert_eq!(b.cvd(), 2 + 4 - 3);
     }
 }

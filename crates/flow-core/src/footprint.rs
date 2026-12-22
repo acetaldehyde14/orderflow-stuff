@@ -9,7 +9,7 @@ use crate::types::{tick_price, Side};
 /// Snapshot schema for per-bar footprint payloads. Bump when the cached or
 /// streamed candle shape changes so stale files rebuild instead of rendering
 /// empty imprints.
-pub const FOOTPRINT_SCHEMA_VERSION: u32 = 2;
+pub const FOOTPRINT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FootprintConfig {
@@ -115,6 +115,8 @@ impl FootprintBar {
                 return;
             }
             self.rebuild_from_cells();
+            self.stacked_buy.clear();
+            self.stacked_sell.clear();
             return;
         }
 
@@ -129,6 +131,9 @@ impl FootprintBar {
             .collect();
         self.raw.clear();
         self.rebuild_from_cells();
+        // Keep stacked ranges off the finished bar; serialize computes them.
+        self.stacked_buy.clear();
+        self.stacked_sell.clear();
     }
 
     /// Add another bar's bid/ask cells into this bar and recompute imbalances.
@@ -276,16 +281,25 @@ impl FootprintBar {
 
 impl Serialize for FootprintBar {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let levels = self.materialize_levels();
         let rows = self.rows();
-        let mut state = serializer.serialize_struct("FootprintBar", 10)?;
+        let levels = self.materialize_levels();
+        let stacked_buy = if self.stacked_buy.is_empty() {
+            stacked_ranges(&levels, true, self.cfg.stack_len)
+        } else {
+            self.stacked_buy.clone()
+        };
+        let stacked_sell = if self.stacked_sell.is_empty() {
+            stacked_ranges(&levels, false, self.cfg.stack_len)
+        } else {
+            self.stacked_sell.clone()
+        };
+        let mut state = serializer.serialize_struct("FootprintBar", 9)?;
         state.serialize_field("tick_size", &self.tick_size)?;
-        state.serialize_field("levels", &levels)?;
         state.serialize_field("rows", &rows)?;
         state.serialize_field("unfinished_high", &self.unfinished_high)?;
         state.serialize_field("unfinished_low", &self.unfinished_low)?;
-        state.serialize_field("stacked_buy", &self.stacked_buy)?;
-        state.serialize_field("stacked_sell", &self.stacked_sell)?;
+        state.serialize_field("stacked_buy", &stacked_buy)?;
+        state.serialize_field("stacked_sell", &stacked_sell)?;
         state.serialize_field("poc", &self.poc)?;
         state.serialize_field("vah", &self.vah)?;
         state.serialize_field("val", &self.val)?;
@@ -448,7 +462,8 @@ mod tests {
             bar.add(tick + 1, Side::Buy, 5);
         }
         bar.finalize();
-        assert!(!bar.stacked_sell.is_empty());
+        let json = serde_json::to_value(&bar).unwrap();
+        assert!(!json["stacked_sell"].as_array().unwrap().is_empty());
     }
 
     #[test]
