@@ -149,3 +149,75 @@ fn history_refresh_and_cache_endpoints_exist() {
         "snapshot responses should be compressed, headers were: {headers}"
     );
 }
+
+#[test]
+fn serve_defaults_to_nq_live_and_custom_range_bar_secs() {
+    let port = free_port();
+    let exe = env!("CARGO_BIN_EXE_flowline");
+    let cache_dir = std::env::temp_dir().join(format!("flowline-nq-live-{}", port));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let child = Command::new(exe)
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--sample",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start flowline serve");
+    let _guard = KillOnDrop(child);
+
+    let started = Instant::now();
+    let mut status = String::new();
+    while started.elapsed() < Duration::from_secs(20) {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            status = http_get(port, "/api/status");
+            if (status.contains("\"loading\":false") || status.contains("\"loading\": false"))
+                && (status.contains("\"source\":\"sample\"") || status.contains("\"source\": \"sample\""))
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        status.contains("\"mode\":\"live\"") || status.contains("\"mode\": \"live\""),
+        "serve should default to live mode, status was: {status}"
+    );
+
+    let snap = http_get(port, "/api/snapshot?candles=80&range=1d");
+    assert!(
+        snap.contains("\"root\":\"NQ\"") || snap.contains("\"root\": \"NQ\""),
+        "default snapshot symbol should be NQ, body started: {}",
+        &snap[..snap.len().min(400)]
+    );
+    assert!(
+        snap.contains("\"mode\":\"live\"") || snap.contains("\"mode\": \"live\""),
+        "snapshot envelope should report live mode"
+    );
+
+    let custom = http_get(port, "/api/snapshot?symbol=NQ&candles=400&range=12h&bar_secs=60");
+    assert!(custom.contains("\"snapshot\""));
+    assert!(
+        custom.contains("\"range\":\"12h\"") || custom.contains("\"range\": \"12h\""),
+        "custom 12h lookback should round-trip, body started: {}",
+        &custom[..custom.len().min(400)]
+    );
+    assert!(
+        custom.contains("\"bar_secs\":60") || custom.contains("\"bar_secs\": 60"),
+        "aggregated 1m bars should report bar_secs=60"
+    );
+
+    let hours = http_get(port, "/api/history?symbol=NQ&lookback_hours=36&bar_secs=120");
+    assert!(hours.contains("\"snapshot\""));
+    assert!(
+        hours.contains("\"range\":\"36h\"") || hours.contains("\"range\": \"36h\""),
+        "lookback_hours=36 should label 36h"
+    );
+}

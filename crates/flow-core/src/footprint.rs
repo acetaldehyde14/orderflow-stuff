@@ -131,6 +131,33 @@ impl FootprintBar {
         self.rebuild_from_cells();
     }
 
+    /// Add another bar's bid/ask cells into this bar and recompute imbalances.
+    pub fn absorb(&mut self, other: &FootprintBar) {
+        self.hydrate_from_rows();
+        let mut other_cells = other.cells.clone();
+        if other_cells.is_empty() {
+            let mut hydrated = other.clone();
+            hydrated.hydrate_from_rows();
+            other_cells = hydrated.cells;
+        }
+        let mut map: BTreeMap<i32, (u32, u32)> = self
+            .cells
+            .iter()
+            .map(|cell| (cell.tick, (cell.bid, cell.ask)))
+            .collect();
+        for cell in other_cells {
+            let entry = map.entry(cell.tick).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(cell.bid);
+            entry.1 = entry.1.saturating_add(cell.ask);
+        }
+        self.cells = map
+            .into_iter()
+            .map(|(tick, (bid, ask))| FootprintCell { tick, bid, ask })
+            .collect();
+        self.raw.clear();
+        self.rebuild_from_cells();
+    }
+
     /// Rebuild derived fields from compact cells after a cache/JSON load.
     pub fn hydrate_from_rows(&mut self) {
         if self.cells.is_empty() {

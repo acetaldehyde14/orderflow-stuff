@@ -1,14 +1,18 @@
 const MIN_VISIBLE_BARS = 12;
 const DEFAULT_VISIBLE_BARS = 80;
-const CANDLE_NS = 15e9;
+const BASE_BAR_SECS = 15;
 const NY_TZ = "America/New_York";
 const RANGE_CANDLES = { "6h": 2000, "1d": 8000, "3d": 24000, "7d": 45000 };
 const RANGE_HOURS = { "6h": 6, "1d": 24, "3d": 72, "7d": 168 };
+const BAR_PRESETS = [15, 30, 60, 300, 900];
 
 const state = {
-  symbol: "ES",
-  mode: "historical",
+  symbol: "NQ",
+  mode: "live",
   range: "1d",
+  barSecs: 15,
+  nativeBarSecs: 15,
+  baseSnapshot: null,
   snapshot: null,
   source: "sample",
   staticMode: false,
@@ -41,6 +45,167 @@ let snapshotSeq = 0;
 let drawQueued = false;
 let lastPanelMs = 0;
 let liveSocket = null;
+
+function candleNs() {
+  return (state.barSecs || BASE_BAR_SECS) * 1e9;
+}
+
+function parseBarSecs(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw) return null;
+  let secs = NaN;
+  if (raw.endsWith("h")) secs = Number(raw.slice(0, -1)) * 3600;
+  else if (raw.endsWith("m")) secs = Number(raw.slice(0, -1)) * 60;
+  else if (raw.endsWith("s")) secs = Number(raw.slice(0, -1));
+  else secs = Number(raw);
+  if (!Number.isFinite(secs) || secs < 1) return null;
+  return Math.min(3600, Math.round(secs));
+}
+
+function parseLookbackHours(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw) return null;
+  let hours = NaN;
+  if (raw.endsWith("d")) hours = Number(raw.slice(0, -1)) * 24;
+  else if (raw.endsWith("h")) hours = Number(raw.slice(0, -1));
+  else if (raw.endsWith("m")) hours = Math.ceil(Number(raw.slice(0, -1)) / 60);
+  else if (RANGE_HOURS[raw]) hours = RANGE_HOURS[raw];
+  else hours = Number(raw) * 24;
+  if (!Number.isFinite(hours) || hours <= 0) return null;
+  return Math.max(1, Math.min(168, Math.round(hours)));
+}
+
+function lookbackLabel(hours) {
+  const h = Math.max(1, Math.min(168, Math.round(hours)));
+  return h % 24 === 0 ? `${h / 24}d` : `${h}h`;
+}
+
+function nativeBarSecs(barSecs = state.barSecs) {
+  const bar = barSecs || BASE_BAR_SECS;
+  if (bar >= BASE_BAR_SECS && bar % BASE_BAR_SECS === 0) return BASE_BAR_SECS;
+  return bar;
+}
+
+function barLabel(secs = state.barSecs) {
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs % 60 === 0) return `${secs / 60}m`;
+  return `${secs}s`;
+}
+
+function persistPrefs() {
+  try {
+    localStorage.setItem("flowline.range", state.range);
+    localStorage.setItem("flowline.barSecs", String(state.barSecs));
+  } catch {}
+}
+
+function loadPrefs() {
+  try {
+    const range = localStorage.getItem("flowline.range");
+    const hours = parseLookbackHours(range);
+    if (hours) state.range = lookbackLabel(hours);
+    const bar = parseBarSecs(localStorage.getItem("flowline.barSecs"));
+    if (bar) state.barSecs = bar;
+  } catch {}
+}
+
+function footprintRows(candle) {
+  const fp = candle?.footprint || {};
+  if (Array.isArray(fp.rows) && fp.rows.length) return fp.rows.map((row) => [row[0], row[1] || 0, row[2] || 0]);
+  return (fp.levels || []).map((lvl) => [lvl.price, lvl.bid_volume || 0, lvl.ask_volume || 0]);
+}
+
+function mergeFootprint(into, next) {
+  const map = new Map();
+  for (const row of footprintRows(into).concat(footprintRows(next))) {
+    const key = Number(row[0]).toFixed(4);
+    const prev = map.get(key) || [row[0], 0, 0];
+    prev[1] += row[1] || 0;
+    prev[2] += row[2] || 0;
+    map.set(key, prev);
+  }
+  const rows = [...map.values()].sort((a, b) => a[0] - b[0]);
+  into.footprint = into.footprint || {};
+  into.footprint.rows = rows;
+  into.footprint.levels = rows.map((row) => ({
+    price: row[0],
+    bid_volume: row[1],
+    ask_volume: row[2],
+    delta: row[2] - row[1],
+    buy_imbalance: false,
+    sell_imbalance: false,
+    high_volume_node: false,
+  }));
+}
+
+function aggregateCandles(candles, barSecs, nativeSecs) {
+  if (!candles?.length) return [];
+  if (!barSecs || barSecs === nativeSecs || barSecs < nativeSecs) return candles;
+  const barNs = barSecs * 1e9;
+  const out = [];
+  for (const candle of candles) {
+    const start = Math.floor(candle.start_ns / barNs) * barNs;
+    const last = out[out.length - 1];
+    if (last && last.start_ns === start) {
+      const offset = last.delta;
+      last.high = Math.max(last.high, candle.high);
+      last.low = Math.min(last.low, candle.low);
+      last.close = candle.close;
+      last.volume += candle.volume;
+      last.buy_volume += candle.buy_volume;
+      last.sell_volume += candle.sell_volume;
+      last.delta = last.buy_volume - last.sell_volume;
+      last.trade_count += candle.trade_count;
+      last.cvd = candle.cvd;
+      last.min_delta = Math.min(last.min_delta ?? 0, offset + (candle.min_delta ?? 0));
+      last.max_delta = Math.max(last.max_delta ?? 0, offset + (candle.max_delta ?? 0));
+      mergeFootprint(last, candle);
+      continue;
+    }
+    const next = {
+      ...candle,
+      start_ns: start,
+      footprint: candle.footprint ? { ...candle.footprint } : { levels: [], rows: [] },
+    };
+    if (candle.footprint?.levels) next.footprint.levels = candle.footprint.levels.map((lvl) => ({ ...lvl }));
+    if (candle.footprint?.rows) next.footprint.rows = candle.footprint.rows.map((row) => row.slice());
+    out.push(next);
+  }
+  return out;
+}
+
+function viewSnapshot(base) {
+  if (!base) return base;
+  const native = state.nativeBarSecs || BASE_BAR_SECS;
+  if ((state.barSecs || native) === native) return base;
+  return { ...base, candles: aggregateCandles(base.candles || [], state.barSecs, native) };
+}
+
+function syncTimeframeUi() {
+  const select = $("bar-tf");
+  const custom = $("bar-tf-custom");
+  const editingCustom = Boolean(
+    (select && select.value === "custom" && document.activeElement === custom)
+    || (select && select.value === "custom" && custom && !custom.classList.contains("hidden") && BAR_PRESETS.includes(state.barSecs))
+  );
+  if (select && !editingCustom) {
+    select.value = BAR_PRESETS.includes(state.barSecs) ? String(state.barSecs) : "custom";
+  }
+  if (custom && !editingCustom) {
+    custom.classList.toggle("hidden", BAR_PRESETS.includes(state.barSecs));
+    if (!BAR_PRESETS.includes(state.barSecs)) custom.value = barLabel();
+  } else if (custom && editingCustom) {
+    custom.classList.remove("hidden");
+  }
+  const title = $("candle-title");
+  if (title) title.textContent = `${barLabel()} candles`;
+  const fp = $("fp-title");
+  if (fp) fp.textContent = `Volume imprint · latest ${barLabel()} candle`;
+}
+
+function snapshotUrl(symbol, candles, range = state.range) {
+  return `/api/snapshot?symbol=${symbol}&candles=${candles}&range=${encodeURIComponent(range)}&bar_secs=${nativeBarSecs()}`;
+}
 
 function defaultView() {
   return {
@@ -277,14 +442,17 @@ async function detectBackend() {
 }
 
 function rangeCandleLimit(range = state.range) {
-  return RANGE_CANDLES[range] || 8000;
+  const hours = RANGE_HOURS[range] || parseLookbackHours(range) || 24;
+  const native = nativeBarSecs();
+  const needed = Math.ceil((hours * 3600) / native) + 32;
+  return Math.min(45000, Math.max(RANGE_CANDLES[range] || 0, needed, 20));
 }
 
 function filterSnapshotRange(snap, range = state.range) {
   if (!snap || state.mode === "live") return snap;
   const candles = snap.candles || [];
   if (!candles.length) return snap;
-  const hours = RANGE_HOURS[range] || 24;
+  const hours = RANGE_HOURS[range] || parseLookbackHours(range) || 24;
   const last = candles.at(-1).start_ns;
   const startNs = last - hours * 3600e9;
   const next = { ...snap, candles: candles.filter((c) => c.start_ns >= startNs) };
@@ -344,6 +512,7 @@ function releaseSnapshotMemory() {
     });
   }
   state.snapshot = null;
+  state.baseSnapshot = null;
   state.hits = [];
   const other = state.symbol === "ES" ? "NQ" : "ES";
   if (state.bases[other]) delete state.bases[other];
@@ -354,7 +523,7 @@ async function loadSnapshot() {
   const symbol = state.symbol;
   if (!state.staticMode) {
     const candles = rangeCandleLimit();
-    const body = await readJson(`/api/snapshot?symbol=${symbol}&candles=${candles}&range=${state.range}`);
+    const body = await readJson(snapshotUrl(symbol, candles, state.range));
     if (seq !== snapshotSeq || symbol !== state.symbol) return;
     state.mode = body.mode;
     state.source = body.source;
@@ -385,8 +554,10 @@ async function loadHistory(range) {
   const seq = ++snapshotSeq;
   const symbol = state.symbol;
   state.range = range;
+  persistPrefs();
   document.querySelectorAll(".range-switch button").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.range === range);
+    const custom = btn.dataset.range === "custom";
+    btn.classList.toggle("active", custom ? !RANGE_HOURS[range] : btn.dataset.range === range);
   });
   state.view = defaultView();
   if (state.staticMode) {
@@ -398,7 +569,7 @@ async function loadHistory(range) {
   setLoading(true, `Loading ${symbol} ${range.toUpperCase()} history…`);
   try {
     const candles = rangeCandleLimit(range);
-    let body = await readJson(`/api/snapshot?symbol=${symbol}&candles=${candles}&range=${range}`);
+    let body = await readJson(snapshotUrl(symbol, candles, range));
     const started = Date.now();
     while (body.loading && Date.now() - started < 180000) {
       if (seq !== snapshotSeq || symbol !== state.symbol || range !== state.range) return;
@@ -406,7 +577,7 @@ async function loadHistory(range) {
       setLoading(true, progressMessage(body, symbol, range));
       if (body.snapshot) applySnapshot(body.snapshot, body.note, { forcePanels: true });
       await new Promise((resolve) => setTimeout(resolve, 400));
-      body = await readJson(`/api/snapshot?symbol=${symbol}&candles=${candles}&range=${range}`);
+      body = await readJson(snapshotUrl(symbol, candles, range));
     }
     if (seq !== snapshotSeq || symbol !== state.symbol || range !== state.range) return;
     state.mode = body.mode;
@@ -465,13 +636,32 @@ function priceScaleMissesSnapshot(snap) {
 
 function applySnapshot(snap, note, opts = {}) {
   if (!snap) return;
+  if (state.baseSnapshot && snap === state.snapshot && snap !== state.baseSnapshot) {
+    snap = state.baseSnapshot;
+  }
   const prevRoot = state.snapshot?.root;
   if ((prevRoot && snap.root && prevRoot !== snap.root) || priceScaleMissesSnapshot(snap)) {
     resetPriceScale();
   }
+  if (snap.candles?.length >= 2) {
+    let minNs = Infinity;
+    const limit = Math.min(snap.candles.length, 48);
+    for (let i = 1; i < limit; i++) {
+      const delta = snap.candles[i].start_ns - snap.candles[i - 1].start_ns;
+      if (delta > 0) minNs = Math.min(minNs, delta);
+    }
+    const spacing = Number.isFinite(minNs) ? Math.round(minNs / 1e9) : 0;
+    if (spacing > 0) state.nativeBarSecs = spacing;
+  } else {
+    state.nativeBarSecs = nativeBarSecs();
+  }
+  state.baseSnapshot = snap;
+  const view = viewSnapshot(snap);
   const prev = state.snapshot?.candles || [];
-  state.snapshot = snap;
+  state.snapshot = view;
+  snap = view;
   reanchorView(prev, snap.candles || []);
+  syncTimeframeUi();
   setText("last-price", fmt(snap.last_price));
   syncHeaderMini();
   setText("cvd", snap.cvd);
@@ -486,7 +676,8 @@ function applySnapshot(snap, note, opts = {}) {
   $("mode-hist").classList.toggle("active", state.mode === "historical");
   $("mode-live").classList.toggle("active", state.mode === "live");
   document.querySelectorAll(".range-switch button").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.range === state.range);
+    const custom = btn.dataset.range === "custom";
+    btn.classList.toggle("active", custom ? !RANGE_HOURS[state.range] : btn.dataset.range === state.range);
   });
   const autoY = $("zoom-autoy");
   if (autoY) autoY.classList.toggle("active", state.view.yAuto);
@@ -553,7 +744,7 @@ function applyDelta(msg) {
     return;
   }
   if (msg.seq != null) state.wsSeq = msg.seq;
-  const snap = state.snapshot;
+  const snap = state.baseSnapshot || state.snapshot;
   if (msg.last_price !== undefined) snap.last_price = msg.last_price;
   if (msg.last_ts !== undefined) snap.last_ts = msg.last_ts;
   if (msg.cvd !== undefined) snap.cvd = msg.cvd;
@@ -737,14 +928,14 @@ function currentPriceRange(snap, candles, start, count) {
 function candleIndex(candles, ts) {
   if (!candles.length) return -1;
   if (ts < candles[0].start_ns) return -1;
-  const lastEnd = candles.at(-1).start_ns + CANDLE_NS;
+  const lastEnd = candles.at(-1).start_ns + candleNs();
   if (ts > lastEnd) return candles.length - 1;
   let lo = 0;
   let hi = candles.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     const start = candles[mid].start_ns;
-    const next = mid === candles.length - 1 ? start + CANDLE_NS : candles[mid + 1].start_ns;
+    const next = mid === candles.length - 1 ? start + candleNs() : candles[mid + 1].start_ns;
     if (ts < start) hi = mid - 1;
     else if (ts >= next) lo = mid + 1;
     else return mid;
@@ -846,7 +1037,7 @@ function drawChart(snap) {
 
   const visStartTs = candles[Math.max(0, Math.floor(start))].start_ns;
   const visEndIdx = Math.min(candles.length - 1, Math.ceil(start + count) - 1);
-  const visEndTs = candles[visEndIdx].start_ns + CANDLE_NS;
+  const visEndTs = candles[visEndIdx].start_ns + candleNs();
 
   if (layerOn("show-absorption")) {
     drawAbsorptionLayer(ctx, snap, { candles, start: visStartTs, end: visEndTs, xAt, y, right, left });
@@ -918,7 +1109,7 @@ function buildTimeTicks(candles, geom) {
   const i0 = Math.max(0, Math.floor(start));
   const i1 = Math.min(candles.length - 1, Math.ceil(start + count) - 1);
   if (i1 < i0) return [];
-  const spanNs = Math.max(CANDLE_NS, candles[i1].start_ns - candles[i0].start_ns + CANDLE_NS);
+  const spanNs = Math.max(candleNs(), candles[i1].start_ns - candles[i0].start_ns + candleNs());
   const pxPerSec = slot / 15;
   let stepSec = 1800;
   let withSeconds = false;
@@ -1255,14 +1446,14 @@ function drawAbsorptionLayer(ctx, snap, geom) {
   const linkedKeys = new Set(linked.map((e) => `${Math.round(e.price * 100)}:${e.aggressor}`));
 
   linked.forEach((ev) => {
-    if (ev.ts_event < start - CANDLE_NS || ev.sweep_ts > end) return;
+    if (ev.ts_event < start - candleNs() || ev.sweep_ts > end) return;
     const idx = candleIndex(candles, ev.ts_event);
     if (idx < 0) return;
     const x = xAt(idx);
     const yy = y(ev.price);
     const buyer = ev.absorbed_side === "buyer";
     const color = buyer ? "#3dd68c" : "#ff6b7a";
-    const zoneEndTs = ev.mitigated && ev.zone_end_ns ? ev.zone_end_ns : candles.at(-1).start_ns + CANDLE_NS;
+    const zoneEndTs = ev.mitigated && ev.zone_end_ns ? ev.zone_end_ns : candles.at(-1).start_ns + candleNs();
     const endIdx = Math.max(idx, candleIndex(candles, Math.min(zoneEndTs, end)));
     const x2 = xAt(Math.max(idx, endIdx));
     ctx.fillStyle = buyer ? "rgba(61,214,140,.10)" : "rgba(255,107,122,.10)";
@@ -2007,7 +2198,8 @@ function connectWs() {
 }
 
 function redraw() {
-  if (state.snapshot) applySnapshot(state.snapshot, $("banner").textContent, { forcePanels: true });
+  const snap = state.baseSnapshot || state.snapshot;
+  if (snap) applySnapshot(snap, $("banner").textContent, { forcePanels: true });
 }
 
 $("symbol").onchange = async (e) => {
@@ -2085,10 +2277,69 @@ if ($("invert-scroll")) {
 }
 document.querySelectorAll(".range-switch button").forEach((btn) => {
   btn.onclick = () => {
+    if (btn.dataset.range === "custom") {
+      const input = $("range-custom-input");
+      if (input) {
+        input.focus();
+        if (input.value) applyCustomRange(input.value);
+      }
+      return;
+    }
     releaseSnapshotMemory();
     loadHistory(btn.dataset.range);
   };
 });
+function applyCustomRange(value) {
+  const hours = parseLookbackHours(value);
+  if (!hours) {
+    $("banner").textContent = "Enter a lookback such as 2h, 12h, 36h, 2d, or 5d.";
+    return;
+  }
+  releaseSnapshotMemory();
+  loadHistory(lookbackLabel(hours));
+}
+if ($("range-custom-input")) {
+  $("range-custom-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") applyCustomRange(ev.target.value);
+  });
+  $("range-custom-input").addEventListener("change", (ev) => applyCustomRange(ev.target.value));
+}
+async function applyBarSecs(secs) {
+  const next = parseBarSecs(secs);
+  if (!next) {
+    $("banner").textContent = "Enter a bar size such as 5s, 45s, 2m, 10m, or 1h.";
+    return;
+  }
+  const prevNative = nativeBarSecs();
+  state.barSecs = next;
+  persistPrefs();
+  syncTimeframeUi();
+  state.view = defaultView();
+  if (nativeBarSecs() !== prevNative || nativeBarSecs() !== (state.nativeBarSecs || BASE_BAR_SECS)) {
+    releaseSnapshotMemory();
+    await loadHistory(state.range);
+  } else if (state.baseSnapshot) {
+    applySnapshot(state.baseSnapshot, $("banner").textContent, { forcePanels: true });
+  }
+}
+if ($("bar-tf")) {
+  $("bar-tf").onchange = () => {
+    const custom = $("bar-tf-custom");
+    if ($("bar-tf").value === "custom") {
+      custom?.classList.remove("hidden");
+      custom?.focus();
+      return;
+    }
+    custom?.classList.add("hidden");
+    applyBarSecs($("bar-tf").value);
+  };
+}
+if ($("bar-tf-custom")) {
+  $("bar-tf-custom").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") applyBarSecs(ev.target.value);
+  });
+  $("bar-tf-custom").addEventListener("change", (ev) => applyBarSecs(ev.target.value));
+}
 if ($("cache-toggle")) {
   $("cache-toggle").onclick = async () => {
     const next = !state.cacheEnabled;
@@ -2106,7 +2357,7 @@ if ($("cache-refresh")) {
     setLoading(true, `Refreshing ${state.symbol} ${state.range.toUpperCase()} from source…`);
     try {
       const candles = rangeCandleLimit();
-      const body = await readJson(`/api/history?symbol=${state.symbol}&candles=${candles}&range=${state.range}&refresh=true`);
+      const body = await readJson(`/api/history?symbol=${state.symbol}&candles=${candles}&range=${encodeURIComponent(state.range)}&bar_secs=${nativeBarSecs()}&refresh=true`);
       state.mode = body.mode;
       state.source = body.source;
       applyLiveMeta(body);
@@ -2158,14 +2409,21 @@ window.addEventListener("resize", () => {
 });
 
 if (typeof bindImprintControls === "function") bindImprintControls();
+loadPrefs();
+syncTimeframeUi();
+if ($("symbol")) $("symbol").value = state.symbol;
 
 detectBackend()
   .then(() => loadHistory(state.range))
   .then(() => {
     if (typeof ensureImprintViewport === "function") ensureImprintViewport();
     if (state.snapshot) scheduleDraw();
-    connectWs();
+    if (state.mode === "live") {
+      if (state.staticMode) startStaticLive();
+      else return setMode("live");
+    }
   })
+  .then(() => connectWs())
   .catch((err) => { $("banner").textContent = String(err); });
 setInterval(() => {
   if (state.staticMode) return;

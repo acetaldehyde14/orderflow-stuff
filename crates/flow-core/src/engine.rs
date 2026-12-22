@@ -34,6 +34,14 @@ pub struct EngineConfig {
     pub pricing_model: PricingModel,
     pub event_capacity: usize,
     pub options_tape_capacity: usize,
+    /// Candle bucket width in seconds. Default 15. Values that are not a
+    /// multiple of 15 rebuild native bars from trades.
+    #[serde(default = "default_bar_secs")]
+    pub bar_secs: u32,
+}
+
+fn default_bar_secs() -> u32 {
+    crate::candles::DEFAULT_BAR_SECS
 }
 
 impl Default for EngineConfig {
@@ -51,6 +59,7 @@ impl Default for EngineConfig {
             pricing_model: PricingModel::Black76,
             event_capacity: 20_000,
             options_tape_capacity: 50_000,
+            bar_secs: crate::candles::DEFAULT_BAR_SECS,
         }
     }
 }
@@ -146,7 +155,12 @@ impl FutureState {
     fn new(def: Instrument, cfg: &EngineConfig) -> Self {
         let tick = def.tick_size;
         Self {
-            candles: CandleBuilder::new(tick, cfg.footprint, cfg.candle_capacity),
+            candles: CandleBuilder::with_bar_ns(
+                tick,
+                cfg.footprint,
+                cfg.candle_capacity,
+                u64::from(crate::candles::clamp_bar_secs(cfg.bar_secs)) * 1_000_000_000,
+            ),
             volume: RollingVolumeProfile::new(tick, cfg.volume_window_days, cfg.value_area_fraction),
             tpo: TpoEngine::new(tick),
             sweeps: SweepDetector::new(cfg.sweeps, cfg.event_capacity),
