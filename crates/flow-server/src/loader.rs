@@ -102,14 +102,14 @@ impl LoadCoordinator {
     pub async fn publish(&self, symbol: &str, range: &str, progress: LoadProgress) {
         let inflight = self.inflight.lock().await;
         if let Some(slot) = inflight.get(&(symbol.to_string(), range.to_string())) {
-            let _ = slot.progress.send(progress);
+            slot.progress.send_replace(progress);
         }
     }
 
     pub async fn finish(&self, symbol: &str, range: &str, progress: LoadProgress) {
         let mut inflight = self.inflight.lock().await;
         if let Some(slot) = inflight.remove(&(symbol.to_string(), range.to_string())) {
-            let _ = slot.progress.send(progress);
+            slot.progress.send_replace(progress);
         }
     }
 
@@ -139,34 +139,16 @@ impl<T> RangeLru<T> {
         }
     }
 
-    pub fn get(&mut self, key: u32) -> Option<&T> {
+    pub fn peek(&self, key: u32) -> Option<&T> {
+        self.items.get(&key)
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.items.values_mut()
+    }
+    pub fn touch_if_present(&mut self, key: u32) {
         if self.items.contains_key(&key) {
             self.touch(key);
-            self.items.get(&key)
-        } else {
-            None
         }
-    }
-
-    pub fn get_cloned(&mut self, key: u32) -> Option<T>
-    where
-        T: Clone,
-    {
-        self.get(key).cloned()
-    }
-
-    pub fn set_capacity(&mut self, capacity: usize) -> Vec<u32> {
-        self.capacity = capacity.max(1);
-        let mut evicted = Vec::new();
-        while self.items.len() > self.capacity {
-            if let Some(old) = self.order.pop_front() {
-                self.items.remove(&old);
-                evicted.push(old);
-            } else {
-                break;
-            }
-        }
-        evicted
     }
 
     pub fn insert(&mut self, key: u32, value: T) -> Vec<u32> {
@@ -198,12 +180,9 @@ impl<T> RangeLru<T> {
         self.items.contains_key(&key)
     }
 
+    #[cfg(test)]
     pub fn longest_at_least(&self, hours: u32) -> Option<u32> {
-        self.items
-            .keys()
-            .copied()
-            .filter(|k| *k >= hours)
-            .min()
+        self.items.keys().copied().filter(|k| *k >= hours).min()
     }
 
     #[cfg(test)]
@@ -236,11 +215,7 @@ mod tests {
                 coord.fetches.bump();
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 coord
-                    .finish(
-                        "ES",
-                        "1d",
-                        LoadProgress::idle("ES", "1d", "databento"),
-                    )
+                    .finish("ES", "1d", LoadProgress::idle("ES", "1d", "databento"))
                     .await;
             } else {
                 let mut rx = coord

@@ -44,7 +44,8 @@ impl RestingBook {
             Action::Trade | Action::None => {}
         }
 
-        if !upd.bids.is_empty() || !upd.asks.is_empty() {
+        if upd.order_id.is_none() {
+            self.orders.clear();
             self.bids.clear();
             self.asks.clear();
             for lvl in &upd.bids {
@@ -63,6 +64,9 @@ impl RestingBook {
     fn apply_mbo(&mut self, order_id: u64, upd: &BookUpdate) {
         match upd.action {
             Action::Add => {
+                if let Some(prev) = self.orders.remove(&order_id) {
+                    self.remove_size(prev.side, prev.price, prev.size);
+                }
                 self.orders.insert(
                     order_id,
                     OrderState {
@@ -93,8 +97,13 @@ impl RestingBook {
                 self.add_size(upd.side, upd.price, upd.size);
             }
             Action::Cancel => {
-                if let Some(prev) = self.orders.remove(&order_id) {
-                    self.remove_size(prev.side, prev.price, prev.size);
+                if let Some(mut prev) = self.orders.remove(&order_id) {
+                    let removed = upd.size.min(prev.size);
+                    self.remove_size(prev.side, prev.price, removed);
+                    prev.size -= removed;
+                    if prev.size > 0 {
+                        self.orders.insert(order_id, prev);
+                    }
                 }
             }
             _ => {}
@@ -107,7 +116,8 @@ impl RestingBook {
             Side::Sell => &mut self.asks,
             Side::None => return,
         };
-        *map.entry(price).or_insert(0) += size;
+        let entry = map.entry(price).or_insert(0);
+        *entry = entry.saturating_add(size);
     }
 
     fn remove_size(&mut self, side: Side, price: i64, size: u32) {
@@ -152,7 +162,7 @@ impl RestingBook {
     /// Apply an L1 quote as top-of-book depth. Leaves a multi-level book unchanged
     /// so MBP-10 snapshots keep levels 2–10.
     pub fn apply_quote(&mut self, quote: &Quote) {
-        if self.has_l2_depth() {
+        if !self.orders.is_empty() || self.has_l2_depth() {
             return;
         }
         self.bids.clear();
@@ -226,6 +236,34 @@ mod tests {
             bid_sz: 3,
             ask_sz: 3,
         });
+        assert!(!book.has_depth());
+    }
+
+    #[test]
+    fn partial_cancel_and_empty_snapshot() {
+        let mut book = RestingBook::default();
+        let mut u = BookUpdate {
+            ts_event: 1,
+            ts_recv: 1,
+            instrument_id: 1,
+            action: Action::Add,
+            side: Side::Buy,
+            price: f64_to_price(100.),
+            size: 10,
+            flags: 0,
+            order_id: Some(1),
+            bids: vec![],
+            asks: vec![],
+        };
+        book.apply(&u);
+        book.apply(&u);
+        u.action = Action::Cancel;
+        u.size = 3;
+        book.apply(&u);
+        assert_eq!(book.best_bid(), Some((u.price, 7)));
+        assert_eq!(book.orders[&1].size, 7);
+        u.order_id = None;
+        book.apply(&u);
         assert!(!book.has_depth());
     }
 }

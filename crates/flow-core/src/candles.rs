@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use crate::footprint::{FootprintBar, FootprintConfig};
-use crate::types::{tick_index, Side, Trade};
 use crate::price_to_f64;
+use crate::types::{tick_index, Side, Trade};
 
 pub const CANDLE_NS: u64 = 15_000_000_000;
 pub const DEFAULT_BAR_SECS: u32 = 15;
@@ -39,6 +39,7 @@ pub struct CandleBuilder {
     footprint_cfg: FootprintConfig,
     current: Option<WorkingCandle>,
     finished: VecDeque<Candle>,
+    retained_volume: u64,
     cvd: i64,
     max_bars: usize,
     bar_ns: u64,
@@ -77,6 +78,7 @@ impl CandleBuilder {
             footprint_cfg,
             current: None,
             finished: VecDeque::new(),
+            retained_volume: 0,
             cvd: 0,
             max_bars,
             bar_ns: bar_ns.max(1),
@@ -88,11 +90,13 @@ impl CandleBuilder {
     }
 
     pub fn total_volume(&self) -> u64 {
-        let finished: u64 = self.finished.iter().map(|c| c.volume).sum();
-        finished + self.current.as_ref().map(|c| c.volume).unwrap_or(0)
+        self.retained_volume
     }
 
     pub fn on_trade(&mut self, trade: &Trade, side: Side) {
+        if !trade.valid_for(self.tick_size) {
+            return;
+        }
         let start = trade.ts_event / self.bar_ns * self.bar_ns;
         if let Some(cur) = &self.current {
             if start > cur.start_ns {
@@ -102,7 +106,7 @@ impl CandleBuilder {
                 return;
             }
         } else if let Some(last) = self.finished.back() {
-            if start < last.start_ns {
+            if start <= last.start_ns {
                 self.apply_late_trade(start, trade, side);
                 return;
             }
@@ -131,6 +135,7 @@ impl CandleBuilder {
         cur.high = cur.high.max(px);
         cur.low = cur.low.min(px);
         cur.close = px;
+        self.retained_volume += size;
         cur.volume += size;
         cur.trade_count += 1;
         match side {
@@ -178,7 +183,9 @@ impl CandleBuilder {
             };
             self.finished.push_back(candle);
             while self.finished.len() > self.max_bars {
-                self.finished.pop_front();
+                if let Some(old) = self.finished.pop_front() {
+                    self.retained_volume -= old.volume;
+                }
             }
         }
     }
@@ -250,6 +257,7 @@ impl CandleBuilder {
         if last.start_ns != start {
             return;
         }
+        self.retained_volume += u64::from(trade.size);
         Self::apply_trade_to_finished(last, trade, side, self.tick_size);
         match side {
             Side::Buy => {
@@ -285,7 +293,9 @@ impl CandleBuilder {
         }
         candle.min_delta = candle.min_delta.min(candle.delta);
         candle.max_delta = candle.max_delta.max(candle.delta);
-        candle.footprint.add(tick_index(trade.price, tick_size), side, trade.size);
+        candle
+            .footprint
+            .add(tick_index(trade.price, tick_size), side, trade.size);
         candle.footprint.finalize();
     }
 }
@@ -333,18 +343,6 @@ pub fn aggregate_candles(candles: &[Candle], bar_secs: u32) -> Vec<Candle> {
     }
     let bar_secs = clamp_bar_secs(bar_secs);
     let bar_ns = u64::from(bar_secs) * 1_000_000_000;
-    if candles.len() >= 2 {
-        let spacing = candles[1].start_ns.saturating_sub(candles[0].start_ns);
-        if spacing > 0 && bar_ns < spacing {
-            return candles.to_vec();
-        }
-        if spacing > 0 && bar_ns == spacing && candles.iter().all(|c| c.start_ns % bar_ns == 0) {
-            return candles.to_vec();
-        }
-    } else if candles[0].start_ns % bar_ns == 0 && bar_secs == DEFAULT_BAR_SECS {
-        return candles.to_vec();
-    }
-
     let mut out: Vec<Candle> = Vec::new();
     for candle in candles {
         let start = bucket_start_ns(candle.start_ns, bar_ns);
@@ -411,12 +409,12 @@ mod tests {
         let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 100);
         let t0 = 1_700_000_000_000_000_000;
         b.on_trade(&trade(t0, 100.00, 2, Side::Buy), Side::Buy);
-        b.on_trade(&trade(t0 + 1_000_000_000, 100.50, 3, Side::Sell), Side::Sell);
-        b.on_trade(&trade(t0 + 2_000_000_000, 100.25, 1, Side::Buy), Side::Buy);
         b.on_trade(
-            &trade(t0 + CANDLE_NS, 100.75, 4, Side::Buy),
-            Side::Buy,
+            &trade(t0 + 1_000_000_000, 100.50, 3, Side::Sell),
+            Side::Sell,
         );
+        b.on_trade(&trade(t0 + 2_000_000_000, 100.25, 1, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 + CANDLE_NS, 100.75, 4, Side::Buy), Side::Buy);
         let bars = b.candles();
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0].open, 100.00);
@@ -424,6 +422,15 @@ mod tests {
         assert_eq!(bars[0].low, 100.00);
         assert_eq!(bars[0].close, 100.25);
         assert_eq!(bars[0].volume, 6);
+        assert_eq!(
+            bars[0]
+                .footprint
+                .rows()
+                .iter()
+                .map(|r| r.1 + r.2)
+                .sum::<u64>(),
+            6
+        );
         assert_eq!(bars[0].buy_volume, 3);
         assert_eq!(bars[0].sell_volume, 3);
         assert_eq!(bars[0].delta, 0);
@@ -442,10 +449,14 @@ mod tests {
 
     #[test]
     fn builder_honors_custom_five_second_buckets() {
-        let mut b = CandleBuilder::with_bar_ns(0.25, FootprintConfig::default(), 100, 5_000_000_000);
+        let mut b =
+            CandleBuilder::with_bar_ns(0.25, FootprintConfig::default(), 100, 5_000_000_000);
         let t0 = 1_700_000_000_000_000_000;
         b.on_trade(&trade(t0, 100.00, 2, Side::Buy), Side::Buy);
-        b.on_trade(&trade(t0 + 5_000_000_000, 100.25, 3, Side::Sell), Side::Sell);
+        b.on_trade(
+            &trade(t0 + 5_000_000_000, 100.25, 3, Side::Sell),
+            Side::Sell,
+        );
         let bars = b.candles();
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0].start_ns, t0 / 5_000_000_000 * 5_000_000_000);
@@ -458,9 +469,15 @@ mod tests {
         let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 100);
         let t0 = 1_700_000_000_000_000_000 / 30_000_000_000 * 30_000_000_000;
         b.on_trade(&trade(t0, 100.00, 4, Side::Buy), Side::Buy);
-        b.on_trade(&trade(t0 + 1_000_000_000, 100.50, 2, Side::Sell), Side::Sell);
+        b.on_trade(
+            &trade(t0 + 1_000_000_000, 100.50, 2, Side::Sell),
+            Side::Sell,
+        );
         b.on_trade(&trade(t0 + CANDLE_NS, 100.25, 5, Side::Buy), Side::Buy);
-        b.on_trade(&trade(t0 + CANDLE_NS + 1_000_000_000, 99.75, 1, Side::Sell), Side::Sell);
+        b.on_trade(
+            &trade(t0 + CANDLE_NS + 1_000_000_000, 99.75, 1, Side::Sell),
+            Side::Sell,
+        );
         let base = b.candles();
         assert_eq!(base.len(), 2);
         let merged = aggregate_candles(&base, 30);
@@ -537,5 +554,16 @@ mod tests {
         assert_eq!(bars[1].volume, 3);
         assert_eq!(bars[1].close, 100.50);
         assert_eq!(b.cvd(), 2 + 4 - 3);
+    }
+
+    #[test]
+    fn sparse_aggregation_uses_requested_width() {
+        let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 10);
+        for ts in [0, 120, 135] {
+            b.on_trade(&trade(ts * 1_000_000_000, 100., 1, Side::Buy), Side::Buy);
+        }
+        let merged = aggregate_candles(&b.candles(), 60);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].volume, 2);
     }
 }

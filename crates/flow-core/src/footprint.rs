@@ -88,6 +88,17 @@ impl FootprintBar {
     }
 
     pub fn add(&mut self, tick: i64, side: Side, size: u32) {
+        if size == 0 || i32::try_from(tick).is_err() {
+            return;
+        }
+        if self.raw.is_empty() {
+            for cell in self.cells.drain(..) {
+                self.raw.insert(
+                    i64::from(cell.tick),
+                    (u64::from(cell.bid), u64::from(cell.ask)),
+                );
+            }
+        }
         let entry = self.raw.entry(tick).or_insert((0, 0));
         match side {
             // Bid volume = sell aggressor hitting the bid.
@@ -95,31 +106,16 @@ impl FootprintBar {
             // Ask volume = buy aggressor lifting the ask.
             Side::Buy => entry.1 += size as u64,
             Side::None => {
-                entry.0 += size as u64 / 2;
-                entry.1 += size as u64 - size as u64 / 2;
+                entry.1 += size as u64 / 2;
+                entry.0 += size as u64 - size as u64 / 2;
             }
         }
     }
 
     pub fn finalize(&mut self) {
-        self.cells.clear();
-        self.stacked_buy.clear();
-        self.stacked_sell.clear();
-        self.unfinished_high = false;
-        self.unfinished_low = false;
-        self.poc = None;
-        self.vah = None;
-        self.val = None;
         if self.raw.is_empty() {
-            if self.cells.is_empty() {
-                return;
-            }
-            self.rebuild_from_cells();
-            self.stacked_buy.clear();
-            self.stacked_sell.clear();
             return;
         }
-
         self.cells = self
             .raw
             .iter()
@@ -131,9 +127,6 @@ impl FootprintBar {
             .collect();
         self.raw.clear();
         self.rebuild_from_cells();
-        // Keep stacked ranges off the finished bar; serialize computes them.
-        self.stacked_buy.clear();
-        self.stacked_sell.clear();
     }
 
     /// Add another bar's bid/ask cells into this bar and recompute imbalances.
@@ -199,8 +192,8 @@ impl FootprintBar {
             self.unfinished_low = false;
             self.unfinished_high = false;
         }
-        self.stacked_buy = stacked_ranges(&levels, true, self.cfg.stack_len);
-        self.stacked_sell = stacked_ranges(&levels, false, self.cfg.stack_len);
+        self.stacked_buy = stacked_ranges(&levels, true, self.cfg.stack_len, self.tick_size);
+        self.stacked_sell = stacked_ranges(&levels, false, self.cfg.stack_len, self.tick_size);
         self.apply_value_area(&levels);
     }
 
@@ -208,23 +201,23 @@ impl FootprintBar {
         if self.cells.is_empty() {
             return Vec::new();
         }
-        let total: u64 = self
-            .cells
-            .iter()
-            .map(|c| c.bid as u64 + c.ask as u64)
-            .sum();
+        let total: u64 = self.cells.iter().map(|c| c.bid as u64 + c.ask as u64).sum();
         let avg = total as f64 / self.cells.len() as f64;
         let by_tick: BTreeMap<i32, &FootprintCell> =
             self.cells.iter().map(|c| (c.tick, c)).collect();
         self.cells
             .iter()
             .map(|cell| {
-                let below = by_tick
-                    .get(&(cell.tick - 1))
+                let below = cell
+                    .tick
+                    .checked_sub(1)
+                    .and_then(|idx| by_tick.get(&idx))
                     .map(|c| c.bid as u64)
                     .unwrap_or(0);
-                let above = by_tick
-                    .get(&(cell.tick + 1))
+                let above = cell
+                    .tick
+                    .checked_add(1)
+                    .and_then(|idx| by_tick.get(&idx))
                     .map(|c| c.ask as u64)
                     .unwrap_or(0);
                 let ask = cell.ask as u64;
@@ -284,12 +277,12 @@ impl Serialize for FootprintBar {
         let rows = self.rows();
         let levels = self.materialize_levels();
         let stacked_buy = if self.stacked_buy.is_empty() {
-            stacked_ranges(&levels, true, self.cfg.stack_len)
+            stacked_ranges(&levels, true, self.cfg.stack_len, self.tick_size)
         } else {
             self.stacked_buy.clone()
         };
         let stacked_sell = if self.stacked_sell.is_empty() {
-            stacked_ranges(&levels, false, self.cfg.stack_len)
+            stacked_ranges(&levels, false, self.cfg.stack_len, self.tick_size)
         } else {
             self.stacked_sell.clone()
         };
@@ -359,7 +352,11 @@ impl<'de> Deserialize<'de> for FootprintBar {
 
 /// Aggregate raw tick levels into `interval`-tick buckets. `interval` of 1
 /// returns the original rows. Bucket price is the lowest tick in the group.
-pub fn bucket_levels(levels: &[FootprintLevel], tick_size: f64, interval: u32) -> Vec<FootprintLevel> {
+pub fn bucket_levels(
+    levels: &[FootprintLevel],
+    tick_size: f64,
+    interval: u32,
+) -> Vec<FootprintLevel> {
     let step = interval.max(1) as i64;
     if step == 1 || levels.is_empty() {
         return levels.to_vec();
@@ -387,10 +384,22 @@ pub fn bucket_levels(levels: &[FootprintLevel], tick_size: f64, interval: u32) -
         .collect()
 }
 
-fn stacked_ranges(levels: &[FootprintLevel], buy: bool, stack_len: usize) -> Vec<(f64, f64)> {
+fn stacked_ranges(
+    levels: &[FootprintLevel],
+    buy: bool,
+    stack_len: usize,
+    tick: f64,
+) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
     let mut run_start: Option<usize> = None;
     for (i, lvl) in levels.iter().enumerate() {
+        if i > 0 && (lvl.price - levels[i - 1].price - tick).abs() > tick * 1e-6 {
+            if let Some(start) = run_start.take() {
+                if i - start >= stack_len {
+                    out.push((levels[start].price, levels[i - 1].price));
+                }
+            }
+        }
         let hit = if buy {
             lvl.buy_imbalance
         } else {
@@ -420,12 +429,15 @@ mod tests {
 
     #[test]
     fn diagonal_buy_imbalance_and_unfinished_auction() {
-        let mut bar = FootprintBar::new(0.25, FootprintConfig {
-            imbalance_ratio: 3.0,
-            min_volume: 10,
-            stack_len: 3,
-            hvn_multiple: 2.0,
-        });
+        let mut bar = FootprintBar::new(
+            0.25,
+            FootprintConfig {
+                imbalance_ratio: 3.0,
+                min_volume: 10,
+                stack_len: 3,
+                hvn_multiple: 2.0,
+            },
+        );
         // tick 400 = 100.00, 401 = 100.25, 402 = 100.50
         bar.add(400, Side::Sell, 10); // bid vol at 100.00
         bar.add(400, Side::Buy, 4);
@@ -436,7 +448,10 @@ mod tests {
         bar.finalize();
 
         let levels = bar.levels();
-        let mid = levels.iter().find(|l| (l.price - 100.25).abs() < 1e-9).unwrap();
+        let mid = levels
+            .iter()
+            .find(|l| (l.price - 100.25).abs() < 1e-9)
+            .unwrap();
         assert!(mid.buy_imbalance);
         assert_eq!(mid.delta, 35);
         assert!(bar.unfinished_high);
@@ -450,12 +465,15 @@ mod tests {
 
     #[test]
     fn stacked_sell_imbalances() {
-        let mut bar = FootprintBar::new(1.0, FootprintConfig {
-            imbalance_ratio: 3.0,
-            min_volume: 5,
-            stack_len: 3,
-            hvn_multiple: 10.0,
-        });
+        let mut bar = FootprintBar::new(
+            1.0,
+            FootprintConfig {
+                imbalance_ratio: 3.0,
+                min_volume: 5,
+                stack_len: 3,
+                hvn_multiple: 10.0,
+            },
+        );
         // Sell imbalance at P compares bid_vol(P) to ask_vol(P+1).
         for tick in 10..13 {
             bar.add(tick, Side::Sell, 30);

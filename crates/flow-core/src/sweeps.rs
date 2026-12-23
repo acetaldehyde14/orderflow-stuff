@@ -52,6 +52,7 @@ struct OpenSweep {
 pub struct SweepDetector {
     cfg: SweepConfig,
     open: Option<OpenSweep>,
+    pub emitted: u64,
     pub events: Vec<SweepEvent>,
     max_events: usize,
 }
@@ -61,6 +62,7 @@ impl SweepDetector {
         Self {
             cfg,
             open: None,
+            emitted: 0,
             events: Vec::new(),
             max_events,
         }
@@ -99,7 +101,11 @@ impl SweepDetector {
             });
         } else if let Some(open) = self.open.as_mut() {
             open.last_recv = trade.ts_recv;
-            open.end_price = trade.price;
+            open.end_price = if side == Side::Buy {
+                open.end_price.max(trade.price)
+            } else {
+                open.end_price.min(trade.price)
+            };
             open.total_size = open.total_size.saturating_add(trade.size);
             if !open.prices.contains(&trade.price) {
                 open.prices.push(trade.price);
@@ -134,6 +140,7 @@ impl SweepDetector {
             duration_ns: open.last_recv.saturating_sub(open.first_recv),
             grouped_by_f_last: open.saw_last,
         };
+        self.emitted += 1;
         self.events.push(event.clone());
         if self.events.len() > self.max_events {
             let drop = self.events.len() - self.max_events;

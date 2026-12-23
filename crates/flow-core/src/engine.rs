@@ -11,14 +11,14 @@ use crate::candles::{Candle, CandleBuilder};
 use crate::footprint::{FootprintConfig, FOOTPRINT_SCHEMA_VERSION};
 use crate::gex::{DealerConvention, GexEngine, GexProfile};
 use crate::options_flow::{OptionsFlowConfig, OptionsFlowEngine, OptionsPrint};
-use crate::roots::{matches_parent_root, parent_future_root};
+use crate::price_to_f64;
+use crate::roots::parent_future_root;
 use crate::sweeps::{SweepConfig, SweepDetector, SweepEvent};
 use crate::tpo::{TpoEngine, TpoProfile};
 use crate::types::{
     tick_index, Instrument, InstrumentKind, MarketEvent, PricingModel, Quote, Side, Trade,
 };
 use crate::volume_profile::{RollingVolumeProfile, VolumeProfile};
-use crate::price_to_f64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -58,7 +58,7 @@ impl Default for EngineConfig {
             dealer_convention: DealerConvention::CallsPositivePutsNegative,
             pricing_model: PricingModel::Black76,
             event_capacity: 5_000,
-            options_tape_capacity: 10_000,
+            options_tape_capacity: 50_000,
             bar_secs: crate::candles::DEFAULT_BAR_SECS,
         }
     }
@@ -109,6 +109,9 @@ pub struct Snapshot {
 /// Cheap live-update view: tail candles and recent events, with optional heavy sections.
 #[derive(Debug, Clone)]
 pub struct LiveHead {
+    pub offsets: [u64; 4],
+    pub zone_revision: u64,
+    pub analytics: Option<crate::session::SessionAnalytics>,
     pub schema_version: u32,
     pub symbol: String,
     pub root: String,
@@ -147,6 +150,7 @@ fn default_schema_version() -> u32 {
 
 #[derive(Clone)]
 struct FutureState {
+    session: crate::session::SessionTracker,
     def: Instrument,
     candles: CandleBuilder,
     volume: RollingVolumeProfile,
@@ -165,13 +169,18 @@ impl FutureState {
     fn new(def: Instrument, cfg: &EngineConfig) -> Self {
         let tick = def.tick_size;
         Self {
+            session: Default::default(),
             candles: CandleBuilder::with_bar_ns(
                 tick,
                 cfg.footprint,
                 cfg.candle_capacity,
                 u64::from(crate::candles::clamp_bar_secs(cfg.bar_secs)) * 1_000_000_000,
             ),
-            volume: RollingVolumeProfile::new(tick, cfg.volume_window_days, cfg.value_area_fraction),
+            volume: RollingVolumeProfile::new(
+                tick,
+                cfg.volume_window_days,
+                cfg.value_area_fraction,
+            ),
             tpo: TpoEngine::new(tick),
             sweeps: SweepDetector::new(cfg.sweeps, cfg.event_capacity),
             absorption: AbsorptionDetector::new(tick, cfg.absorption, cfg.event_capacity),
@@ -188,6 +197,7 @@ impl FutureState {
 
 #[derive(Clone)]
 pub struct AnalyticsEngine {
+    last_trade: HashMap<u32, u64>,
     cfg: EngineConfig,
     instruments: HashMap<u32, Instrument>,
     futures: HashMap<u32, FutureState>,
@@ -204,6 +214,7 @@ impl AnalyticsEngine {
         let options = OptionsFlowEngine::new(cfg.options_flow, cfg.options_tape_capacity);
         Self {
             cfg,
+            last_trade: HashMap::new(),
             instruments: HashMap::new(),
             futures: HashMap::new(),
             root_to_future: HashMap::new(),
@@ -239,17 +250,15 @@ impl AnalyticsEngine {
                 self.last_ts = self.last_ts.max(book.ts_event);
                 if let Some(fut) = self.futures.get_mut(&book.instrument_id) {
                     fut.book.apply(book);
-                    fut.last_ts = book.ts_event;
-                    if let (Some((bid, bid_sz)), Some((ask, ask_sz))) =
-                        (fut.book.best_bid(), fut.book.best_ask())
-                    {
-                        fut.quote = Some(Quote {
-                            bid_px: bid,
-                            ask_px: ask,
-                            bid_sz,
-                            ask_sz,
-                        });
-                    }
+                    fut.last_ts = fut.last_ts.max(book.ts_event);
+                    let (bid_px, bid_sz) = fut.book.best_bid().unwrap_or((crate::UNDEF_PRICE, 0));
+                    let (ask_px, ask_sz) = fut.book.best_ask().unwrap_or((crate::UNDEF_PRICE, 0));
+                    fut.quote = fut.book.has_depth().then_some(Quote {
+                        bid_px,
+                        bid_sz,
+                        ask_px,
+                        ask_sz,
+                    });
                 }
             }
             MarketEvent::Quote {
@@ -261,10 +270,17 @@ impl AnalyticsEngine {
                 if let Some(fut) = self.futures.get_mut(instrument_id) {
                     fut.quote = Some(quote.clone());
                     fut.book.apply_quote(quote);
-                    fut.last_ts = *ts_event;
+                    fut.last_ts = fut.last_ts.max(*ts_event);
                 } else {
                     self.option_quotes.insert(*instrument_id, quote.clone());
                     self.gex.set_quote(*instrument_id, quote.clone());
+                    if let Some(spot) = self
+                        .instruments
+                        .get(instrument_id)
+                        .and_then(|d| self.resolve_underlying_price(d))
+                    {
+                        self.gex.update_iv(*instrument_id, spot, *ts_event);
+                    }
                 }
             }
             MarketEvent::OpenInterest(oi) => {
@@ -298,18 +314,39 @@ impl AnalyticsEngine {
         }
     }
 
+    // Sequence-sensitive detectors cannot rewind independently. Equal-time fills
+    // are distinct executions and are always accepted in feed order.
+    pub fn accepts_trade(&self, trade: &Trade) -> bool {
+        self.instruments
+            .get(&trade.instrument_id)
+            .is_some_and(|d| d.kind != InstrumentKind::Other && trade.valid_for(d.tick_size))
+            && self
+                .last_trade
+                .get(&trade.instrument_id)
+                .is_none_or(|ts| trade.ts_event >= *ts)
+    }
+
     fn on_trade(&mut self, trade: &Trade) {
+        if !self.accepts_trade(trade) {
+            return;
+        }
+        self.last_trade.insert(trade.instrument_id, trade.ts_event);
         self.last_ts = self.last_ts.max(trade.ts_event);
         let Some(def) = self.instruments.get(&trade.instrument_id).cloned() else {
             return;
         };
         if def.kind.is_option() {
-            let quote = trade_quote(trade).or_else(|| self.option_quotes.get(&trade.instrument_id).cloned());
+            let quote = trade_quote(trade)
+                .or_else(|| self.option_quotes.get(&trade.instrument_id).cloned());
             if let Some(q) = &quote {
                 self.gex.set_quote(trade.instrument_id, q.clone());
             }
             self.gex.set_last(trade.instrument_id, trade.price_f64());
             let underlying_price = self.resolve_underlying_price(&def);
+            if let Some(spot) = underlying_price {
+                self.gex
+                    .update_iv(trade.instrument_id, spot, trade.ts_event);
+            }
             self.options
                 .on_trade(trade, &def, quote.as_ref(), underlying_price);
             return;
@@ -329,7 +366,8 @@ impl AnalyticsEngine {
             fut.last_side_px = Some(trade.price);
         }
         fut.last_price = Some(trade.price);
-        fut.last_ts = trade.ts_event;
+        fut.last_ts = fut.last_ts.max(trade.ts_event);
+        fut.session.on_trade(trade, fut.def.tick_size);
         fut.candles.on_trade(trade, side);
         fut.volume.on_trade(trade, side);
         fut.tpo.on_trade(trade);
@@ -351,38 +389,17 @@ impl AnalyticsEngine {
         }
         let last_price = fut.last_price.map(price_to_f64);
         let spot = last_price.unwrap_or(0.0);
-        let mut gex_engine = self.gex.clone();
-        let gex = gex_engine.profile_for(Some(root), spot, self.last_ts.max(1));
+
+        let gex = self.gex.profile_for(Some(root), spot, self.last_ts.max(1));
         let fut = self.futures.get(&fut_id)?;
         let volume_profile = fut.volume.snapshot();
-        let session = crate::session::build_session_map(&candles, fut.last_ts);
-        let (hvn, lvn) = crate::session::volume_nodes(&volume_profile);
-        let prior = crate::session::prior_day_profile(
-            &candles,
-            fut.def.tick_size,
-            &session.prior_date,
-        );
-        let (old_hvn, _) = crate::session::volume_nodes(&prior);
-        let mut prints: Vec<(u64, f64, &str)> = fut
-            .big_trades
-            .events
-            .iter()
-            .map(|e| (e.ts_event, e.price, "big_trade"))
-            .collect();
-        prints.extend(
-            fut.absorption
-                .events
-                .iter()
-                .map(|e| (e.ts_event, e.price, "absorption")),
-        );
-        prints.extend(
-            fut.absorption
-                .sweep_absorptions
-                .iter()
-                .map(|e| (e.ts_event, e.price, "absorption")),
-        );
-        let confluence =
-            crate::session::confluence_hits(&prints, &session, &hvn, &gex, fut.def.tick_size);
+        let crate::session::SessionAnalytics {
+            session,
+            hvn,
+            lvn,
+            old_hvn,
+            confluence,
+        } = session_analytics(fut, &volume_profile, &gex);
         Some(Snapshot {
             schema_version: FOOTPRINT_SCHEMA_VERSION,
             symbol: fut.def.symbol.clone(),
@@ -397,13 +414,7 @@ impl AnalyticsEngine {
             absorptions: fut.absorption.events.clone(),
             sweep_absorptions: fut.absorption.sweep_absorptions.clone(),
             big_trades: fut.big_trades.events.clone(),
-            options_flow: self
-                .options
-                .tape
-                .iter()
-                .filter(|p| print_matches_root(p, root))
-                .cloned()
-                .collect(),
+            options_flow: self.options.tail(root, usize::MAX),
             gex,
             symbols,
             session,
@@ -423,9 +434,32 @@ impl AnalyticsEngine {
         event_tail: usize,
         parts: LiveHeadParts,
     ) -> Option<LiveHead> {
+        self.live_head_since(root, candle_tail, event_tail, parts, None)
+    }
+
+    /// Limit copies to new events when a subscriber already holds a snapshot.
+    pub fn live_head_since(
+        &self,
+        root: &str,
+        candle_tail: usize,
+        event_tail: usize,
+        parts: LiveHeadParts,
+        previous: Option<([u64; 4], u64)>,
+    ) -> Option<LiveHead> {
         let fut_id = self.front_month_id(root)?;
         let symbols = self.symbol_infos();
         let fut = self.futures.get(&fut_id)?;
+        let offsets = [
+            fut.sweeps.emitted,
+            fut.absorption.emitted,
+            fut.big_trades.emitted,
+            self.options.count(root),
+        ];
+        let tail = |i: usize| {
+            previous.map_or(event_tail, |(old, _)| {
+                event_tail.min(offsets[i].saturating_sub(old[i]) as usize)
+            })
+        };
         let mut candles = fut.candles.candles_tail(candle_tail.max(1));
         for candle in &mut candles {
             candle.footprint.hydrate_from_rows();
@@ -436,13 +470,21 @@ impl AnalyticsEngine {
         let poc = volume_profile.as_ref().map(|vp| vp.poc).unwrap_or(0.0);
         let tpo = if parts.tpo { fut.tpo.snapshot() } else { None };
         let gex = if parts.gex {
-            let mut gex_engine = self.gex.clone();
-            Some(gex_engine.profile_for(Some(root), last_price.unwrap_or(0.0), self.last_ts.max(1)))
+            Some(
+                self.gex
+                    .profile_for(Some(root), last_price.unwrap_or(0.0), self.last_ts.max(1)),
+            )
         } else {
             None
         };
         let fut = self.futures.get(&fut_id)?;
         Some(LiveHead {
+            offsets,
+            zone_revision: fut.absorption.zone_revision,
+            analytics: volume_profile
+                .as_ref()
+                .zip(gex.as_ref())
+                .map(|(vp, g)| session_analytics(fut, vp, g)),
             schema_version: FOOTPRINT_SCHEMA_VERSION,
             symbol: fut.def.symbol.clone(),
             root: fut.def.root.clone(),
@@ -454,23 +496,25 @@ impl AnalyticsEngine {
             candle_count,
             volume_profile,
             tpo,
-            sweeps: tail_clone(&fut.sweeps.events, event_tail),
-            absorptions: tail_clone(&fut.absorption.events, event_tail),
-            sweep_absorptions: tail_clone(&fut.absorption.sweep_absorptions, event_tail.max(24)),
-            big_trades: tail_clone(&fut.big_trades.events, event_tail),
-            options_flow: tail_options(&self.options.tape, root, event_tail.max(16)),
+            sweeps: tail_clone(&fut.sweeps.events, tail(0)),
+            absorptions: tail_clone(&fut.absorption.events, tail(1)),
+            sweep_absorptions: if previous
+                .is_some_and(|(_, rev)| rev == fut.absorption.zone_revision)
+            {
+                vec![]
+            } else {
+                fut.absorption.sweep_absorptions.clone()
+            },
+            big_trades: tail_clone(&fut.big_trades.events, tail(2)),
+            options_flow: self.options.tail(root, tail(3)),
             gex,
             symbols,
             sweeps_len: fut.sweeps.events.len(),
             absorptions_len: fut.absorption.events.len(),
             sweep_absorptions_len: fut.absorption.sweep_absorptions.len(),
             big_trades_len: fut.big_trades.events.len(),
-            options_flow_len: self
-                .options
-                .tape
-                .iter()
-                .filter(|p| print_matches_root(p, root))
-                .count(),
+            options_flow_len: (self.options.count(root) as usize)
+                .min(self.cfg.options_tape_capacity),
         })
     }
 
@@ -564,35 +608,46 @@ fn tail_clone<T: Clone>(items: &[T], n: usize) -> Vec<T> {
     items[start..].to_vec()
 }
 
-fn tail_options(tape: &[OptionsPrint], root: &str, n: usize) -> Vec<OptionsPrint> {
-    let mut out: Vec<OptionsPrint> = tape
+fn session_analytics(
+    fut: &FutureState,
+    vp: &VolumeProfile,
+    gex: &GexProfile,
+) -> crate::session::SessionAnalytics {
+    let (session, old_hvn) = fut.session.snapshot(fut.last_ts, fut.def.tick_size);
+    let (hvn, lvn) = crate::session::volume_nodes(vp);
+    let mut prints: Vec<(u64, f64, &str)> = fut
+        .big_trades
+        .events
         .iter()
-        .rev()
-        .filter(|p| print_matches_root(p, root))
-        .take(n)
-        .cloned()
+        .map(|e| (e.ts_event, e.price, "big_trade"))
         .collect();
-    out.reverse();
-    out
-}
+    prints.extend(
+        fut.absorption
+            .events
+            .iter()
+            .map(|e| (e.ts_event, e.price, "absorption")),
+    );
 
-fn print_matches_root(print: &OptionsPrint, root: &str) -> bool {
-    matches_parent_root(&print.parent_root, root)
-        || matches_parent_root(&print.underlying, root)
-        || matches_parent_root(&print.symbol, root)
-        || print.underlying.starts_with(root)
-        || print.symbol.contains(root)
+    let confluence =
+        crate::session::confluence_hits(&prints, &session, &hvn, gex, fut.def.tick_size);
+    crate::session::SessionAnalytics {
+        session,
+        hvn,
+        lvn,
+        old_hvn,
+        confluence,
+    }
 }
 
 fn trade_quote(trade: &Trade) -> Option<Quote> {
     match (trade.bid_px, trade.ask_px) {
-        (Some(bid), Some(ask)) => Some(Quote {
-            bid_px: bid,
-            ask_px: ask,
+        (None, None) => None,
+        (bid, ask) => Some(Quote {
+            bid_px: bid.unwrap_or(crate::UNDEF_PRICE),
+            ask_px: ask.unwrap_or(crate::UNDEF_PRICE),
             bid_sz: trade.bid_sz.unwrap_or(0),
             ask_sz: trade.ask_sz.unwrap_or(0),
         }),
-        _ => None,
     }
 }
 
@@ -601,10 +656,10 @@ fn classify_future(trade: &Trade, quote: Option<&Quote>, prev: Option<i64>) -> S
         return trade.side;
     }
     if let Some(q) = quote {
-        if trade.price >= q.ask_px {
+        if q.ask_px != crate::UNDEF_PRICE && trade.price >= q.ask_px {
             return Side::Buy;
         }
-        if trade.price <= q.bid_px {
+        if q.bid_px != crate::UNDEF_PRICE && trade.price <= q.bid_px {
             return Side::Sell;
         }
     }
@@ -668,7 +723,10 @@ mod tests {
         assert_eq!(full.candles.len(), 8);
         assert_eq!(head.candle_count, 8);
         assert_eq!(head.candles.len(), 3);
-        assert_eq!(head.candles.last().unwrap().start_ns, full.candles.last().unwrap().start_ns);
+        assert_eq!(
+            head.candles.last().unwrap().start_ns,
+            full.candles.last().unwrap().start_ns
+        );
         assert!(head.volume_profile.is_none());
         assert!(head.gex.is_none());
         assert_eq!(head.last_price, full.last_price);
@@ -758,7 +816,14 @@ mod tests {
         assert_eq!(eom_print.underlying_price, Some(22_140.0));
 
         let es = engine.snapshot("ES", 20);
-        assert!(es.is_none() || es.unwrap().options_flow.iter().all(|p| p.instrument_id != 11 && p.instrument_id != 12));
+        assert!(
+            es.is_none()
+                || es
+                    .unwrap()
+                    .options_flow
+                    .iter()
+                    .all(|p| p.instrument_id != 11 && p.instrument_id != 12)
+        );
     }
 
     #[test]
@@ -860,5 +925,54 @@ mod tests {
         assert_eq!(book.best_ask(), Some((f64_to_price(22_140.25), 9)));
         assert_eq!(book.size_at(Side::Buy, f64_to_price(22_139.50)), 8);
         assert_eq!(book.size_at(Side::Sell, f64_to_price(22_140.75)), 4);
+    }
+
+    #[test]
+    fn invalid_and_out_of_order_trades_have_no_side_effects() {
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1000)));
+        let mut first = trade(2, 100, 100., 1);
+        first.side = Side::None;
+        first.bid_px = Some(crate::UNDEF_PRICE);
+        first.ask_px = Some(f64_to_price(101.));
+        engine.on_event(&MarketEvent::Trade(first));
+        for t in [
+            trade(2, 99, 103., 2),
+            trade(2, 200, 105., 0),
+            trade(2, 300, 2_000_000_000., 1),
+        ] {
+            engine.on_event(&MarketEvent::Trade(t));
+        }
+        let snap = engine.snapshot("NQ", 1).unwrap();
+        assert_eq!(snap.last_price, Some(100.));
+        assert_eq!(snap.last_ts, 100);
+        assert_eq!(snap.cvd, 0);
+        assert_eq!(snap.volume_profile.total_volume, 1);
+        assert_eq!(snap.candles[0].footprint.rows()[0].1, 1);
+    }
+    #[test]
+    fn sweep_absorption_keeps_actual_volume_once() {
+        for size in [3, 10] {
+            let mut engine = AnalyticsEngine::new(EngineConfig::default());
+            engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1000)));
+            for (i, px) in [100., 100.25, 100.5].into_iter().enumerate() {
+                let mut t = trade(2, 100, px, size);
+                if i < 2 {
+                    t.flags = 0;
+                }
+                engine.on_event(&MarketEvent::Trade(t));
+            }
+            engine.on_event(&MarketEvent::Trade(trade(2, 101, 100.25, 1)));
+            let s = engine.snapshot("NQ", 1).unwrap();
+            assert_eq!(s.sweep_absorptions.len(), 1);
+            assert_eq!(
+                s.absorptions
+                    .iter()
+                    .filter(|e| e.from_sweep)
+                    .map(|e| e.aggressive_volume)
+                    .collect::<Vec<_>>(),
+                vec![3 * size]
+            );
+        }
     }
 }

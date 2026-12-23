@@ -100,7 +100,6 @@ struct Cluster {
     aggressor: Side,
     volume: u32,
     displayed_before: u32,
-    last_ts: u64,
     from_sweep: bool,
 }
 
@@ -116,7 +115,9 @@ pub struct AbsorptionDetector {
     tick_size: f64,
     clusters: HashMap<(u32, i64, Side), Cluster>,
     pending_sweeps: Vec<PendingSweep>,
+    pub emitted: u64,
     pub events: Vec<AbsorptionEvent>,
+    pub zone_revision: u64,
     pub sweep_absorptions: Vec<SweepAbsorptionEvent>,
     max_events: usize,
 }
@@ -128,7 +129,9 @@ impl AbsorptionDetector {
             tick_size,
             clusters: HashMap::new(),
             pending_sweeps: Vec::new(),
+            emitted: 0,
             events: Vec::new(),
+            zone_revision: 0,
             sweep_absorptions: Vec::new(),
             max_events,
         }
@@ -149,17 +152,15 @@ impl AbsorptionDetector {
             aggressor: side,
             volume: 0,
             displayed_before: displayed,
-            last_ts: trade.ts_event,
             from_sweep: false,
         });
-        if trade.ts_event.saturating_sub(cluster.last_ts) > self.cfg.window_ns {
+        if trade.ts_event.saturating_sub(cluster.ts_event) > self.cfg.window_ns {
             cluster.ts_event = trade.ts_event;
             cluster.volume = 0;
             cluster.displayed_before = displayed;
             cluster.from_sweep = false;
         }
         cluster.volume = cluster.volume.saturating_add(trade.size);
-        cluster.last_ts = trade.ts_event;
     }
 
     pub fn on_sweep(&mut self, sweep: &SweepEvent, book: &RestingBook) {
@@ -170,22 +171,11 @@ impl AbsorptionDetector {
         let resting = sweep.direction.opposite();
         let displayed = book.size_at(resting, extreme);
         let key = (sweep.instrument_id, extreme, sweep.direction);
-        let cluster = self.clusters.entry(key).or_insert(Cluster {
-            ts_event: sweep.ts_event,
-            instrument_id: sweep.instrument_id,
-            price: extreme,
-            aggressor: sweep.direction,
-            volume: 0,
-            displayed_before: displayed,
-            last_ts: sweep.ts_event,
-            from_sweep: true,
-        });
-        cluster.from_sweep = true;
-        cluster.volume = cluster.volume.max(sweep.total_size);
-        cluster.last_ts = sweep.ts_event;
-        if cluster.displayed_before == 0 {
-            cluster.displayed_before = displayed;
-        }
+        // The pending sweep owns rejection and emits both the zone and its linked event.
+        let displayed = self
+            .clusters
+            .remove(&key)
+            .map_or(displayed, |c| c.displayed_before);
         self.pending_sweeps.push(PendingSweep {
             sweep: sweep.clone(),
             displayed_before: displayed,
@@ -205,16 +195,14 @@ impl AbsorptionDetector {
             if cluster.instrument_id != trade.instrument_id {
                 continue;
             }
-            if trade.ts_event.saturating_sub(cluster.last_ts) > self.cfg.window_ns {
+            if trade.ts_event.saturating_sub(cluster.ts_event) > self.cfg.window_ns {
                 self.try_emit(&cluster, trade, book, false);
                 self.clusters.remove(&key);
                 continue;
             }
-            if cluster.volume < self.cfg.min_aggressive {
-                continue;
-            }
-            let moved = tick_index(trade.price, self.tick_size)
-                - tick_index(cluster.price, self.tick_size);
+
+            let moved =
+                tick_index(trade.price, self.tick_size) - tick_index(cluster.price, self.tick_size);
             let rejected = match cluster.aggressor {
                 Side::Buy => moved <= -self.cfg.reject_ticks,
                 Side::Sell => moved >= self.cfg.reject_ticks,
@@ -323,6 +311,7 @@ impl AbsorptionDetector {
             zone_end_ns: None,
             mitigated: false,
         };
+        self.zone_revision += 1;
         self.sweep_absorptions.push(event);
         if self.sweep_absorptions.len() > self.max_events {
             let drop = self.sweep_absorptions.len() - self.max_events;
@@ -333,9 +322,8 @@ impl AbsorptionDetector {
             instrument_id: sweep.instrument_id,
             price: extreme,
             aggressor: sweep.direction,
-            volume: sweep.total_size.max(self.cfg.min_aggressive),
+            volume: sweep.total_size,
             displayed_before: pending.displayed_before,
-            last_ts: trade.ts_event,
             from_sweep: true,
         };
         self.try_emit(&cluster, trade, book, true);
@@ -358,6 +346,7 @@ impl AbsorptionDetector {
                 Side::None => false,
             };
             if broken {
+                self.zone_revision += 1;
                 zone.mitigated = true;
                 zone.zone_end_ns = Some(trade.ts_event);
             }
@@ -365,7 +354,7 @@ impl AbsorptionDetector {
     }
 
     fn try_emit(&mut self, cluster: &Cluster, trade: &Trade, book: &RestingBook, rejected: bool) {
-        if cluster.volume < self.cfg.min_aggressive || !rejected {
+        if (!cluster.from_sweep && cluster.volume < self.cfg.min_aggressive) || !rejected {
             return;
         }
         let resting = cluster.aggressor.opposite();
@@ -400,6 +389,7 @@ impl AbsorptionDetector {
             from_sweep: cluster.from_sweep,
         };
         let _ = trade;
+        self.emitted += 1;
         self.events.push(event);
         if self.events.len() > self.max_events {
             let drop = self.events.len() - self.max_events;

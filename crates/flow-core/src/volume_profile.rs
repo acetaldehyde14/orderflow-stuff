@@ -47,6 +47,9 @@ impl RollingVolumeProfile {
     }
 
     pub fn on_trade(&mut self, trade: &Trade, side: Side) {
+        if !trade.valid_for(self.tick_size) {
+            return;
+        }
         let day = trade.ts_event / DAY_NS;
         let tick = tick_index(trade.price, self.tick_size);
         let entry = self
@@ -63,7 +66,7 @@ impl RollingVolumeProfile {
                 entry.1 += trade.size as u64 - trade.size as u64 / 2;
             }
         }
-        self.evict(day);
+        self.evict(*self.days.keys().next_back().unwrap());
     }
 
     fn evict(&mut self, latest_day: u64) {
@@ -97,7 +100,13 @@ impl RollingVolumeProfile {
         let max_tick = *merged.keys().next_back().unwrap();
         let mut levels = Vec::new();
         let mut weights = Vec::new();
-        for tick in min_tick..=max_tick {
+        // Avoid allocating billions of empty levels across malformed gaps.
+        let ticks: Box<dyn Iterator<Item = i64> + '_> = if max_tick.abs_diff(min_tick) > 100_000 {
+            Box::new(merged.keys().copied())
+        } else {
+            Box::new(min_tick..=max_tick)
+        };
+        for tick in ticks {
             let (buy, sell) = merged.get(&tick).copied().unwrap_or((0, 0));
             let volume = buy + sell;
             weights.push(volume as f64);
@@ -159,7 +168,11 @@ mod tests {
         assert_eq!(snap.total_volume, 110);
         assert!((snap.poc - 100.50).abs() < 1e-9);
         assert!(snap.val <= snap.poc && snap.poc <= snap.vah);
-        let poc_level = snap.levels.iter().find(|l| (l.price - 100.50).abs() < 1e-9).unwrap();
+        let poc_level = snap
+            .levels
+            .iter()
+            .find(|l| (l.price - 100.50).abs() < 1e-9)
+            .unwrap();
         assert_eq!(poc_level.buy_volume, 80);
         assert_eq!(poc_level.delta, 80);
     }

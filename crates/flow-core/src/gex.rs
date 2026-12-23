@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::greeks::{gamma, implied_vol, year_fraction, PriceInputs};
-use crate::types::{Instrument, InstrumentKind, PricingModel, Quote};
 use crate::price_to_f64;
+use crate::types::{Instrument, InstrumentKind, PricingModel, Quote};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,13 +148,43 @@ impl GexEngine {
         self.profile_for(None, spot, now_ns)
     }
 
-    pub fn profile_for(&mut self, root: Option<&str>, spot: f64, now_ns: u64) -> GexProfile {
+    fn solved_iv(&self, state: &OptionState, spot: f64, now_ns: u64) -> Option<f64> {
+        let strike = state.def.strike?;
+        let t = year_fraction(now_ns, state.def.expiration_ns?);
+        if !spot.is_finite() || spot <= 0. || !strike.is_finite() || strike <= 0. || t <= 0. {
+            return None;
+        }
+        implied_vol(
+            mark_price(state)?,
+            PriceInputs {
+                spot_or_future: spot,
+                strike,
+                rate: self.rate,
+                dividend: self.dividend,
+                vol: state.iv.unwrap_or(0.20),
+                time_years: t,
+                is_call: state.def.kind == InstrumentKind::Call,
+                model: self.model,
+            },
+        )
+        .filter(|iv| iv.is_finite() && *iv > 0.)
+    }
+
+    // Persist at input time so fallback never depends on how often clients poll.
+    pub fn update_iv(&mut self, id: u32, spot: f64, ts: u64) {
+        if let Some(iv) = self
+            .options
+            .get(&id)
+            .and_then(|s| self.solved_iv(s, spot, ts))
+        {
+            self.options.get_mut(&id).unwrap().iv = Some(iv);
+        }
+    }
+
+    pub fn profile_for(&self, root: Option<&str>, spot: f64, now_ns: u64) -> GexProfile {
         let mut by_strike: BTreeMap<i64, StrikeGex> = BTreeMap::new();
-        let ids: Vec<u32> = self.options.keys().copied().collect();
-        for id in ids {
-            let Some(state) = self.options.get(&id).cloned() else {
-                continue;
-            };
+        let mut chain = Vec::new();
+        for state in self.options.values() {
             if let Some(root) = root {
                 let underlying_ok = state
                     .def
@@ -179,26 +209,18 @@ impl GexEngine {
             if t <= 0.0 || state.open_interest <= 0 || spot <= 0.0 {
                 continue;
             }
-            let mark = mark_price(&state);
-            let mut iv = state.iv.unwrap_or(0.20);
-            if let Some(px) = mark {
-                let inp = PriceInputs {
-                    spot_or_future: spot,
-                    strike,
-                    rate: self.rate,
-                    dividend: self.dividend,
-                    vol: iv,
-                    time_years: t,
-                    is_call: state.def.kind == InstrumentKind::Call,
-                    model: self.model,
-                };
-                if let Some(solved) = implied_vol(px, inp) {
-                    iv = solved;
-                }
+            if !spot.is_finite()
+                || strike <= 0.0
+                || !strike.is_finite()
+                || !state.def.multiplier.is_finite()
+                || state.def.multiplier <= 0.0
+            {
+                continue;
             }
-            if let Some(s) = self.options.get_mut(&id) {
-                s.iv = Some(iv);
-            }
+            let iv = self
+                .solved_iv(state, spot, now_ns)
+                .or(state.iv)
+                .unwrap_or(0.20);
             let g = gamma(PriceInputs {
                 spot_or_future: spot,
                 strike,
@@ -210,6 +232,10 @@ impl GexEngine {
                 model: self.model,
             });
             let dollar = g * state.open_interest as f64 * state.def.multiplier * spot * spot * 0.01;
+            if !dollar.is_finite() {
+                continue;
+            }
+            chain.push((state, iv));
             let signed = dollar * self.convention.sign(state.def.kind);
             let key = (strike * 100.0).round() as i64;
             let row = by_strike.entry(key).or_insert(StrikeGex {
@@ -223,11 +249,11 @@ impl GexEngine {
             match state.def.kind {
                 InstrumentKind::Call => {
                     row.call_gex += signed;
-                    row.call_oi += state.open_interest;
+                    row.call_oi = row.call_oi.saturating_add(state.open_interest);
                 }
                 InstrumentKind::Put => {
                     row.put_gex += signed;
-                    row.put_oi += state.open_interest;
+                    row.put_oi = row.put_oi.saturating_add(state.open_interest);
                 }
                 _ => {}
             }
@@ -238,15 +264,15 @@ impl GexEngine {
         let total_net_gex: f64 = strikes.iter().map(|s| s.net_gex).sum();
         let call_wall = strikes
             .iter()
-            .filter(|s| s.strike + 1e-9 >= spot)
+            .filter(|s| s.call_gex != 0.0 && s.strike + 1e-9 >= spot)
             .max_by(|a, b| a.call_gex.abs().partial_cmp(&b.call_gex.abs()).unwrap())
             .map(|s| s.strike);
         let put_wall = strikes
             .iter()
-            .filter(|s| s.strike <= spot + 1e-9)
+            .filter(|s| s.put_gex != 0.0 && s.strike <= spot + 1e-9)
             .max_by(|a, b| a.put_gex.abs().partial_cmp(&b.put_gex.abs()).unwrap())
             .map(|s| s.strike);
-        let zero_gamma = self.zero_gamma(spot, now_ns);
+        let zero_gamma = self.zero_gamma(spot, now_ns, &chain);
         let levels = chart_levels(&strikes, zero_gamma, call_wall, put_wall);
 
         GexProfile {
@@ -263,24 +289,24 @@ impl GexEngine {
         }
     }
 
-    fn zero_gamma(&self, spot: f64, now_ns: u64) -> Option<f64> {
-        if spot <= 0.0 || self.options.is_empty() {
+    fn zero_gamma(&self, spot: f64, now_ns: u64, chain: &[(&OptionState, f64)]) -> Option<f64> {
+        if spot <= 0.0 || chain.is_empty() {
             return None;
         }
         let lo = spot * 0.90;
         let hi = spot * 1.10;
         let steps = 80;
         let mut prev_s = lo;
-        let mut prev_g = self.net_at(lo, now_ns);
+        let mut prev_g = self.net_at(lo, now_ns, chain);
         let mut best: Option<(f64, f64)> = None;
         for i in 1..=steps {
             let s = lo + (hi - lo) * (i as f64) / (steps as f64);
-            let g = self.net_at(s, now_ns);
-            if prev_g == 0.0 {
-                return Some(prev_s);
+            let g = self.net_at(s, now_ns, chain);
+            if g == 0.0 || !g.is_finite() {
+                continue;
             }
-            if prev_g.signum() != g.signum() && g != 0.0 {
-                let root = bisect_root(prev_s, s, prev_g, |x| self.net_at(x, now_ns));
+            if prev_g != 0.0 && prev_g.signum() != g.signum() {
+                let root = bisect_root(prev_s, s, prev_g, |x| self.net_at(x, now_ns, chain));
                 let dist = (root - spot).abs();
                 if best.map(|(d, _)| dist < d).unwrap_or(true) {
                     best = Some((dist, root));
@@ -292,9 +318,9 @@ impl GexEngine {
         best.map(|(_, r)| r)
     }
 
-    fn net_at(&self, spot: f64, now_ns: u64) -> f64 {
+    fn net_at(&self, spot: f64, now_ns: u64, chain: &[(&OptionState, f64)]) -> f64 {
         let mut net = 0.0;
-        for state in self.options.values() {
+        for &(state, iv) in chain {
             let Some(strike) = state.def.strike else {
                 continue;
             };
@@ -305,7 +331,7 @@ impl GexEngine {
             if t <= 0.0 || state.open_interest <= 0 {
                 continue;
             }
-            let iv = state.iv.unwrap_or(0.20);
+
             let g = gamma(PriceInputs {
                 spot_or_future: spot,
                 strike,
@@ -389,8 +415,12 @@ fn chart_levels(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for row in ranked {
-        let is_wall = call_wall.map(|w| (w - row.strike).abs() < 1e-9).unwrap_or(false)
-            || put_wall.map(|w| (w - row.strike).abs() < 1e-9).unwrap_or(false);
+        let is_wall = call_wall
+            .map(|w| (w - row.strike).abs() < 1e-9)
+            .unwrap_or(false)
+            || put_wall
+                .map(|w| (w - row.strike).abs() < 1e-9)
+                .unwrap_or(false);
         if is_wall {
             continue;
         }
@@ -467,7 +497,10 @@ mod tests {
     fn net_gex_walls_and_flip_under_default_convention() {
         let now = 1_700_000_000_000_000_000;
         let exp = now + 30 * 86_400_000_000_000;
-        let mut gex = GexEngine::new(PricingModel::Black76, DealerConvention::CallsPositivePutsNegative);
+        let mut gex = GexEngine::new(
+            PricingModel::Black76,
+            DealerConvention::CallsPositivePutsNegative,
+        );
         // Heavy call OI above spot, heavy put OI below spot.
         for (id, kind, strike, oi) in [
             (1, InstrumentKind::Call, 105.0, 8_000),
@@ -505,8 +538,14 @@ mod tests {
         assert_eq!(profile.call_wall, Some(105.0));
         assert_eq!(profile.put_wall, Some(95.0));
         assert!(profile.assumption.contains("long calls"));
-        assert!(profile.levels.iter().any(|l| l.kind == "call_wall" && l.label.starts_with("CALL WALL")));
-        assert!(profile.levels.iter().any(|l| l.kind == "put_wall" && l.label.starts_with("PUT WALL")));
+        assert!(profile
+            .levels
+            .iter()
+            .any(|l| l.kind == "call_wall" && l.label.starts_with("CALL WALL")));
+        assert!(profile
+            .levels
+            .iter()
+            .any(|l| l.kind == "put_wall" && l.label.starts_with("PUT WALL")));
         if profile.zero_gamma.is_some() {
             assert!(profile.levels.iter().any(|l| l.kind == "gamma_flip"));
         }
@@ -522,7 +561,11 @@ mod tests {
             .count();
         assert_eq!(
             major_count + wall_strikes,
-            profile.strikes.iter().filter(|s| s.net_gex.abs() > 0.0).count(),
+            profile
+                .strikes
+                .iter()
+                .filter(|s| s.net_gex.abs() > 0.0)
+                .count(),
             "chart levels should include every strike with net GEX, not a six-strike cap"
         );
     }
@@ -531,7 +574,10 @@ mod tests {
     fn chart_levels_are_not_capped_at_six_majors() {
         let now = 1_700_000_000_000_000_000;
         let exp = now + 30 * 86_400_000_000_000;
-        let mut gex = GexEngine::new(PricingModel::Black76, DealerConvention::CallsPositivePutsNegative);
+        let mut gex = GexEngine::new(
+            PricingModel::Black76,
+            DealerConvention::CallsPositivePutsNegative,
+        );
         for i in 0..12 {
             let strike = 90.0 + i as f64 * 5.0;
             let call_id = 100 + i;
@@ -572,8 +618,38 @@ mod tests {
             "expected more than six major GEX strikes, got {majors}"
         );
         for strike in &profile.strikes {
-            let listed = profile.levels.iter().any(|lvl| (lvl.price - strike.strike).abs() < 1e-9);
+            let listed = profile
+                .levels
+                .iter()
+                .any(|lvl| (lvl.price - strike.strike).abs() < 1e-9);
             assert!(listed, "missing chart level for strike {}", strike.strike);
         }
+    }
+
+    #[test]
+    fn empty_and_one_sided_chains_have_no_flip() {
+        let mut g = GexEngine::new(
+            PricingModel::Black76,
+            DealerConvention::CallsPositivePutsNegative,
+        );
+        let exp = 30 * 86_400_000_000_000;
+        g.upsert_definition(opt(1, InstrumentKind::Call, 100., exp));
+        assert!(g.profile(100., 1).zero_gamma.is_none());
+        let mut other = opt(2, InstrumentKind::Put, 100., exp);
+        other.root = "NQ".into();
+        other.underlying = Some("NQZ6".into());
+        g.upsert_definition(other);
+        for id in [1, 2] {
+            g.set_open_interest(id, 100);
+        }
+        let p = g.profile_for(Some("ES"), 100., 1);
+        assert!(p.put_wall.is_none() && p.zero_gamma.is_none());
+        assert_eq!(p.call_wall, Some(100.));
+        g.set_last(1, 3.);
+        g.update_iv(1, 100., 1);
+        let iv = g.options[&1].iv.unwrap();
+        g.set_last(1, 1000.);
+        g.update_iv(1, 100., 2);
+        assert_eq!(g.options[&1].iv, Some(iv));
     }
 }

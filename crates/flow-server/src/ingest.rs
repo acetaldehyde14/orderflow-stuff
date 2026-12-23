@@ -48,8 +48,29 @@ pub fn load_sample() -> SampleTape {
 
 pub fn load_dbn_files(paths: &[PathBuf]) -> Result<Vec<MarketEvent>> {
     let mut events = Vec::new();
+    let mut covered = std::collections::HashMap::<u32, Vec<(u64, u64)>>::new();
     for path in paths {
-        events.extend(read_dbn(path)?);
+        let file = read_dbn(path)?;
+        let mut bounds = std::collections::HashMap::new();
+        for e in &file {
+            if let MarketEvent::Trade(t) = e {
+                let b = bounds
+                    .entry(t.instrument_id)
+                    .or_insert((t.ts_event, t.ts_event));
+                b.0 = b.0.min(t.ts_event);
+                b.1 = b.1.max(t.ts_event);
+            }
+        }
+        for (id, (start, end)) in bounds {
+            let windows = covered.entry(id).or_default();
+            anyhow::ensure!(
+                !windows.iter().any(|&(a, b)| a <= end && start <= b),
+                "overlapping DBN trade streams for instrument {id} in {}",
+                path.display()
+            );
+            windows.push((start, end));
+        }
+        events.extend(file);
     }
     events.sort_by_key(|e| match e {
         MarketEvent::Definition(_) => 0,
@@ -106,7 +127,7 @@ pub async fn fetch_historical(
     start: OffsetDateTime,
     end: OffsetDateTime,
     schema: Schema,
-) -> Result<Vec<MarketEvent>> {
+) -> Result<(Vec<MarketEvent>, OffsetDateTime)> {
     let mut client = HistoricalClient::builder()
         .key_from_env()
         .context("DATABENTO_API_KEY is required for Historical API access")?
@@ -116,10 +137,10 @@ pub async fn fetch_historical(
         tracing::warn!(
             "skipping {schema:?} request {start}..{end}: starts at or after Databento available end"
         );
-        return Ok(Vec::new());
+        anyhow::bail!("no available {schema:?} history for {start}..{end}");
     };
     match fetch_historical_with_client(&mut client, dataset, symbols, start, end, schema).await {
-        Ok(events) => Ok(events),
+        Ok(events) => Ok((events, end)),
         Err(err) => {
             let message = format!("{err:#}");
             let Some(retry_end) = retry_end_after_available(start, end, &message) else {
@@ -128,7 +149,18 @@ pub async fn fetch_historical(
             tracing::warn!(
                 "Databento {schema:?} end {end} is after available data; retrying once with end {retry_end}"
             );
-            fetch_historical_with_client(&mut client, dataset, symbols, start, retry_end, schema).await
+            Ok((
+                fetch_historical_with_client(
+                    &mut client,
+                    dataset,
+                    symbols,
+                    start,
+                    retry_end,
+                    schema,
+                )
+                .await?,
+                retry_end,
+            ))
         }
     }
 }
@@ -140,7 +172,10 @@ fn day_chunks(start: OffsetDateTime, end: OffsetDateTime) -> Vec<(OffsetDateTime
     aligned_chunks(start, end, false)
 }
 
-fn hour_chunks(start: OffsetDateTime, end: OffsetDateTime) -> Vec<(OffsetDateTime, OffsetDateTime)> {
+fn hour_chunks(
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+) -> Vec<(OffsetDateTime, OffsetDateTime)> {
     aligned_chunks(start, end, true)
 }
 
@@ -150,21 +185,7 @@ fn aligned_chunks(
     hourly: bool,
 ) -> Vec<(OffsetDateTime, OffsetDateTime)> {
     let mut chunks = Vec::new();
-    let mut cursor = if hourly {
-        OffsetDateTime::from_unix_timestamp(crate::cache::align_hour_secs(start.unix_timestamp()))
-            .unwrap_or(start)
-    } else {
-        start
-            .date()
-            .midnight()
-            .assume_utc()
-    };
-    if cursor > start && !hourly {
-        cursor = start;
-    }
-    if hourly && cursor > start {
-        cursor = start;
-    }
+    let mut cursor = start.to_offset(time::UtcOffset::UTC);
     while cursor < end {
         let next = if hourly {
             let hour = crate::cache::align_hour_secs(cursor.unix_timestamp()) + 3_600;
@@ -175,16 +196,12 @@ fn aligned_chunks(
                 .assume_utc()
         };
         let chunk_end = next.min(end);
-        if chunk_end > cursor {
-            chunks.push((cursor, chunk_end));
-        }
-        cursor = chunk_end;
-        if chunks.len() > 200 {
+        if chunk_end <= cursor {
+            chunks.push((cursor, end));
             break;
         }
-    }
-    if chunks.is_empty() {
-        chunks.push((start, end));
+        chunks.push((cursor, chunk_end));
+        cursor = chunk_end;
     }
     chunks
 }
@@ -374,32 +391,70 @@ pub fn retry_end_after_available(
 }
 
 pub fn definition_fetch_start(start: OffsetDateTime) -> OffsetDateTime {
-    let mut date = start.date();
+    let mut date = start.to_offset(time::UtcOffset::UTC).date();
     while matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday) {
         date = date.previous_day().expect("definition date underflow");
     }
     date.midnight().assume_utc()
 }
 
-pub async fn fetch_historical_bundle(
+#[derive(Debug)]
+pub struct Coverage {
+    pub cache_hit: bool,
+    pub end: OffsetDateTime,
+    pub warnings: Vec<String>,
+}
+
+fn within_window(event: &MarketEvent, start: OffsetDateTime, end: OffsetDateTime) -> bool {
+    let ts = i128::from(event.ts_event());
+    (start.unix_timestamp_nanos()..end.unix_timestamp_nanos()).contains(&ts)
+}
+
+async fn schema_chunk(
     dataset: &str,
-    roots: &[String],
+    symbols: &[String],
+    schema: Schema,
     start: OffsetDateTime,
     end: OffsetDateTime,
+    cache: Option<&crate::cache::DiskCache>,
+    coverage: &mut Coverage,
 ) -> Result<Vec<MarketEvent>> {
-    let mut events = Vec::new();
-    stream_historical_bundle(dataset, roots, start, end, None, |chunk, _, _| {
-        events.extend(chunk);
-        Ok(())
-    })
-    .await?;
-    events.sort_by_key(|e| match e {
-        MarketEvent::Definition(_) => 0,
-        other => other.ts_event(),
-    });
+    let key = crate::cache::chunk_key(
+        dataset,
+        &schema.to_string(),
+        symbols,
+        &start.unix_timestamp_nanos().to_string(),
+        &end.unix_timestamp_nanos().to_string(),
+    );
+    if let Some(cache) = cache {
+        match cache.read_chunk(&key, false) {
+            Ok(Some(events)) => return Ok(events),
+            Err(e) => tracing::warn!("cache read skipped: {e:#}"),
+            Ok(None) => {}
+        }
+    }
+    coverage.cache_hit = false;
+    let (events, actual_end) = fetch_historical(dataset, symbols, start, end, schema).await?;
+    if actual_end < end {
+        coverage.end = coverage.end.min(actual_end);
+        coverage
+            .warnings
+            .push(format!("{schema} limited to {actual_end}"));
+    } else if let Some(cache) = cache {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let complete = if end - start <= time::Duration::hours(1) {
+            crate::cache::chunk_is_complete_hour(end.unix_timestamp(), now)
+        } else {
+            crate::cache::chunk_is_complete_day(end.unix_timestamp(), now)
+        };
+        if let Err(e) = cache.write_chunk(&key, &events, complete) {
+            tracing::warn!("cache write skipped: {e:#}");
+        }
+    }
     Ok(events)
 }
 
+#[cfg(test)]
 pub fn history_chunk_count(start: OffsetDateTime, end: OffsetDateTime) -> u32 {
     let hourly = (end - start).whole_hours() <= 2;
     let chunks = if hourly {
@@ -420,101 +475,72 @@ pub async fn stream_historical_bundle<F>(
     end: OffsetDateTime,
     cache: Option<&crate::cache::DiskCache>,
     mut on_chunk: F,
-) -> Result<bool>
+) -> Result<Coverage>
 where
     F: FnMut(Vec<MarketEvent>, u32, u32) -> Result<()>,
 {
-    let (start, end) = clamp_historical_window(dataset, start, end).await;
-    let fut_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.FUT")).collect();
-    let opt_symbols: Vec<String> = roots.iter().map(|r| format!("{r}.OPT")).collect();
-    let def_start = definition_fetch_start(start);
-    let hourly = (end - start).whole_hours() <= 2;
-    let mut days = if hourly {
+    anyhow::ensure!(start < end, "history start must precede end");
+    let futures: Vec<_> = roots.iter().map(|r| format!("{r}.FUT")).collect();
+    let options: Vec<_> = roots.iter().map(|r| format!("{r}.OPT")).collect();
+    let days = if (end - start).whole_hours() <= 2 {
         hour_chunks(start, end)
     } else {
         day_chunks(start, end)
     };
-    days.reverse();
     let total = days.len() as u32 + 1;
-    let mut cache_hit = cache.map(|c| c.enabled()).unwrap_or(false);
-    let roots_owned: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
-
-    let def_key = crate::cache::aligned_chunk_key(
-        dataset,
-        "definition",
-        &roots_owned,
-        def_start.unix_timestamp(),
-        false,
-    );
-    let mut defs = if let Some(cache) = cache {
-        cache.read_chunk(&def_key, true)?.unwrap_or_default()
-    } else {
-        Vec::new()
+    let mut coverage = Coverage {
+        cache_hit: cache.is_some_and(|c| c.enabled()),
+        end,
+        warnings: vec![],
     };
-    if defs.is_empty() {
-        cache_hit = false;
-        defs.extend(fetch_historical(dataset, &fut_symbols, def_start, end, Schema::Definition).await?);
-        match fetch_historical(dataset, &opt_symbols, def_start, end, Schema::Definition).await {
-            Ok(mut chunk) => defs.append(&mut chunk),
-            Err(err) => tracing::warn!("options definition fetch skipped: {err:#}"),
-        }
-        if let Some(cache) = cache {
-            cache.write_chunk(&def_key, &defs, true)?;
-        }
-    }
-    defs.sort_by_key(|e| match e {
-        MarketEvent::Definition(_) => 0,
-        other => other.ts_event(),
-    });
-    on_chunk(defs, 1, total)?;
-
-    let mut fetched: Vec<(OffsetDateTime, Vec<MarketEvent>)> = Vec::new();
-    for (i, (chunk_start, chunk_end)) in days.into_iter().enumerate() {
-        tracing::info!("fetching GLBX history {chunk_start} .. {chunk_end}");
-        let key = crate::cache::aligned_chunk_key(
-            dataset,
-            if hourly { "hour" } else { "day" },
-            &roots_owned,
-            chunk_start.unix_timestamp(),
-            hourly,
-        );
-        let now_secs = OffsetDateTime::now_utc().unix_timestamp();
-        let complete = if hourly {
-            crate::cache::chunk_is_complete_hour(chunk_end.unix_timestamp(), now_secs)
-        } else {
-            crate::cache::chunk_is_complete_day(chunk_end.unix_timestamp(), now_secs)
-        };
-        let mut chunk = if let Some(cache) = cache {
-            cache.read_chunk(&key, false)?.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if chunk.is_empty() {
-            cache_hit = false;
-            for schema in [Schema::Tbbo, Schema::Mbp10, Schema::Statistics] {
-                chunk.extend(
-                    fetch_historical(dataset, &fut_symbols, chunk_start, chunk_end, schema).await?,
-                );
-            }
-            for schema in [Schema::Tbbo, Schema::Statistics] {
-                match fetch_historical(dataset, &opt_symbols, chunk_start, chunk_end, schema).await {
-                    Ok(mut part) => chunk.append(&mut part),
-                    Err(err) => tracing::warn!("options historical fetch skipped: {err:#}"),
+    // Cache independent, exact schema intervals. A partial result never commits
+    // an entry for a longer request. Release each sorted chunk after ingestion.
+    for (i, (a, b)) in std::iter::once((definition_fetch_start(start), end))
+        .chain(days)
+        .enumerate()
+    {
+        let mut chunk = Vec::new();
+        for (symbols, schemas) in [
+            (
+                &futures,
+                &[Schema::Tbbo, Schema::Mbp10, Schema::Statistics][..],
+            ),
+            (&options, &[Schema::Tbbo, Schema::Statistics][..]),
+        ] {
+            let schemas = if i == 0 {
+                &[Schema::Definition][..]
+            } else {
+                schemas
+            };
+            for &schema in schemas {
+                match schema_chunk(
+                    dataset,
+                    symbols,
+                    schema,
+                    a,
+                    b.min(coverage.end),
+                    cache,
+                    &mut coverage,
+                )
+                .await
+                {
+                    Ok(mut events) => chunk.append(&mut events),
+                    Err(e) if symbols == &options => {
+                        let msg = format!("Options {schema} unavailable for {a}..{b} ({e})");
+                        tracing::warn!("{msg}");
+                        coverage.warnings.push(msg);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            if let Some(cache) = cache {
-                cache.write_chunk(&key, &chunk, complete)?;
-            }
         }
-        chunk.sort_by_key(|e| e.ts_event());
-        fetched.push((chunk_start, chunk));
-        let _ = i;
+        if i != 0 {
+            chunk.retain(|e| within_window(e, a, b.min(coverage.end)));
+            chunk.sort_by_key(MarketEvent::ts_event);
+        }
+        on_chunk(chunk, i as u32 + 1, total)?;
     }
-    fetched.sort_by_key(|(start, _)| *start);
-    for (i, (_, chunk)) in fetched.into_iter().enumerate() {
-        on_chunk(chunk, i as u32 + 2, total)?;
-    }
-    Ok(cache_hit)
+    Ok(coverage)
 }
 
 pub struct LiveFeed {
@@ -530,15 +556,15 @@ impl LiveFeed {
             .build()
             .await?;
         for schema in schemas {
-            client
-                .subscribe(
-                    Subscription::builder()
-                        .symbols(symbols.to_vec())
-                        .schema(*schema)
-                        .stype_in(SType::Parent)
-                        .build(),
-                )
-                .await?;
+            let mut subscription = Subscription::builder()
+                .symbols(symbols.to_vec())
+                .schema(*schema)
+                .stype_in(SType::Parent)
+                .build();
+            if *schema == Schema::Definition {
+                subscription.start = Some(OffsetDateTime::UNIX_EPOCH);
+            }
+            client.subscribe(subscription).await?;
         }
         client.start().await?;
         Ok(Self { client })
@@ -652,8 +678,13 @@ pub fn live_depth_schema(use_mbp1: bool) -> Schema {
     }
 }
 
-pub fn live_schemas(depth: Schema) -> [Schema; 4] {
-    [Schema::Tbbo, depth, Schema::Definition, Schema::Statistics]
+pub fn live_schemas(depth: Schema) -> Vec<Schema> {
+    // MBP-1 already carries executions. Its wire records overlap TBBO.
+    let mut schemas = vec![Schema::Definition, depth, Schema::Statistics];
+    if depth != Schema::Mbp1 {
+        schemas.push(Schema::Tbbo);
+    }
+    schemas
 }
 
 /// Exponential reconnect delay: 2s, 4s, 8s, then capped at 15s.
@@ -670,8 +701,8 @@ pub fn simulated_live_batch(seq: u64, ts_event: u64, es_px: f64, nq_px: f64) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        available_end_for_schemas, clamp_history_window, definition_fetch_start, history_chunk_count,
-        parse_available_end, retry_end_after_available,
+        available_end_for_schemas, clamp_history_window, definition_fetch_start,
+        history_chunk_count, parse_available_end, retry_end_after_available,
     };
     use databento::dbn::Schema;
     use databento::historical::metadata::DatasetRange;
@@ -845,7 +876,10 @@ mod tests {
         let heartbeat = SystemMsg::heartbeat(1);
         let rec = RecordRef::from(&heartbeat);
         match classify_live_record(rec) {
-            LiveRecordAction::System { heartbeat: true, message } => {
+            LiveRecordAction::System {
+                heartbeat: true,
+                message,
+            } => {
                 assert_eq!(message, "Heartbeat");
             }
             other => panic!("expected heartbeat SystemMsg, got {other:?}"),
@@ -854,9 +888,7 @@ mod tests {
 
     #[test]
     fn mbp10_authorization_error_falls_back_to_mbp1() {
-        use super::{
-            is_mbp10_unauthorized, live_depth_schema, live_schemas, HISTORY_SCHEMAS,
-        };
+        use super::{is_mbp10_unauthorized, live_depth_schema, live_schemas, HISTORY_SCHEMAS};
         use databento::dbn::Schema;
 
         assert!(is_mbp10_unauthorized("Not authorized for mbp-10 schema"));
@@ -868,12 +900,7 @@ mod tests {
         assert_eq!(live_depth_schema(true), Schema::Mbp1);
         assert_eq!(
             live_schemas(Schema::Mbp1),
-            [
-                Schema::Tbbo,
-                Schema::Mbp1,
-                Schema::Definition,
-                Schema::Statistics
-            ]
+            [Schema::Definition, Schema::Mbp1, Schema::Statistics]
         );
         assert!(HISTORY_SCHEMAS.contains(&Schema::Mbp10));
         assert!(!HISTORY_SCHEMAS.contains(&Schema::Mbp1));
@@ -883,6 +910,27 @@ mod tests {
         let day_start = datetime!(2026-12-17 15:30:00 UTC);
         let day_end = datetime!(2026-12-18 15:30:00 UTC);
         assert!(history_chunk_count(day_start, day_end) >= 2);
+    }
+
+    #[test]
+    fn exact_chunk_boundaries_and_utc_dates() {
+        let a = datetime!(2026-12-18 14:30 UTC);
+        let b = a + time::Duration::hours(1);
+        let chunks = super::hour_chunks(a, b);
+        assert_eq!(chunks[0].0, a);
+        assert_eq!(chunks.last().unwrap().1, b);
+        assert_eq!(
+            super::day_chunks(
+                a.replace_time(time::Time::MIDNIGHT),
+                a.replace_time(time::Time::MIDNIGHT) + time::Duration::days(202)
+            )
+            .len(),
+            202
+        );
+        assert_eq!(
+            definition_fetch_start(datetime!(2026-12-18 02:00 +08)),
+            datetime!(2026-12-17 00:00 UTC)
+        );
     }
 
     #[test]
@@ -897,4 +945,3 @@ mod tests {
         assert_eq!(live_reconnect_backoff(8), Duration::from_secs(15));
     }
 }
-

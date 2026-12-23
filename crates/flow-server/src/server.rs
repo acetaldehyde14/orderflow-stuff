@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
+
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::cache::{CacheConfig, DiskCache};
@@ -26,19 +25,17 @@ use crate::history::{
     candle_limit_for, clamp_candles, globex_history_window, lookback_start_ns, resolve_lookback,
     Lookback, DEFAULT_VISIBLE_BARS, MAX_CANDLES,
 };
-use crate::live_delta::{
-    init_cursor, maybe_live_delta, snapshot_message, EnvelopeMeta, LiveCursor,
-};
-use crate::live_merge::{merge_live_buffer, TradeDeduper};
 use crate::ingest::{
-    api_key_present, fetch_historical_bundle, history_chunk_count, is_mbp10_unauthorized,
-    live_depth_from_env, live_depth_schema, live_reconnect_backoff, live_schemas, load_dbn_files,
-    load_sample, simulated_live_batch, stream_historical_bundle, LiveFeed,
+    api_key_present, is_mbp10_unauthorized, live_depth_from_env, live_depth_schema,
+    live_reconnect_backoff, live_schemas, load_dbn_files, load_sample, simulated_live_batch,
+    stream_historical_bundle, LiveFeed,
 };
+use crate::live_delta::{init_cursor, snapshot_message, EnvelopeMeta, LiveCursor};
+use crate::live_merge::Journal;
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
 
 const RANGE_LRU_CAP: usize = 2;
-const LIVE_LRU_CAP: usize = 1;
+
 const DEFAULT_SYMBOL: &str = "NQ";
 
 #[derive(Clone)]
@@ -52,32 +49,37 @@ pub struct ServeOptions {
 #[derive(Clone)]
 struct AppState {
     inner: Arc<RwLock<Runtime>>,
-    tx: broadcast::Sender<String>,
+    // Coalescible wake-ups only. Each connection tracks its own root and offsets.
+    tx: broadcast::Sender<()>,
     control: Arc<Mutex<()>>,
     loads: Arc<LoadCoordinator>,
 }
 
-#[derive(Clone)]
 struct LoadedRange {
-    engine: Arc<AnalyticsEngine>,
+    history: AnalyticsEngine,
+    live: Option<AnalyticsEngine>,
+    lookback: Lookback,
     source: String,
     note: String,
+    warning: Option<String>,
     cache_hit: bool,
-    bar_secs: u32,
+    generation: u64,
+    end: u64,
+}
+impl LoadedRange {
+    fn view(&self) -> &AnalyticsEngine {
+        self.live.as_ref().unwrap_or(&self.history)
+    }
 }
 
 struct Runtime {
     ranges: RangeLru<LoadedRange>,
-    engine: Arc<AnalyticsEngine>,
-    live_engine: Arc<AnalyticsEngine>,
-    live_buffer: Vec<MarketEvent>,
-    backfilling: bool,
-    history_end_ns: u64,
-    trade_deduper: TradeDeduper,
+    journal: Journal,
+    generation: u64,
     mode: String,
     source: String,
     live_seq: u64,
-    live_cursors: HashMap<String, LiveCursor>,
+    sim_clock: u64,
     live_feed: String,
     live_error: Option<String>,
     last_live_recv: Option<Instant>,
@@ -85,22 +87,34 @@ struct Runtime {
     nq_px: f64,
     note: String,
     lookback: Lookback,
-    loaded_lookback: Lookback,
     bar_secs: u32,
     loading: bool,
     progress: LoadProgress,
     cache: DiskCache,
     dbn: Vec<PathBuf>,
     force_sample: bool,
-    replay: ReplayKind,
 }
 
-#[derive(Clone)]
-enum ReplayKind {
-    Sample,
-    Dbn,
-    Databento,
-    Empty,
+impl Runtime {
+    fn current(&self) -> Option<&LoadedRange> {
+        self.ranges.peek(native_bar_secs(self.bar_secs))
+    }
+    fn ready(&self, native: u32, range: Lookback) -> Option<&LoadedRange> {
+        self.ranges
+            .peek(native)
+            .filter(|v| v.lookback.hours >= range.hours)
+    }
+    fn update_feed(&mut self) {
+        self.live_error = None;
+        self.last_live_recv = None;
+        self.live_feed = match (self.mode.as_str(), self.source.as_str()) {
+            ("historical", _) | (_, "dbn") => "idle",
+            (_, "sample") => "simulated",
+            _ => "connecting",
+        }
+        .into();
+        refresh_live_note(self);
+    }
 }
 
 #[derive(Serialize)]
@@ -129,17 +143,6 @@ struct Status {
 
 #[derive(Deserialize)]
 struct SnapshotQuery {
-    symbol: Option<String>,
-    candles: Option<usize>,
-    range: Option<String>,
-    lookback_hours: Option<u32>,
-    bar_secs: Option<String>,
-    refresh: Option<bool>,
-    cache: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct HistoryQuery {
     symbol: Option<String>,
     candles: Option<usize>,
     range: Option<String>,
@@ -186,64 +189,86 @@ pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
         .route_service("/", ServeFile::new(index))
         .fallback_service(ServeDir::new(static_dir))
         .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(check_origin))
         .with_state(state);
 
     tracing::info!("Flowline listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
 fn empty_runtime(opts: &ServeOptions) -> Runtime {
     Runtime {
         ranges: RangeLru::new(RANGE_LRU_CAP),
-        engine: Arc::new(AnalyticsEngine::new(EngineConfig::default())),
-        live_engine: Arc::new(AnalyticsEngine::new(EngineConfig::default())),
-        live_buffer: Vec::new(),
-        backfilling: true,
-        history_end_ns: 0,
-        trade_deduper: TradeDeduper::default(),
+        journal: Journal::default(),
+        generation: 0,
         mode: "live".into(),
         source: "loading".into(),
-        live_seq: 1,
-        live_cursors: HashMap::new(),
+        live_seq: 0,
+        sim_clock: 0,
         live_feed: "connecting".into(),
         live_error: None,
         last_live_recv: None,
-        es_px: 6125.0,
-        nq_px: 22140.0,
+        es_px: 6125.,
+        nq_px: 22140.,
         note: "Starting Flowline…".into(),
         lookback: opts.lookback,
-        loaded_lookback: Lookback::hours(0),
         bar_secs: DEFAULT_BAR_SECS,
         loading: true,
         progress: LoadProgress::loading(DEFAULT_SYMBOL, &opts.lookback.label(), "startup", 0, 1),
         cache: DiskCache::new(opts.cache.clone()),
         dbn: opts.dbn.clone(),
         force_sample: opts.force_sample,
-        replay: ReplayKind::Empty,
     }
 }
 
 fn spawn_bootstrap(state: AppState, opts: ServeOptions) {
     tokio::spawn(async move {
-        maybe_simulate_delay().await;
+        if let Err(err) = ensure_range(
+            &state,
+            DEFAULT_SYMBOL,
+            opts.lookback,
+            DEFAULT_BAR_SECS,
+            false,
+            true,
+        )
+        .await
         {
-            let tape = load_sample();
-            let mut rt = state.inner.write().await;
-            let engine = live_engine_mut(&mut rt);
-            for event in &tape.events {
-                if matches!(event, MarketEvent::Definition(_)) {
-                    engine.on_event(event);
-                }
-            }
-            rt.engine = Arc::clone(&rt.live_engine);
-        }
-        if let Err(err) = ensure_range(&state, DEFAULT_SYMBOL, opts.lookback, false, None, true).await {
             tracing::warn!("background bootstrap failed: {err:#}");
         }
     });
+}
+
+async fn check_origin(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let headers = req.headers();
+    let host = headers
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    let foreign = headers.get("origin").is_some_and(|o| {
+        o.to_str()
+            .ok()
+            .and_then(|s| s.split_once("://"))
+            .is_none_or(|(_, origin)| origin != host)
+    }) || headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site == "cross-site");
+    let remote_allowed = std::env::var("FLOWLINE_ALLOW_REMOTE").as_deref() == Ok("1");
+    if req.uri().path().starts_with("/api/")
+        && (foreign || (!peer.ip().is_loopback() && !remote_allowed))
+    {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
 }
 
 async fn maybe_simulate_delay() {
@@ -254,38 +279,33 @@ async fn maybe_simulate_delay() {
     }
 }
 
-fn snapshot_for(rt: &mut Runtime, symbol: &str, candles: usize) -> Option<Snapshot> {
-    snapshot_for_bars(rt, symbol, candles, rt.bar_secs)
-}
-
-fn snapshot_for_bars(
-    rt: &mut Runtime,
+fn snapshot_for(
+    engine: &AnalyticsEngine,
     symbol: &str,
-    candles: usize,
+    range: Lookback,
     bar_secs: u32,
+    limit: usize,
 ) -> Option<Snapshot> {
-    let mut snap = rt.engine.snapshot(symbol, MAX_CANDLES)?;
-    if rt.mode == "historical" {
-        let last = snap
-            .candles
-            .last()
-            .map(|c| c.start_ns)
-            .unwrap_or(snap.last_ts);
-        let start_ns = lookback_start_ns(last, rt.lookback);
-        snap.candles.retain(|c| c.start_ns >= start_ns);
-        snap.sweeps.retain(|e| e.ts_event >= start_ns);
-        snap.absorptions.retain(|e| e.ts_event >= start_ns);
-        snap.sweep_absorptions.retain(|e| e.ts_event >= start_ns);
-        snap.big_trades.retain(|e| e.ts_event >= start_ns);
-        snap.options_flow.retain(|p| p.ts_event >= start_ns);
+    let native = engine.config().bar_secs;
+    let factor = usize::try_from(bar_secs / native).ok()?;
+    if factor == 0 || bar_secs % native != 0 {
+        return None;
     }
-    let engine_bar = clamp_bar_secs(rt.engine.config().bar_secs);
-    let bar_secs = clamp_bar_secs(bar_secs);
-    if bar_secs != engine_bar && bar_secs > engine_bar && bar_secs % engine_bar == 0 {
+    let mut snap = engine.snapshot(symbol, limit.saturating_mul(factor).min(MAX_CANDLES))?;
+    let start = lookback_start_ns(snap.last_ts, range);
+    snap.candles.retain(|c| c.start_ns >= start);
+    snap.sweeps.retain(|e| e.ts_event >= start);
+    snap.absorptions.retain(|e| e.ts_event >= start);
+    snap.sweep_absorptions
+        .retain(|e| e.ts_event >= start || e.zone_end_ns.is_none_or(|end| end >= start));
+    snap.big_trades.retain(|e| e.ts_event >= start);
+    snap.options_flow.retain(|e| e.ts_event >= start);
+    snap.confluence.retain(|e| e.ts_event >= start);
+    if factor > 1 {
         snap.candles = aggregate_candles(&snap.candles, bar_secs);
     }
-    if snap.candles.len() > candles {
-        snap.candles = snap.candles.split_off(snap.candles.len() - candles);
+    if snap.candles.len() > limit {
+        snap.candles = snap.candles.split_off(snap.candles.len() - limit);
     }
     Some(snap)
 }
@@ -310,12 +330,15 @@ fn native_bar_secs(requested: u32) -> u32 {
 }
 
 fn wants_databento_live(rt: &Runtime) -> bool {
-    rt.mode == "live" && api_key_present() && !rt.force_sample && rt.dbn.is_empty()
+    rt.mode == "live"
+        && matches!(rt.source.as_str(), "databento" | "cache")
+        && api_key_present()
+        && !rt.force_sample
+        && rt.dbn.is_empty()
 }
 
 fn live_age_ms(rt: &Runtime) -> Option<u64> {
-    rt.last_live_recv
-        .map(|at| at.elapsed().as_millis() as u64)
+    rt.last_live_recv.map(|at| at.elapsed().as_millis() as u64)
 }
 
 fn refresh_live_note(rt: &mut Runtime) {
@@ -334,7 +357,8 @@ fn refresh_live_note(rt: &mut Runtime) {
             if let Some(err) = rt.live_error.as_deref() {
                 format!("LIVE · simulated after Databento error: {err}")
             } else if !api_key_present() {
-                "LIVE · simulated tick stream on the built-in sample. No DATABENTO_API_KEY is set.".into()
+                "LIVE · simulated tick stream on the built-in sample. No DATABENTO_API_KEY is set."
+                    .into()
             } else {
                 "LIVE · simulated tick stream".into()
             }
@@ -379,11 +403,12 @@ fn spawn_live_loop(state: AppState) {
                 if databento.is_none() {
                     {
                         let mut rt = state.inner.write().await;
-                        rt.source = "databento".into();
+
                         rt.live_feed = "connecting".into();
                         rt.live_error = None;
                         refresh_live_note(&mut rt);
                     }
+                    let _ = state.tx.send(());
                     let depth = live_depth_schema(use_mbp1);
                     match LiveFeed::connect(
                         "GLBX.MDP3",
@@ -419,6 +444,7 @@ fn spawn_live_loop(state: AppState) {
                             rt.live_error = Some(message);
                             refresh_live_note(&mut rt);
                             drop(rt);
+                            let _ = state.tx.send(());
                             tokio::time::sleep(live_reconnect_backoff(reconnect_failures)).await;
                             reconnect_failures = reconnect_failures.saturating_add(1);
                             continue;
@@ -431,9 +457,15 @@ fn spawn_live_loop(state: AppState) {
                     match tokio::time::timeout(Duration::from_millis(50), feed.next_event()).await {
                         Ok(Ok(Some(event))) => {
                             batch.push(event);
-                            let drain_until = tokio::time::Instant::now() + Duration::from_millis(20);
+                            let drain_until =
+                                tokio::time::Instant::now() + Duration::from_millis(20);
                             while tokio::time::Instant::now() < drain_until {
-                                match tokio::time::timeout(Duration::from_millis(1), feed.next_event()).await {
+                                match tokio::time::timeout(
+                                    Duration::from_millis(1),
+                                    feed.next_event(),
+                                )
+                                .await
+                                {
                                     Ok(Ok(Some(event))) => batch.push(event),
                                     Ok(Ok(None)) => {
                                         disconnect = Some("Databento live session closed".into());
@@ -461,6 +493,10 @@ fn spawn_live_loop(state: AppState) {
                         apply_events(&state, &batch).await;
                         reconnect_failures = 0;
                         let mut rt = state.inner.write().await;
+                        if !wants_databento_live(&rt) {
+                            databento = None;
+                            continue;
+                        }
                         rt.last_live_recv = Some(Instant::now());
                         rt.live_feed = "streaming".into();
                         refresh_live_note(&mut rt);
@@ -484,28 +520,27 @@ fn spawn_live_loop(state: AppState) {
                         rt.live_error = Some(message);
                         refresh_live_note(&mut rt);
                         drop(rt);
+                        let _ = state.tx.send(());
                         tokio::time::sleep(live_reconnect_backoff(reconnect_failures)).await;
                         reconnect_failures = reconnect_failures.saturating_add(1);
                     }
                 }
                 if last_broadcast.elapsed() >= Duration::from_millis(50) {
-                    broadcast_live_deltas(&state).await;
+                    let _ = state.tx.send(());
                     last_broadcast = Instant::now();
                 }
             } else {
                 databento = None;
                 {
                     let mut rt = state.inner.write().await;
-                    if rt.backfilling || rt.engine.roots().is_empty() {
+                    if rt.mode != "live" || rt.source != "sample" {
                         drop(rt);
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                     rt.live_seq += 1;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(rt.engine.last_ts() + 350_000_000);
+                    rt.sim_clock += 350_000_000;
+                    let now = rt.sim_clock;
                     let batch = simulated_live_batch(rt.live_seq, now, rt.es_px, rt.nq_px);
                     apply_live_batch(&mut rt, &batch);
                     refresh_prices(&mut rt);
@@ -516,7 +551,7 @@ fn spawn_live_loop(state: AppState) {
                     }
                     refresh_live_note(&mut rt);
                 }
-                broadcast_live_deltas(&state).await;
+                let _ = state.tx.send(());
                 tokio::time::sleep(Duration::from_millis(350)).await;
             }
         }
@@ -525,195 +560,69 @@ fn spawn_live_loop(state: AppState) {
 
 async fn apply_events(state: &AppState, events: &[MarketEvent]) {
     let mut rt = state.inner.write().await;
+    if !wants_databento_live(&rt) {
+        return;
+    }
     apply_live_batch(&mut rt, events);
     refresh_prices(&mut rt);
     rt.last_live_recv = Some(Instant::now());
 }
 
-fn live_engine_mut(rt: &mut Runtime) -> &mut AnalyticsEngine {
-    if Arc::get_mut(&mut rt.live_engine).is_none() {
-        rt.live_engine = Arc::new((*rt.live_engine).clone());
-    }
-    Arc::get_mut(&mut rt.live_engine).expect("live engine is uniquely owned")
-}
-
 fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
-    let mut accepted = Vec::with_capacity(events.len());
-    for event in events {
-        if rt.trade_deduper.accept(event) {
-            accepted.push(event.clone());
+    rt.journal.record(events);
+    for view in rt.ranges.values_mut() {
+        if let Some(engine) = &mut view.live {
+            for event in events {
+                if matches!(event, MarketEvent::Definition(_)) || event.ts_event() >= view.end {
+                    engine.on_event(event);
+                }
+            }
         }
-    }
-    if accepted.is_empty() {
-        return;
-    }
-    if rt.backfilling {
-        rt.live_buffer.extend(accepted.iter().cloned());
-        if rt.live_buffer.len() > 250_000 {
-            let drop = rt.live_buffer.len() - 250_000;
-            rt.live_buffer.drain(0..drop);
-        }
-    }
-    live_engine_mut(rt).on_events(&accepted);
-    if rt.mode == "live" {
-        rt.engine = Arc::clone(&rt.live_engine);
     }
 }
 
 fn refresh_prices(rt: &mut Runtime) {
-    if let Some(px) = rt.engine.last_price_for("ES") {
-        rt.es_px = px;
-    }
-    if let Some(px) = rt.engine.last_price_for("NQ") {
-        rt.nq_px = px;
+    if let Some(view) = rt.current() {
+        let engine = view.view();
+        let (es, nq) = (engine.last_price_for("ES"), engine.last_price_for("NQ"));
+        rt.es_px = es.unwrap_or(rt.es_px);
+        rt.nq_px = nq.unwrap_or(rt.nq_px);
     }
 }
 
-fn envelope_meta(rt: &Runtime) -> EnvelopeMeta {
+fn envelope_meta(rt: &Runtime, native: u32, range: Lookback) -> EnvelopeMeta {
+    let view = rt.ready(native, range);
+    let loading = view.is_none() && rt.progress.error.is_none();
+    let note = if loading {
+        rt.progress.progress_stage.clone()
+    } else if rt.mode == "live" && rt.source != "dbn" {
+        rt.note.clone()
+    } else {
+        view.map_or_else(|| rt.note.clone(), |v| v.note.clone())
+    };
     EnvelopeMeta {
+        generation: view.map_or(rt.generation, |v| v.generation),
+        native_bar_secs: native,
         mode: rt.mode.clone(),
-        source: rt.source.clone(),
-        note: rt.note.clone(),
-        range: rt.lookback.label(),
-        loading: rt.loading,
+        source: view.map_or_else(|| rt.source.clone(), |v| v.source.clone()),
+        note,
+        range: range.label(),
+        loading,
         progress_stage: rt.progress.progress_stage.clone(),
         chunks_completed: rt.progress.chunks_completed,
         chunks_total: rt.progress.chunks_total,
-        cache_hit: rt.progress.cache_hit,
+        cache_hit: view.is_some_and(|v| v.cache_hit),
         cache_enabled: rt.cache.enabled(),
-        error: rt.progress.error.clone(),
+        error: rt
+            .progress
+            .error
+            .clone()
+            .or_else(|| view.and_then(|v| v.warning.clone())),
         visible_bars: DEFAULT_VISIBLE_BARS,
         live_feed: rt.live_feed.clone(),
         live_error: rt.live_error.clone(),
         last_live_age_ms: live_age_ms(rt),
     }
-}
-
-fn reset_live_cursors(rt: &mut Runtime) {
-    rt.live_cursors.clear();
-}
-
-fn ensure_cursor(rt: &mut Runtime, symbol: &str) -> u64 {
-    if let Some(cursor) = rt.live_cursors.get(symbol) {
-        if cursor.initialized {
-            return cursor.seq;
-        }
-    }
-    let seq = rt
-        .live_cursors
-        .get(symbol)
-        .map(|c| c.seq)
-        .unwrap_or(0)
-        .max(1);
-    if let Some(cursor) = init_cursor(&rt.engine, symbol, seq, Instant::now()) {
-        let seq = cursor.seq;
-        rt.live_cursors.insert(symbol.to_string(), cursor);
-        seq
-    } else {
-        seq
-    }
-}
-
-async fn broadcast_snapshot(state: &AppState) {
-    let payloads = {
-        let mut rt = state.inner.write().await;
-        reset_live_cursors(&mut rt);
-        let mut out = Vec::new();
-        for symbol in ["ES", "NQ"] {
-            if let Some(payload) = ws_snapshot_payload(&mut rt, symbol) {
-                out.push(payload);
-            }
-        }
-        out
-    };
-    for payload in payloads {
-        let _ = state.tx.send(payload);
-    }
-}
-
-async fn broadcast_live_deltas(state: &AppState) {
-    if state.tx.receiver_count() == 0 {
-        return;
-    }
-    let payloads = {
-        let mut rt = state.inner.write().await;
-        if rt.mode != "live" {
-            return;
-        }
-        let meta = envelope_meta(&rt);
-        let now = Instant::now();
-        let symbols: Vec<String> = rt.engine.roots();
-        let mut out = Vec::new();
-        for symbol in symbols {
-            if !rt
-                .live_cursors
-                .get(&symbol)
-                .map(|c| c.initialized)
-                .unwrap_or(false)
-            {
-                let _ = ensure_cursor(&mut rt, &symbol);
-            }
-            let Some(cursor) = rt.live_cursors.get(&symbol).cloned() else {
-                continue;
-            };
-            if let Some((next, payload)) = maybe_live_delta(&rt.engine, &symbol, &cursor, &meta, now)
-            {
-                rt.live_cursors.insert(symbol, next);
-                out.push(payload);
-            }
-        }
-        out
-    };
-    for payload in payloads {
-        let _ = state.tx.send(payload);
-    }
-}
-
-fn ws_snapshot_payload(rt: &mut Runtime, symbol: &str) -> Option<String> {
-    let limit = candle_limit_for(rt.lookback, rt.engine.config().bar_secs);
-    let snap = snapshot_for_bars(rt, symbol, limit, rt.engine.config().bar_secs)?;
-    let seq = ensure_cursor(rt, symbol);
-    Some(snapshot_message(&envelope_meta(rt), &snap, seq))
-}
-
-fn envelope_json(rt: &mut Runtime, symbol: &str, ws: bool) -> String {
-    if ws {
-        return ws_snapshot_payload(rt, symbol).unwrap_or_else(|| {
-            serde_json::json!({
-                "type": "snapshot",
-                "symbol": symbol,
-                "mode": rt.mode,
-                "source": rt.source,
-                "note": rt.note,
-                "loading": rt.loading,
-                "data": serde_json::Value::Null,
-            })
-            .to_string()
-        });
-    }
-    let limit = candle_limit_for(rt.lookback, rt.bar_secs);
-    let snap = snapshot_for(rt, symbol, limit);
-    serde_json::json!({
-        "mode": rt.mode,
-        "source": rt.source,
-        "note": rt.note,
-        "range": rt.lookback.label(),
-        "bar_secs": rt.bar_secs,
-        "loading": rt.loading,
-        "progress_stage": rt.progress.progress_stage,
-        "chunks_completed": rt.progress.chunks_completed,
-        "chunks_total": rt.progress.chunks_total,
-        "cache_hit": rt.progress.cache_hit,
-        "cache_enabled": rt.cache.enabled(),
-        "error": rt.progress.error,
-        "visible_bars": DEFAULT_VISIBLE_BARS,
-        "live_feed": rt.live_feed,
-        "live_error": rt.live_error,
-        "last_live_age_ms": live_age_ms(rt),
-        "schema_version": snap.as_ref().map(|s| s.schema_version).unwrap_or(2),
-        "snapshot": snap,
-    })
-    .to_string()
 }
 
 async fn health() -> impl IntoResponse {
@@ -728,8 +637,8 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         source: rt.source.clone(),
         databento_configured: api_key_present(),
         note: rt.note.clone(),
-        symbols: rt.engine.roots(),
-        last_ts: rt.engine.last_ts(),
+        symbols: rt.current().map(|v| v.view().roots()).unwrap_or_default(),
+        last_ts: rt.current().map_or(0, |v| v.view().last_ts()),
         range: rt.lookback.label(),
         loading: rt.loading,
         candle_limit: candle_limit_for(rt.lookback, rt.bar_secs),
@@ -739,7 +648,11 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         cache_hit: rt.progress.cache_hit,
         cache_enabled: rt.cache.enabled(),
         cache_dir: rt.cache.dir().display().to_string(),
-        error: rt.progress.error.clone(),
+        error: rt
+            .progress
+            .error
+            .clone()
+            .or_else(|| rt.current().and_then(|v| v.warning.clone())),
         live_feed: rt.live_feed.clone(),
         live_error: rt.live_error.clone(),
         last_live_age_ms: live_age_ms(&rt),
@@ -747,187 +660,132 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
-async fn snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQuery>) -> impl IntoResponse {
-    let symbol = q.symbol.clone().unwrap_or_else(|| DEFAULT_SYMBOL.into());
-    let refresh = q.refresh.unwrap_or(false);
-    let requested_lookback = if q.range.is_some() || q.lookback_hours.is_some() {
-        Some(resolve_lookback(q.range.as_deref(), q.lookback_hours))
+async fn snapshot(
+    State(state): State<AppState>,
+    Query(q): Query<SnapshotQuery>,
+) -> impl IntoResponse {
+    request_view(&state, q, false).await
+}
+
+async fn history(
+    State(state): State<AppState>,
+    Query(q): Query<SnapshotQuery>,
+) -> impl IntoResponse {
+    request_view(&state, q, true).await
+}
+
+fn failure(error: impl std::fmt::Display) -> axum::response::Response {
+    (
+        axum::http::StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({"error":error.to_string()})),
+    )
+        .into_response()
+}
+
+async fn request_view(state: &AppState, q: SnapshotQuery, wait: bool) -> axum::response::Response {
+    let symbol = q
+        .symbol
+        .unwrap_or_else(|| DEFAULT_SYMBOL.into())
+        .to_uppercase();
+    let range = if q.range.is_some() || q.lookback_hours.is_some() {
+        resolve_lookback(q.range.as_deref(), q.lookback_hours)
     } else {
-        None
+        state.inner.read().await.lookback
     };
-    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
-        if let Err(err) = ensure_bar_secs(&state, &symbol, bar_secs).await {
-            tracing::warn!("bar timeframe rebuild failed: {err:#}");
-        }
+    let width = parse_requested_bar_secs(q.bar_secs.as_deref()).unwrap_or(DEFAULT_BAR_SECS);
+    let refresh = q.refresh.unwrap_or(false) || q.cache == Some(false);
+    let native = native_bar_secs(width);
+    if let Err(e) = ensure_range(state, &symbol, range, native, refresh, wait || refresh).await {
+        return failure(e);
     }
-    if let Some(range) = requested_lookback {
-        if let Err(err) = ensure_range(&state, &symbol, range, refresh, q.cache, false).await {
-            tracing::warn!("history range expand failed: {err:#}");
-        }
-    } else {
-        let lookback = { state.inner.read().await.lookback };
-        if let Err(err) = ensure_range(&state, &symbol, lookback, refresh, q.cache, false).await {
-            tracing::warn!("history load failed: {err:#}");
-        }
-    }
-    let mut rt = state.inner.write().await;
-    if let Some(range) = requested_lookback {
-        rt.lookback = range;
-    }
-    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
-        rt.bar_secs = bar_secs;
-    } else {
-        rt.bar_secs = clamp_bar_secs(rt.engine.config().bar_secs);
-    }
-    let candles = q
+    let limit = q
         .candles
-        .map(|n| clamp_candles(Some(n), rt.lookback))
-        .unwrap_or_else(|| candle_limit_for(rt.lookback, rt.bar_secs));
-    snapshot_response(&mut rt, &symbol, candles)
+        .map(|n| clamp_candles(Some(n), range))
+        .unwrap_or_else(|| candle_limit_for(range, width));
+    snapshot_response(state, &symbol, range, width, limit).await
 }
 
 async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> impl IntoResponse {
+    if !matches!(body.mode.as_str(), "live" | "historical") {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
     let _guard = state.control.lock().await;
-    let mode = if body.mode.eq_ignore_ascii_case("live") {
-        "live"
-    } else {
-        "historical"
+    let (range, width) = {
+        let mut rt = state.inner.write().await;
+        if rt.mode != body.mode {
+            rt.mode = body.mode;
+            rt.journal = Journal::default();
+            rt.live_seq = 0;
+            rt.generation += 1;
+            let generation = rt.generation;
+            let live = rt.mode == "live" && rt.source != "dbn";
+            for view in rt.ranges.values_mut() {
+                view.generation = generation;
+                view.live = live.then(|| view.history.clone());
+            }
+            if let Some(view) = rt.current() {
+                let (note, end) = (view.note.clone(), view.end);
+                rt.note = note;
+                rt.sim_clock = end;
+            }
+            refresh_prices(&mut rt);
+            rt.update_feed();
+        }
+        (rt.lookback, rt.bar_secs)
     };
-        if mode == "historical" {
-        let lookback = { state.inner.read().await.lookback };
-        let symbol = body.symbol.clone().unwrap_or_else(|| DEFAULT_SYMBOL.into());
-        let _ = ensure_range(&state, &symbol, lookback, false, None, true).await;
-        let mut rt = state.inner.write().await;
-        rt.ranges.set_capacity(RANGE_LRU_CAP);
-        if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
-            if let Some(loaded) = rt.ranges.get_cloned(hours) {
-                rt.engine = loaded.engine;
-                rt.source = loaded.source;
-                rt.note = loaded.note;
-                refresh_prices(&mut rt);
-            }
-        }
-    }
-    {
-        let mut rt = state.inner.write().await;
-        rt.mode = mode.to_string();
-        if mode == "live" {
-            rt.engine = Arc::clone(&rt.live_engine);
-            rt.ranges.set_capacity(LIVE_LRU_CAP);
-            if wants_databento_live(&rt) {
-                rt.source = "databento".into();
-                rt.live_feed = "connecting".into();
-                rt.live_error = None;
-                refresh_live_note(&mut rt);
-            } else if rt.source == "loading" {
-                rt.live_feed = "connecting".into();
-                refresh_live_note(&mut rt);
-            } else {
-                rt.source = "sample".into();
-                rt.live_feed = "simulated".into();
-                rt.live_error = None;
-                refresh_live_note(&mut rt);
-            }
-        } else {
-            rt.live_feed = "idle".into();
-            rt.live_error = None;
-            if rt.source == "sample" {
-                rt.note = "Historical replay of the built-in sample tape.".into();
-            }
-        }
-    }
+    let _ = state.tx.send(());
     let symbol = body.symbol.unwrap_or_else(|| DEFAULT_SYMBOL.into());
-    let mut rt = state.inner.write().await;
-    let candles = candle_limit_for(rt.lookback, rt.bar_secs);
-    snapshot_response(&mut rt, &symbol, candles)
+    snapshot_response(
+        &state,
+        &symbol,
+        range,
+        width,
+        candle_limit_for(range, width),
+    )
+    .await
 }
 
-async fn history(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
-    let lookback = if q.range.is_some() || q.lookback_hours.is_some() {
-        resolve_lookback(q.range.as_deref(), q.lookback_hours)
-    } else {
-        Lookback::default_serve()
+#[derive(Serialize)]
+struct ResponseBody {
+    #[serde(flatten)]
+    meta: EnvelopeMeta,
+    bar_secs: u32,
+    schema_version: u32,
+    snapshot: Option<Snapshot>,
+}
+
+async fn snapshot_response(
+    state: &AppState,
+    symbol: &str,
+    range: Lookback,
+    width: u32,
+    limit: usize,
+) -> axum::response::Response {
+    let native = native_bar_secs(width);
+    let (meta, snapshot) = {
+        let rt = state.inner.read().await;
+        let snapshot = rt
+            .ready(native, range)
+            .and_then(|v| snapshot_for(v.view(), symbol, range, width, limit));
+        (envelope_meta(&rt, native, range), snapshot)
     };
-    let symbol = q.symbol.clone().unwrap_or_else(|| DEFAULT_SYMBOL.into());
-    let refresh = q.refresh.unwrap_or(false) || q.cache == Some(false);
-    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
-        if let Err(err) = ensure_bar_secs(&state, &symbol, bar_secs).await {
-            tracing::warn!("bar timeframe rebuild failed: {err:#}");
+    if snapshot.is_none() && !meta.loading {
+        if let Some(err) = meta.error {
+            return failure(err);
         }
-        let mut rt = state.inner.write().await;
-        rt.bar_secs = bar_secs;
-    }
-    if let Err(err) = ensure_range(&state, &symbol, lookback, refresh, q.cache, true).await {
         return (
-            axum::http::StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": format!("history load failed: {err:#}")})),
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":format!("unknown symbol {symbol}")})),
         )
             .into_response();
     }
-    let mut rt = state.inner.write().await;
-    rt.lookback = lookback;
-    if let Some(bar_secs) = parse_requested_bar_secs(q.bar_secs.as_deref()) {
-        rt.bar_secs = bar_secs;
-    } else {
-        rt.bar_secs = clamp_bar_secs(rt.engine.config().bar_secs);
-    }
-    let candles = q
-        .candles
-        .map(|n| clamp_candles(Some(n), rt.lookback))
-        .unwrap_or_else(|| candle_limit_for(rt.lookback, rt.bar_secs));
-    snapshot_response(&mut rt, &symbol, candles)
-}
-
-fn snapshot_response(rt: &mut Runtime, symbol: &str, candles: usize) -> axum::response::Response {
-    match snapshot_for(rt, symbol, candles) {
-        Some(snap) => Json(serde_json::json!({
-            "mode": rt.mode,
-            "source": rt.source,
-            "note": rt.note,
-            "range": rt.lookback.label(),
-            "bar_secs": rt.bar_secs,
-            "loading": rt.loading,
-            "progress_stage": rt.progress.progress_stage,
-            "chunks_completed": rt.progress.chunks_completed,
-            "chunks_total": rt.progress.chunks_total,
-            "cache_hit": rt.progress.cache_hit,
-            "cache_enabled": rt.cache.enabled(),
-            "error": rt.progress.error,
-            "visible_bars": DEFAULT_VISIBLE_BARS,
-            "live_feed": rt.live_feed,
-            "live_error": rt.live_error,
-            "last_live_age_ms": live_age_ms(rt),
-            "schema_version": snap.schema_version,
-            "snapshot": snap,
-        }))
-        .into_response(),
-        None if rt.loading => Json(serde_json::json!({
-            "mode": rt.mode,
-            "source": rt.source,
-            "note": rt.note,
-            "range": rt.lookback.label(),
-            "bar_secs": rt.bar_secs,
-            "loading": true,
-            "progress_stage": rt.progress.progress_stage,
-            "chunks_completed": rt.progress.chunks_completed,
-            "chunks_total": rt.progress.chunks_total,
-            "cache_hit": rt.progress.cache_hit,
-            "cache_enabled": rt.cache.enabled(),
-            "error": rt.progress.error,
-            "live_feed": rt.live_feed,
-            "live_error": rt.live_error,
-            "last_live_age_ms": live_age_ms(rt),
-            "visible_bars": DEFAULT_VISIBLE_BARS,
-            "schema_version": flow_core::FOOTPRINT_SCHEMA_VERSION,
-            "snapshot": serde_json::Value::Null,
-        }))
-        .into_response(),
-        None => (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("unknown symbol {symbol}")})),
-        )
-            .into_response(),
-    }
+    Json(ResponseBody {
+        meta,
+        bar_secs: width,
+        schema_version: flow_core::FOOTPRINT_SCHEMA_VERSION,
+        snapshot,
+    })
+    .into_response()
 }
 
 async fn cache_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -939,534 +797,357 @@ async fn cache_status(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn cache_control(State(state): State<AppState>, Json(body): Json<CacheBody>) -> impl IntoResponse {
+async fn cache_control(
+    State(state): State<AppState>,
+    Json(body): Json<CacheBody>,
+) -> impl IntoResponse {
+    let _guard = state.control.lock().await;
+    let cache = state.inner.read().await.cache.clone();
+    let cleared = if body.clear.unwrap_or(false) {
+        match tokio::task::spawn_blocking(move || cache.clear()).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return failure(e),
+            Err(e) => return failure(e),
+        }
+    } else {
+        0
+    };
     let mut rt = state.inner.write().await;
     if let Some(enabled) = body.enabled {
         rt.cache.set_enabled(enabled);
     }
-    let mut cleared = 0;
-    if body.clear.unwrap_or(false) {
-        cleared = rt.cache.clear().unwrap_or(0);
-    }
-    Json(serde_json::json!({
-        "enabled": rt.cache.enabled(),
-        "dir": rt.cache.dir().display().to_string(),
-        "cleared": cleared,
-    }))
-}
-
-async fn ensure_bar_secs(state: &AppState, symbol: &str, requested: u32) -> Result<()> {
-    let requested = clamp_bar_secs(requested);
-    let native = native_bar_secs(requested);
-    let (lookback, current_native) = {
-        let mut rt = state.inner.write().await;
-        rt.bar_secs = requested;
-        (rt.lookback, clamp_bar_secs(rt.engine.config().bar_secs))
-    };
-    if current_native == native {
-        return Ok(());
-    }
-    ensure_range(state, symbol, lookback, false, None, false).await
+    Json(serde_json::json!({"enabled":rt.cache.enabled(),"dir":rt.cache.dir().display().to_string(),"cleared":cleared})).into_response()
 }
 
 async fn ensure_range(
     state: &AppState,
     symbol: &str,
-    lookback: Lookback,
+    range: Lookback,
+    native: u32,
     refresh: bool,
-    cache_override: Option<bool>,
     wait: bool,
 ) -> Result<()> {
-    let lookback = lookback.clamp();
+    let range = range.clamp();
     {
         let mut rt = state.inner.write().await;
-        let _ = cache_override;
-        if !refresh {
-            if let Some(hours) = rt.ranges.longest_at_least(lookback.hours) {
-                if let Some(loaded) = rt.ranges.get_cloned(hours) {
-                    if loaded.bar_secs == native_bar_secs(rt.bar_secs) {
-                        rt.lookback = lookback;
-                        rt.loaded_lookback = Lookback::hours(hours);
-                        if rt.mode == "live" {
-                            // Never replace the live engine with a stale history LRU entry.
-                            rt.engine = Arc::clone(&rt.live_engine);
-                            rt.loading = rt.backfilling;
-                            return Ok(());
-                        }
-                        rt.engine = loaded.engine;
-                        rt.source = loaded.source.clone();
-                        rt.note = loaded.note;
-                        rt.loading = false;
-                        rt.progress = LoadProgress {
-                            cache_hit: loaded.cache_hit,
-                            source: loaded.source.clone(),
-                            ..LoadProgress::idle(symbol, &lookback.label(), &loaded.source)
-                        };
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        if rt.mode == "live" {
-            rt.backfilling = true;
-        }
-        rt.lookback = lookback;
-    }
-
-    let (mut rx, started) = state
-        .loads
-        .join_or_start(
-            symbol,
-            &lookback.label(),
-            LoadProgress::loading(symbol, &lookback.label(), "queued", 0, 1),
-        )
-        .await;
-    if started {
-        let state = state.clone();
-        let symbol = symbol.to_string();
-        tokio::spawn(async move {
-            let result = load_range(&state, &symbol, lookback, refresh).await;
-            let progress = match &result {
-                Ok(()) => {
-                    let rt = state.inner.read().await;
-                    rt.progress.clone()
-                }
-                Err(err) => LoadProgress {
-                    loading: false,
-                    error: Some(err.to_string()),
-                    source: "sample".into(),
-                    ..LoadProgress::idle(&symbol, &lookback.label(), "sample")
-                },
-            };
-            state.loads.finish(&symbol, &lookback.label(), progress).await;
-        });
-    }
-    if !wait {
-        let progress = rx.borrow().clone();
-        let mut rt = state.inner.write().await;
-        if !progress.loading && !rt.engine.roots().is_empty() {
+        if !refresh && rt.ready(native, range).is_some() {
+            rt.ranges.touch_if_present(native);
+            rt.lookback = range;
+            rt.bar_secs = native;
             return Ok(());
         }
-        if rt.engine.roots().is_empty() || progress.loading {
-            rt.progress = progress.clone();
-            rt.loading = true;
-            rt.note = format_progress_note(&progress);
-            rt.source = "loading".into();
-        }
-        return Ok(());
     }
-    loop {
-        let progress = rx.borrow().clone();
-        {
-            let mut rt = state.inner.write().await;
-            rt.progress = progress.clone();
-            rt.loading = progress.loading;
-            if progress.loading {
-                rt.note = format_progress_note(&progress);
-                rt.source = "loading".into();
+    let key = format!("{}-{native}-{refresh}", range.label());
+    let initial = LoadProgress::loading(symbol, &range.label(), "queued", 0, 1);
+    let (mut rx, started) = state.loads.join_or_start(symbol, &key, initial).await;
+    if started {
+        let state = state.clone();
+        let symbol = symbol.to_owned();
+        tokio::spawn(async move {
+            // Serialize publication and mode changes. Live ingestion continues while building.
+            let _guard = state.control.lock().await;
+            let result = if !refresh && state.inner.read().await.ready(native, range).is_some() {
+                Ok(())
+            } else {
+                load_range(&state, &symbol, range, native, refresh, &key).await
+            };
+            let progress = {
+                let mut rt = state.inner.write().await;
+                rt.loading = false;
+                if let Err(e) = result {
+                    rt.progress = LoadProgress::idle(&symbol, &range.label(), &rt.source);
+                    rt.progress.error = Some(format!("{e:#}"));
+                    if rt.current().is_none() {
+                        rt.source = "error".into();
+                    }
+                }
+                rt.progress.clone()
+            };
+            state.loads.finish(&symbol, &key, progress).await;
+            let _ = state.tx.send(());
+        });
+    }
+    if wait {
+        loop {
+            let p = rx.borrow_and_update().clone();
+            if !p.loading {
+                if let Some(err) = p.error {
+                    anyhow::bail!(err);
+                }
+                break;
             }
-        }
-        let _ = broadcast_progress(state).await;
-        if !progress.loading {
-            if let Some(err) = progress.error {
-                anyhow::bail!(err);
-            }
-            break;
-        }
-        if rx.changed().await.is_err() {
-            break;
+            rx.changed().await.context("load cancelled")?;
         }
     }
     Ok(())
 }
 
-fn format_progress_note(progress: &LoadProgress) -> String {
-    let source = match progress.progress_stage.as_str() {
-        "sample" => "sample tape",
-        "dbn" => "DBN files",
-        "cache" => "cache",
-        "queued" | "starting" | "startup" => "history",
-        _ if progress.cache_hit => "cache",
-        _ => "Databento",
-    };
-    if progress.chunks_total > 0 {
-        format!(
-            "Loading {} {} from {} ({}/{} chunks)…",
-            progress.symbol,
-            progress.range.to_uppercase(),
-            source,
-            progress.chunks_completed,
-            progress.chunks_total
-        )
-    } else {
-        format!(
-            "Loading {} {} ({})…",
-            progress.symbol,
-            progress.range.to_uppercase(),
-            progress.progress_stage
-        )
-    }
-}
-
-async fn broadcast_progress(state: &AppState) -> Result<()> {
-    let payload = {
-        let mut rt = state.inner.write().await;
-        envelope_json(&mut rt, DEFAULT_SYMBOL, true)
-    };
-    let _ = state.tx.send(payload);
-    Ok(())
-}
-
-async fn load_range(state: &AppState, symbol: &str, lookback: Lookback, refresh: bool) -> Result<()> {
-    maybe_simulate_delay().await;
-    let (dbn, force_sample, cache) = {
-        let rt = state.inner.read().await;
-        (rt.dbn.clone(), rt.force_sample, rt.cache.clone())
-    };
-    publish(state, symbol, lookback, "starting", 0, 1).await;
-
-    if !dbn.is_empty() {
-        publish(state, symbol, lookback, "dbn", 0, 1).await;
-        let events = load_dbn_files(&dbn)?;
-        return finish_engine(
-            state,
-            symbol,
-            lookback,
-            events,
-            "dbn",
-            format!("Replayed {} local DBN file(s).", dbn.len()),
-            false,
-            ReplayKind::Dbn,
-        )
-        .await;
-    }
-
-    if !force_sample && api_key_present() {
-        match load_databento_streaming(state, symbol, lookback, &cache, refresh).await {
-            Ok((engine, cache_hit, note)) => {
-                return finish_loaded(
-                    state,
-                    symbol,
-                    lookback,
-                    engine,
-                    if cache_hit { "cache" } else { "databento" },
-                    note,
-                    cache_hit,
-                    ReplayKind::Databento,
-                )
-                .await;
-            }
-            Err(err) => {
-                tracing::warn!("Databento historical fetch failed, falling back to sample: {err:#}");
-                let tape = load_sample();
-                return finish_engine(
-                    state,
-                    symbol,
-                    lookback,
-                    tape.events,
-                    "sample",
-                    format!("Databento historical fetch failed ({err}); using sample data."),
-                    false,
-                    ReplayKind::Sample,
-                )
-                .await;
-            }
-        }
-    }
-
-    publish(state, symbol, lookback, "sample", 0, 1).await;
-    let tape = load_sample();
-    finish_engine(
-        state,
-        symbol,
-        lookback,
-        tape.events,
-        "sample",
-        "Built-in ES/NQ sample tape. Set DATABENTO_API_KEY to use Databento.".into(),
-        false,
-        ReplayKind::Sample,
-    )
-    .await
-}
-
-async fn load_databento_streaming(
+async fn load_range(
     state: &AppState,
     symbol: &str,
-    lookback: Lookback,
-    cache: &DiskCache,
+    range: Lookback,
+    native: u32,
     refresh: bool,
-) -> Result<(AnalyticsEngine, bool, String)> {
-    let (start, end) = globex_history_window(OffsetDateTime::now_utc(), lookback);
-    let (start, end) = crate::ingest::clamp_historical_window("GLBX.MDP3", start, end).await;
-    let roots = preferred_roots(symbol);
-    let total = history_chunk_count(start, end);
-    publish(state, symbol, lookback, "databento", 0, total).await;
-    state.loads.fetches.bump();
-
-    let cache = if refresh {
-        let mut bypass = cache.clone();
-        bypass.set_enabled(false);
-        bypass
-    } else {
-        cache.clone()
+    key: &str,
+) -> Result<()> {
+    let (dbn, force_sample, mut cache) = {
+        let mut rt = state.inner.write().await;
+        rt.loading = true;
+        rt.progress = LoadProgress::loading(symbol, &range.label(), "starting", 0, 1);
+        (rt.dbn.clone(), rt.force_sample, rt.cache.clone())
     };
-
-    let native = {
-        let rt = state.inner.read().await;
-        native_bar_secs(rt.bar_secs)
-    };
-    let mut engine = AnalyticsEngine::new(engine_config(native));
-    let state_progress = state.clone();
-    let symbol_owned = symbol.to_string();
-    let cache_hit = stream_historical_bundle(
-        "GLBX.MDP3",
-        &roots,
-        start,
-        end,
-        Some(&cache),
-        |chunk, done, total| {
-            engine.on_events(&chunk);
-            let progress = LoadProgress::loading(
-                &symbol_owned,
-                &lookback.label(),
-                "databento",
-                done,
-                total,
-            );
-            let state_progress = state_progress.clone();
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    state_progress
-                        .loads
-                        .publish(&symbol_owned, &lookback.label(), progress.clone())
-                        .await;
-                    let mut rt = state_progress.inner.write().await;
-                    rt.loading = true;
-                    rt.backfilling = true;
-                    rt.source = "loading".into();
-                    rt.progress = progress;
-                    rt.note = format_progress_note(&rt.progress);
-                    if rt.mode == "live" {
-                        rt.engine = Arc::clone(&rt.live_engine);
-                    }
-                    refresh_prices(&mut rt);
-                });
-            });
-            Ok(())
-        },
-    )
-    .await?;
-
-    if engine.roots().is_empty() {
-        anyhow::bail!("Databento returned no rows");
+    maybe_simulate_delay().await;
+    if refresh {
+        cache.set_enabled(false);
     }
-
-    // Load the other parent in the background of this same range so ES/NQ stay aligned.
-    let other: Vec<String> = ["ES", "NQ"]
-        .into_iter()
-        .filter(|root| !roots.iter().any(|r| r == root))
-        .map(|s| s.to_string())
-        .collect();
-    if !other.is_empty() {
-        let _ = stream_historical_bundle(
+    let mut warning = None;
+    let mut hit = false;
+    let mut source = "sample";
+    let mut note = "Built-in ES/NQ sample tape.".to_string();
+    let mut end = 0;
+    let mut history = AnalyticsEngine::new(engine_config(native));
+    let mut coverage_range = range;
+    if !dbn.is_empty() {
+        source = "dbn";
+        note = format!("Replayed {} local DBN file(s).", dbn.len());
+        history = tokio::task::spawn_blocking(move || -> Result<_> {
+            history.on_events(&load_dbn_files(&dbn)?);
+            Ok(history)
+        })
+        .await??;
+        anyhow::ensure!(
+            history
+                .roots()
+                .iter()
+                .any(|r| history.last_price_for(r).is_some()),
+            "DBN replay contains no usable futures trades"
+        );
+        coverage_range = Lookback::days(7);
+    } else if !force_sample && api_key_present() {
+        let (a, b) = globex_history_window(OffsetDateTime::now_utc(), range);
+        let (a, b) = crate::ingest::clamp_historical_window("GLBX.MDP3", a, b).await;
+        state.loads.fetches.bump();
+        // Both roots share one ordered window, including the same exclusive
+        // watermark. An options failure is never cached as a complete schema.
+        let result = stream_historical_bundle(
             "GLBX.MDP3",
-            &other,
-            start,
-            end,
+            &["ES".into(), "NQ".into()],
+            a,
+            b,
             Some(&cache),
             |chunk, done, total| {
-                engine.on_events(&chunk);
-                let _ = done;
-                let _ = total;
+                tokio::task::block_in_place(|| history.on_events(&chunk));
+                let progress =
+                    LoadProgress::loading(symbol, &range.label(), "databento", done, total);
+                if let Ok(mut rt) = state.inner.try_write() {
+                    rt.progress = progress.clone();
+                }
+                let loads = state.loads.clone();
+                let (symbol, key) = (symbol.to_owned(), key.to_owned());
+                tokio::spawn(async move {
+                    loads.publish(&symbol, &key, progress).await;
+                });
                 Ok(())
             },
         )
-        .await;
+        .await
+        .and_then(|c| {
+            anyhow::ensure!(
+                history.last_price_for(symbol).is_some(),
+                "no usable {symbol} futures trades"
+            );
+            Ok(c)
+        });
+        match result {
+            Ok(mut c) => {
+                end = u64::try_from(c.end.unix_timestamp_nanos())?;
+                for root in ["NQ", "ES"] {
+                    if history.last_price_for(root).is_none() {
+                        c.warnings.push(format!("{root} history unavailable"));
+                    }
+                }
+                if !c.warnings.is_empty() {
+                    warning = Some(c.warnings.join(". "));
+                    anyhow::ensure!(
+                        state.inner.read().await.current().is_none(),
+                        "Incomplete reload. Keeping previous data. {}",
+                        warning.as_deref().unwrap_or_default()
+                    );
+                }
+                hit = c.cache_hit;
+                source = if hit { "cache" } else { "databento" };
+                note = format!(
+                    "Loaded {} of GLBX.MDP3 history from {source}.",
+                    range.label()
+                );
+            }
+            Err(e) => {
+                anyhow::ensure!(
+                    state.inner.read().await.current().is_none(),
+                    "History reload failed. Keeping previous data. {e:#}"
+                );
+                warning = Some(format!(
+                    "Databento history failed ({e}). Using sample data."
+                ));
+                history = AnalyticsEngine::new(engine_config(native));
+            }
+        }
     }
-
-    let note = if cache_hit {
-        format!("Loaded {} of GLBX.MDP3 history from cache.", lookback.label())
-    } else {
-        format!(
-            "Loaded {} of GLBX.MDP3 history from Databento.",
-            lookback.label()
-        )
-    };
-    Ok((engine, cache_hit, note))
-}
-
-fn preferred_roots(symbol: &str) -> Vec<String> {
-    let root = symbol.trim().to_ascii_uppercase();
-    if root.starts_with("NQ") {
-        vec!["NQ".into()]
-    } else {
-        vec!["ES".into()]
+    if source == "sample" {
+        (history, end) = tokio::task::spawn_blocking(move || {
+            let tape = load_sample();
+            history.on_events(&tape.events);
+            (history, tape.end_ns)
+        })
+        .await?;
+        coverage_range = Lookback::days(7);
     }
-}
-
-async fn finish_engine(
-    state: &AppState,
-    symbol: &str,
-    lookback: Lookback,
-    events: Vec<MarketEvent>,
-    source: &str,
-    note: String,
-    cache_hit: bool,
-    replay: ReplayKind,
-) -> Result<()> {
-    let native = {
-        let rt = state.inner.read().await;
-        native_bar_secs(rt.bar_secs)
-    };
-    let mut engine = AnalyticsEngine::new(engine_config(native));
-    engine.on_events(&events);
-    drop(events);
-    finish_loaded(state, symbol, lookback, engine, source, note, cache_hit, replay).await
-}
-
-async fn finish_loaded(
-    state: &AppState,
-    symbol: &str,
-    lookback: Lookback,
-    engine: AnalyticsEngine,
-    source: &str,
-    note: String,
-    cache_hit: bool,
-    replay: ReplayKind,
-) -> Result<()> {
+    let live_mode = state.inner.read().await.mode == "live" && source != "dbn";
+    let mut live = live_mode.then(|| history.clone());
     let mut rt = state.inner.write().await;
-    let history_end = engine.last_ts();
-    let history_arc = Arc::new(engine.clone());
+    let source_changed = rt.source != source
+        && !matches!(
+            (rt.source.as_str(), source),
+            ("databento", "cache") | ("cache", "databento")
+        );
+    if source_changed {
+        rt.journal = Journal::default();
+        rt.ranges = RangeLru::new(RANGE_LRU_CAP);
+        rt.sim_clock = end;
+        rt.live_seq = 0;
+    }
+    if let Some(engine) = live.as_mut() {
+        rt.journal.replay(engine, end)?;
+    }
+    rt.generation += 1;
+    let generation = rt.generation;
     rt.ranges.insert(
-        lookback.hours,
+        native,
         LoadedRange {
-            engine: history_arc,
-            source: source.to_string(),
+            history,
+            live,
+            source: source.into(),
             note: note.clone(),
-            cache_hit,
-            bar_secs: clamp_bar_secs(engine.config().bar_secs),
+            warning,
+            lookback: coverage_range,
+            cache_hit: hit,
+            generation,
+            end,
         },
     );
-    if rt.mode == "live" {
-        rt.ranges.set_capacity(LIVE_LRU_CAP);
-        let mut merged = engine;
-        let buffered = std::mem::take(&mut rt.live_buffer);
-        merge_live_buffer(&mut merged, buffered, history_end);
-        rt.live_engine = Arc::new(merged);
-        rt.engine = Arc::clone(&rt.live_engine);
-        rt.history_end_ns = history_end;
-        rt.backfilling = false;
-    } else {
-        rt.engine = Arc::new(engine);
-        rt.backfilling = false;
-    }
-    rt.lookback = lookback;
-    rt.loaded_lookback = lookback;
-    rt.loading = false;
-    rt.replay = replay;
-    if rt.mode == "live" {
-        if wants_databento_live(&rt) {
-            rt.source = "databento".into();
-            if rt.live_feed == "idle" {
-                rt.live_feed = "connecting".into();
-            }
-        } else {
-            rt.source = "sample".into();
-            rt.live_feed = "simulated".into();
-        }
-        refresh_live_note(&mut rt);
-    } else {
-        rt.source = source.to_string();
-        rt.note = note;
-    }
+    rt.bar_secs = native;
+    rt.lookback = range;
+    rt.source = source.into();
+    rt.note = note;
     rt.progress = LoadProgress {
-        cache_hit,
-        ..LoadProgress::idle(symbol, &lookback.label(), source)
+        cache_hit: hit,
+        ..LoadProgress::idle(symbol, &range.label(), source)
     };
+    if source_changed {
+        rt.update_feed();
+    } else {
+        refresh_live_note(&mut rt);
+    }
     refresh_prices(&mut rt);
-    drop(rt);
-    broadcast_snapshot(state).await;
     Ok(())
-}
-
-async fn publish(state: &AppState, symbol: &str, lookback: Lookback, stage: &str, done: u32, total: u32) {
-    let progress = LoadProgress::loading(symbol, &lookback.label(), stage, done, total);
-    state
-        .loads
-        .publish(symbol, &lookback.label(), progress.clone())
-        .await;
-    let mut rt = state.inner.write().await;
-    rt.loading = true;
-    rt.source = "loading".into();
-    rt.progress = progress;
-    rt.note = format_progress_note(&rt.progress);
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| client_ws(socket, state))
 }
 
-fn ws_payload_symbol(text: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    value
-        .get("symbol")
-        .and_then(|s| s.as_str())
-        .map(|s| s.to_string())
-}
-
 async fn client_ws(socket: WebSocket, state: AppState) {
     let (mut sink, mut stream) = socket.split();
     let mut rx = state.tx.subscribe();
-    let mut symbol = DEFAULT_SYMBOL.to_string();
-    if let Ok(text) = current_payload(&state, &symbol).await {
-        let _ = sink.send(Message::Text(text.into())).await;
-    }
+    let mut symbol = DEFAULT_SYMBOL.to_owned();
+    let (mut range, mut native) = {
+        let rt = state.inner.read().await;
+        (rt.lookback, rt.bar_secs)
+    };
+    let mut cursor: Option<LiveCursor> = None;
+    let mut full = true;
+    let mut seq = 0;
     loop {
-        tokio::select! {
-            msg = rx.recv() => {
-                match msg {
-                    Ok(text) => {
-                        if ws_payload_symbol(&text).is_some_and(|s| s != symbol) {
-                            continue;
-                        }
-                        if sink.send(Message::Text(text.into())).await.is_err() {
-                            break;
-                        }
+        if !full {
+            tokio::select! {
+                msg=rx.recv()=>match msg{
+                    Err(broadcast::error::RecvError::Closed)=>break,
+                    Err(broadcast::error::RecvError::Lagged(_))=>full=true,
+                    Ok(())=>{}
+                },
+                incoming=stream.next()=>match incoming{
+                    Some(Ok(Message::Text(text)))=>{
+                        let Ok(q)=serde_json::from_str::<SnapshotQuery>(&text) else{continue};
+                        if let Some(s)=q.symbol{symbol=s.to_uppercase();}
+                        if q.range.is_some()||q.lookback_hours.is_some(){range=resolve_lookback(q.range.as_deref(),q.lookback_hours);}
+                        if let Some(w)=parse_requested_bar_secs(q.bar_secs.as_deref()){native=native_bar_secs(w);}
+                        full=true;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if let Ok(text) = current_payload(&state, &symbol).await {
-                            if sink.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            incoming = stream.next() => {
-                match incoming {
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if let Some(next) = v.get("symbol").and_then(|s| s.as_str()) {
-                                symbol = next.to_string();
-                                if let Ok(payload) = current_payload(&state, &symbol).await {
-                                    let _ = sink.send(Message::Text(payload.into())).await;
-                                }
-                            }
-                        }
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
+                    Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
+                    _=>continue,
                 }
             }
         }
+        let rt = state.inner.read().await;
+        let meta = envelope_meta(&rt, native, range);
+        let Some(view) = rt.ready(native, range) else {
+            drop(rt);
+            if full || cursor.is_some() || meta.error.is_some() {
+                let mut body = serde_json::json!(meta);
+                body["type"] = "snapshot".into();
+                body["symbol"] = symbol.clone().into();
+                body["data"] = serde_json::Value::Null;
+                if sink
+                    .send(Message::Text(body.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            cursor = None;
+            full = false;
+            continue;
+        };
+        let now = Instant::now();
+        let engine = view.view();
+        if !full {
+            if let Some(prev) = cursor.as_mut() {
+                if let Some(head) = prev.head(engine, &symbol, now) {
+                    if !prev.needs_snapshot(&head, &meta) {
+                        drop(rt);
+                        if let Some(payload) = prev.delta(head, &meta, now) {
+                            seq = prev.seq;
+                            if sink.send(Message::Text(payload.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        full = false;
+        let Some(snap) = snapshot_for(
+            engine,
+            &symbol,
+            range,
+            native,
+            candle_limit_for(range, native),
+        ) else {
+            break;
+        };
+        seq += 1;
+        cursor = init_cursor(engine, &symbol, seq, now, &meta);
+        drop(rt);
+        if let Some(c) = cursor.as_mut() {
+            c.seed_heavy(&snap);
+        }
+        let payload = snapshot_message(&meta, &snap, seq);
+        if sink.send(Message::Text(payload.into())).await.is_err() {
+            break;
+        }
     }
-}
-
-async fn current_payload(state: &AppState, symbol: &str) -> Result<String> {
-    let mut rt = state.inner.write().await;
-    Ok(envelope_json(&mut rt, symbol, true))
 }
 
 pub async fn run_historical(
@@ -1479,8 +1160,8 @@ pub async fn run_historical(
     lookback: Lookback,
 ) -> Result<()> {
     let mut engine = AnalyticsEngine::new(EngineConfig::default());
-    let events = if !dbn.is_empty() {
-        load_dbn_files(&dbn)?
+    if !dbn.is_empty() {
+        engine.on_events(&load_dbn_files(&dbn)?);
     } else if !sample && api_key_present() {
         let end_raw = parse_time(end.as_deref())?.unwrap_or_else(OffsetDateTime::now_utc);
         let end_ts = if end.is_some() {
@@ -1490,11 +1171,32 @@ pub async fn run_historical(
         };
         let start_ts = parse_time(start.as_deref())?
             .unwrap_or(end_ts - time::Duration::hours(i64::from(lookback.clamp().hours)));
-        fetch_historical_bundle(&dataset, &[symbol.clone(), "NQ".into()], start_ts, end_ts).await?
+        anyhow::ensure!(start_ts < end_ts, "start must be earlier than end");
+        let (a, b) = crate::ingest::clamp_historical_window(&dataset, start_ts, end_ts).await;
+        anyhow::ensure!(
+            end.is_none() || b == end_ts,
+            "explicit end exceeds available history"
+        );
+        let coverage = stream_historical_bundle(
+            &dataset,
+            std::slice::from_ref(&symbol),
+            a,
+            b,
+            None,
+            |chunk, _, _| {
+                engine.on_events(&chunk);
+                Ok(())
+            },
+        )
+        .await?;
+        anyhow::ensure!(coverage.end == b, "incomplete historical window");
     } else {
-        load_sample().events
-    };
-    engine.on_events(&events);
+        engine.on_events(&load_sample().events);
+    }
+    anyhow::ensure!(
+        engine.last_price_for(&symbol).is_some(),
+        "no usable trades for {symbol}"
+    );
     let snap = engine
         .snapshot(&symbol, lookback.candle_limit())
         .with_context(|| format!("no analytics for {symbol}"))?;
@@ -1504,23 +1206,38 @@ pub async fn run_historical(
 
 pub async fn run_live(symbol: String, dataset: String, sample: bool, limit: usize) -> Result<()> {
     let mut engine = AnalyticsEngine::new(EngineConfig::default());
-    let tape = load_sample();
-    engine.on_events(&tape.events);
+
     if !sample && api_key_present() {
         let mut feed = LiveFeed::connect(
             &dataset,
             &[format!("{symbol}.FUT")],
-            &[databento::dbn::Schema::Tbbo],
+            &[
+                databento::dbn::Schema::Definition,
+                databento::dbn::Schema::Tbbo,
+            ],
         )
         .await?;
-        for _ in 0..limit {
-            if let Some(event) = feed.next_event().await? {
-                engine.on_event(&event);
+        let mut accepted = 0;
+        while accepted < limit {
+            let event = tokio::time::timeout(Duration::from_secs(60), feed.next_event())
+                .await??
+                .context("live stream ended")?;
+            if matches!(&event,MarketEvent::Trade(t) if engine.accepts_trade(t)) {
+                accepted += 1;
             }
+            engine.on_event(&event);
         }
     } else {
-        let mut es = engine.snapshot("ES", 1).and_then(|s| s.last_price).unwrap_or(6125.0);
-        let mut nq = engine.snapshot("NQ", 1).and_then(|s| s.last_price).unwrap_or(22140.0);
+        let tape = load_sample();
+        engine.on_events(&tape.events);
+        let mut es = engine
+            .snapshot("ES", 1)
+            .and_then(|s| s.last_price)
+            .unwrap_or(6125.0);
+        let mut nq = engine
+            .snapshot("NQ", 1)
+            .and_then(|s| s.last_price)
+            .unwrap_or(22140.0);
         for seq in 1..=limit as u64 {
             let now = tape.end_ns + seq * 400_000_000;
             let batch = simulated_live_batch(seq, now, es, nq);
@@ -1566,20 +1283,7 @@ fn parse_time(value: Option<&str>) -> Result<Option<OffsetDateTime>> {
     };
     let parsed = OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .with_context(|| format!("expected RFC3339 timestamp, got {value}"))?;
-    Ok(Some(parsed))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ws_payload_symbol;
-
-    #[test]
-    fn ws_payload_symbol_reads_envelope_root_not_nested_contract() {
-        let payload = r#"{"data":{"options_flow":[{"symbol":"ESZ6 C6350"}],"root":"ES"},"symbol":"ES","type":"delta"}"#;
-        assert_eq!(ws_payload_symbol(payload).as_deref(), Some("ES"));
-        let nq = r#"{"symbol":"NQ","type":"snapshot","data":{"symbol":"NQZ6"}}"#;
-        assert_eq!(ws_payload_symbol(nq).as_deref(), Some("NQ"));
-    }
+    Ok(Some(parsed.to_offset(time::UtcOffset::UTC)))
 }
 
 fn static_dir() -> PathBuf {

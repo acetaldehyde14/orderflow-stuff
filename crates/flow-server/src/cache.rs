@@ -9,7 +9,34 @@ use flow_core::types::MarketEvent;
 use serde::{Deserialize, Serialize};
 
 const CACHE_MAGIC: &[u8] = b"FLC1";
-pub const CACHE_SCHEMA_VERSION: u32 = 2;
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
+static CACHE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn safe_path(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors().filter(|a| !a.as_os_str().is_empty()) {
+        match fs::symlink_metadata(ancestor) {
+            Ok(m) => {
+                anyhow::ensure!(!m.file_type().is_symlink(), "cache link refused");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    anyhow::ensure!(m.file_attributes() & 0x400 == 0, "cache junction refused");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 const HOUR_NS: i64 = 3_600;
 const DAY_SECS: i64 = 86_400;
 
@@ -22,6 +49,7 @@ pub struct CacheConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheFile {
+    key: String,
     schema_version: u32,
     stored_unix: u64,
     complete_day: bool,
@@ -55,20 +83,30 @@ impl DiskCache {
     }
 
     pub fn chunk_path(&self, key: &str) -> PathBuf {
-        self.cfg.dir.join(format!("{key}.json.zst"))
+        self.cfg
+            .dir
+            .join("flowline-v3")
+            .join(format!("{key}.json.zst"))
     }
 
-    pub fn read_chunk(&self, key: &str, allow_stale_intraday: bool) -> Result<Option<Vec<MarketEvent>>> {
+    pub fn read_chunk(
+        &self,
+        key: &str,
+        allow_stale_intraday: bool,
+    ) -> Result<Option<Vec<MarketEvent>>> {
         if !self.cfg.enabled {
             return Ok(None);
         }
+        anyhow::ensure!(valid_key(key), "invalid cache key");
+        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.chunk_path(key);
+        safe_path(&path)?;
         if !path.exists() {
             return Ok(None);
         }
         let bytes = fs::read(&path).with_context(|| format!("reading cache {}", path.display()))?;
         let decoded = decode_cache_bytes(&bytes)?;
-        if decoded.schema_version != CACHE_SCHEMA_VERSION {
+        if decoded.key != key || decoded.schema_version != CACHE_SCHEMA_VERSION {
             return Ok(None);
         }
         if !decoded.complete_day && !allow_stale_intraday {
@@ -84,43 +122,85 @@ impl DiskCache {
         if !self.cfg.enabled {
             return Ok(());
         }
-        fs::create_dir_all(&self.cfg.dir)
+        anyhow::ensure!(valid_key(key), "invalid cache key");
+        let path = self.chunk_path(key);
+        safe_path(&path)?;
+        fs::create_dir_all(self.cfg.dir.join("flowline-v3"))
             .with_context(|| format!("creating cache dir {}", self.cfg.dir.display()))?;
         let payload = CacheFile {
+            key: key.to_owned(),
             schema_version: CACHE_SCHEMA_VERSION,
             stored_unix: now_unix(),
             complete_day,
             events: events.to_vec(),
         };
         let json = serde_json::to_vec(&payload)?;
-        let compressed = zstd::encode_all(json.as_slice(), 3).context("zstd compress cache chunk")?;
+        let compressed =
+            zstd::encode_all(json.as_slice(), 3).context("zstd compress cache chunk")?;
         let mut out = Vec::with_capacity(CACHE_MAGIC.len() + compressed.len());
         out.extend_from_slice(CACHE_MAGIC);
         out.extend_from_slice(&compressed);
-        let path = self.chunk_path(key);
-        let tmp = path.with_extension("json.zst.tmp");
-        fs::write(&tmp, out)?;
-        fs::rename(&tmp, &path)?;
+        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+        safe_path(&path)?;
+        if path.exists() {
+            let prior = decode_cache_bytes(&fs::read(&path)?)?;
+            anyhow::ensure!(
+                prior.schema_version == CACHE_SCHEMA_VERSION && prior.key == key,
+                "unrecognized cache file"
+            );
+        }
+        let id = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = std::io::Write::write_all(&mut file, &out);
+        drop(file);
+        if let Err(err) = result.and_then(|_| fs::rename(&tmp, &path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
     pub fn clear(&self) -> Result<usize> {
-        if !self.cfg.dir.exists() {
+        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.cfg.dir.join("flowline-v3");
+        safe_path(&dir)?;
+        if !dir.try_exists()? {
             return Ok(0);
         }
         let mut removed = 0;
-        for entry in fs::read_dir(&self.cfg.dir)? {
+        for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("zst")
-                || path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.ends_with(".json.zst"))
-            {
-                fs::remove_file(&path)?;
-                removed += 1;
+            if !entry.file_type()?.is_file() {
+                continue;
             }
+            let Some(key) = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|n| n.strip_suffix(".json.zst"))
+                .filter(|k| valid_key(k))
+            else {
+                continue;
+            };
+            safe_path(&path)?;
+            let bytes = fs::read(&path)?;
+            if !bytes.starts_with(CACHE_MAGIC) {
+                continue;
+            }
+            let Ok(file) = decode_cache_bytes(&bytes) else {
+                continue;
+            };
+            if file.schema_version != CACHE_SCHEMA_VERSION || file.key != key {
+                continue;
+            }
+            fs::remove_file(&path).with_context(|| {
+                format!(
+                    "removed {removed} entries before failure at {}",
+                    path.display()
+                )
+            })?;
+            removed += 1;
         }
         Ok(removed)
     }
@@ -149,7 +229,6 @@ pub fn cache_enabled_from_env() -> Option<bool> {
     }
 }
 
-#[allow(dead_code)]
 pub fn chunk_key(
     dataset: &str,
     schema: &str,
@@ -161,8 +240,7 @@ pub fn chunk_key(
     symbols.sort();
     let joined = symbols.join("-").replace('.', "_");
     let dataset = dataset.replace('.', "_");
-    format!("{dataset}_{schema}_{joined}_{start}_{end}")
-        .replace([':', '+'], "")
+    format!("{dataset}_{schema}_{joined}_{start}_{end}").replace([':', '+'], "")
 }
 
 /// Align a UTC timestamp down to the containing hour boundary.
@@ -175,38 +253,14 @@ pub fn align_day_secs(unix_secs: i64) -> i64 {
     unix_secs.div_euclid(DAY_SECS) * DAY_SECS
 }
 
-/// Stable cache key for a UTC hour or UTC day chunk. Rolling 1H/1D windows
-/// reuse the same key instead of missing on every new `end` timestamp.
-pub fn aligned_chunk_key(
-    dataset: &str,
-    schema: &str,
-    symbols: &[String],
-    start_unix_secs: i64,
-    hourly: bool,
-) -> String {
-    let mut symbols = symbols.to_vec();
-    symbols.sort();
-    let joined = symbols.join("-").replace('.', "_");
-    let dataset = dataset.replace('.', "_");
-    if hourly {
-        let hour = align_hour_secs(start_unix_secs);
-        format!("{dataset}_{schema}_{joined}_h{hour}")
-    } else {
-        let day = align_day_secs(start_unix_secs);
-        format!("{dataset}_{schema}_{joined}_d{day}")
-    }
-}
-
 pub fn chunk_is_complete_hour(end_unix_secs: i64, now_unix_secs: i64) -> bool {
     end_unix_secs <= align_hour_secs(now_unix_secs)
 }
 
 fn decode_cache_bytes(bytes: &[u8]) -> Result<CacheFile> {
-    let payload = if bytes.starts_with(CACHE_MAGIC) {
-        zstd::decode_all(&bytes[CACHE_MAGIC.len()..]).context("zstd decompress cache chunk")?
-    } else {
-        zstd::decode_all(bytes).context("zstd decompress cache chunk")?
-    };
+    anyhow::ensure!(bytes.starts_with(CACHE_MAGIC), "missing cache magic");
+    let payload =
+        zstd::decode_all(&bytes[CACHE_MAGIC.len()..]).context("zstd decompress cache chunk")?;
     let file: CacheFile = serde_json::from_slice(&payload)?;
     Ok(file)
 }
@@ -220,8 +274,7 @@ fn now_unix() -> u64 {
 
 /// True when the chunk ends before the current UTC day, so it is a completed session slice.
 pub fn chunk_is_complete_day(end_unix_secs: i64, now_unix_secs: i64) -> bool {
-    let day = 86_400;
-    end_unix_secs.div_euclid(day) < now_unix_secs.div_euclid(day)
+    end_unix_secs <= align_day_secs(now_unix_secs)
 }
 
 #[cfg(test)]
@@ -297,17 +350,23 @@ mod tests {
     }
 
     #[test]
-    fn aligned_hour_and_day_keys_ignore_rolling_seconds() {
-        let symbols = vec!["NQ".into(), "ES".into()];
-        let a = aligned_chunk_key("GLBX.MDP3", "day", &symbols, 1_766_000_123, false);
-        let b = aligned_chunk_key("GLBX.MDP3", "day", &symbols, 1_766_000_999, false);
-        assert_eq!(a, b);
-        let hour_start = align_hour_secs(1_766_003_600);
-        let h1 = aligned_chunk_key("GLBX.MDP3", "hour", &symbols, hour_start, true);
-        let h2 = aligned_chunk_key("GLBX.MDP3", "hour", &symbols, hour_start + 1_800, true);
-        assert_eq!(h1, h2);
-        let h3 = aligned_chunk_key("GLBX.MDP3", "hour", &symbols, hour_start + 3_600, true);
-        assert_ne!(h1, h3);
+    fn cache_identity_requires_exact_coverage() {
+        let roots = vec!["NQ.FUT".to_owned(), "ES.FUT".to_owned()];
+        for schema in ["definition", "tbbo", "mbp-10"] {
+            let key = |a, b| chunk_key("GLBX.MDP3", schema, &roots, a, b);
+            assert_ne!(key("100", "500"), key("100", "501"));
+            assert_ne!(key("100", "500"), key("101", "500"));
+            assert_eq!(
+                key("100", "500"),
+                chunk_key(
+                    "GLBX.MDP3",
+                    schema,
+                    &[roots[1].clone(), roots[0].clone()],
+                    "100",
+                    "500"
+                )
+            );
+        }
         assert_eq!(align_hour_secs(3_601), 3_600);
         assert_eq!(align_day_secs(86_401), 86_400);
     }
@@ -343,7 +402,14 @@ mod tests {
             ttl_secs: 300,
         });
         cache.write_chunk("demo", &sample_events(), true).unwrap();
+        let recording = dir.join("capture.dbn.zst");
+        let fake = cache.chunk_path("lookalike");
+        fs::write(&recording, b"archive").unwrap();
+        fs::write(&fake, b"not cache").unwrap();
+        assert!(cache.write_chunk("../escape", &[], false).is_err());
         assert_eq!(cache.clear().unwrap(), 1);
+        assert!(recording.exists() && fake.exists());
+        assert!(chunk_is_complete_day(86400, 90000));
         assert!(cache.read_chunk("demo", false).unwrap().is_none());
     }
 }

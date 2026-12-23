@@ -1,70 +1,33 @@
-//! Incremental live WebSocket payloads.
-//!
-//! Full snapshots stay on connect / resync. Subsequent live ticks send only the
-//! changed tail so a remote tunnel is not flooded with multi-megabyte JSON.
-
+//! Each subscriber has a cursor. Sequence plus append offsets preserve identical
+//! fills and allow recovery when any bounded tail no longer overlaps.
+use flow_core::engine::{AnalyticsEngine, LiveHead, LiveHeadParts, Snapshot};
+use serde::Serialize;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-use flow_core::engine::{AnalyticsEngine, LiveHead, LiveHeadParts, Snapshot};
-use serde_json::{json, Value};
-
 pub const DELTA_CANDLE_TAIL: usize = 3;
-pub const DELTA_EVENT_TAIL: usize = 12;
+const EVENT_TAIL: usize = 256;
 pub const HEAVY_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct LiveCursor {
     pub seq: u64,
-    pub last_ts: u64,
-    pub last_price_bits: u64,
-    pub cvd: i64,
-    pub poc_bits: u64,
-    pub candle_start: u64,
-    pub candle_volume: u64,
-    pub candle_close_bits: u64,
-    pub candle_trades: u32,
-    pub candle_count: usize,
-    pub sweeps_len: usize,
-    pub absorptions_len: usize,
-    pub sweep_abs_sig: u64,
-    pub big_trades_len: usize,
-    pub options_len: usize,
-    pub last_heavy: Option<Instant>,
-    pub vp_sig: u64,
-    pub gex_sig: u64,
-    pub tpo_sig: u64,
-    pub initialized: bool,
+    generation: u64,
+    contract: String,
+    candle_start: Option<u64>,
+    candle_volume: u64,
+    last_ts: u64,
+    offsets: [u64; 4],
+    zone_revision: u64,
+    heavy_at: Instant,
+    heavy: Value,
+    status: Value,
 }
 
-impl Default for LiveCursor {
-    fn default() -> Self {
-        Self {
-            seq: 0,
-            last_ts: 0,
-            last_price_bits: 0,
-            cvd: 0,
-            poc_bits: 0,
-            candle_start: 0,
-            candle_volume: 0,
-            candle_close_bits: 0,
-            candle_trades: 0,
-            candle_count: 0,
-            sweeps_len: 0,
-            absorptions_len: 0,
-            sweep_abs_sig: 0,
-            big_trades_len: 0,
-            options_len: 0,
-            last_heavy: None,
-            vp_sig: 0,
-            gex_sig: 0,
-            tpo_sig: 0,
-            initialized: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EnvelopeMeta {
+    pub generation: u64,
+    pub native_bar_secs: u32,
     pub mode: String,
     pub source: String,
     pub note: String,
@@ -82,306 +45,182 @@ pub struct EnvelopeMeta {
     pub last_live_age_ms: Option<u64>,
 }
 
+fn status(meta: &EnvelopeMeta) -> Value {
+    json!([
+        meta.mode,
+        meta.source,
+        meta.loading,
+        meta.live_feed,
+        meta.live_error,
+        meta.error,
+        meta.chunks_completed,
+        meta.progress_stage,
+        meta.cache_enabled
+    ])
+}
+
 pub fn snapshot_message(meta: &EnvelopeMeta, snap: &Snapshot, seq: u64) -> String {
-    json!({
-        "type": "snapshot",
-        "seq": seq,
-        "symbol": snap.root,
-        "mode": meta.mode,
-        "source": meta.source,
-        "note": meta.note,
-        "range": meta.range,
-        "loading": meta.loading,
-        "progress_stage": meta.progress_stage,
-        "chunks_completed": meta.chunks_completed,
-        "chunks_total": meta.chunks_total,
-        "cache_hit": meta.cache_hit,
-        "cache_enabled": meta.cache_enabled,
-        "error": meta.error,
-        "visible_bars": meta.visible_bars,
-        "live_feed": meta.live_feed,
-        "live_error": meta.live_error,
-        "last_live_age_ms": meta.last_live_age_ms,
-        "schema_version": snap.schema_version,
-        "data": snap,
+    #[derive(Serialize)]
+    struct Frame<'a> {
+        #[serde(flatten)]
+        meta: &'a EnvelopeMeta,
+        r#type: &'static str,
+        seq: u64,
+        symbol: &'a str,
+        schema_version: u32,
+        data: &'a Snapshot,
+    }
+    serde_json::to_string(&Frame {
+        meta,
+        r#type: "snapshot",
+        seq,
+        symbol: &snap.root,
+        schema_version: snap.schema_version,
+        data: snap,
     })
-    .to_string()
+    .unwrap()
 }
 
-#[allow(dead_code)]
-pub fn cursor_from_snapshot(snap: &Snapshot, seq: u64, now: Instant) -> LiveCursor {
-    let last = snap.candles.last();
-    LiveCursor {
-        seq,
-        last_ts: snap.last_ts,
-        last_price_bits: price_bits(snap.last_price),
-        cvd: snap.cvd,
-        poc_bits: snap.volume_profile.poc.to_bits(),
-        candle_start: last.map(|c| c.start_ns).unwrap_or(0),
-        candle_volume: last.map(|c| c.volume).unwrap_or(0),
-        candle_close_bits: last.map(|c| c.close.to_bits()).unwrap_or(0),
-        candle_trades: last.map(|c| c.trade_count).unwrap_or(0),
-        candle_count: snap.candles.len(),
-        sweeps_len: snap.sweeps.len(),
-        absorptions_len: snap.absorptions.len(),
-        sweep_abs_sig: sweep_abs_sig(&snap.sweep_absorptions),
-        big_trades_len: snap.big_trades.len(),
-        options_len: snap.options_flow.len(),
-        last_heavy: Some(now),
-        vp_sig: volume_sig(&snap.volume_profile),
-        gex_sig: gex_sig(&snap.gex),
-        tpo_sig: tpo_sig(snap.tpo.as_ref()),
-        initialized: true,
+fn heavy_sections(head: &LiveHead) -> Value {
+    let mut heavy = json!(head.analytics);
+    if heavy.is_object() {
+        heavy["volume_profile"] = json!(head.volume_profile);
+        heavy["gex"] = json!(head.gex);
+        heavy["tpo"] = json!(head.tpo);
+    }
+    heavy
+}
+fn parts(heavy: bool) -> LiveHeadParts {
+    LiveHeadParts {
+        volume_profile: heavy,
+        tpo: heavy,
+        gex: heavy,
     }
 }
 
-pub fn cursor_from_head(head: &LiveHead, seq: u64, now: Instant) -> LiveCursor {
+pub fn init_cursor(
+    engine: &AnalyticsEngine,
+    symbol: &str,
+    seq: u64,
+    now: Instant,
+    meta: &EnvelopeMeta,
+) -> Option<LiveCursor> {
+    let head = engine.live_head(symbol, 1, 0, parts(false))?;
     let last = head.candles.last();
-    LiveCursor {
+    Some(LiveCursor {
         seq,
+        generation: meta.generation,
+        contract: head.symbol,
+        candle_start: last.map(|c| c.start_ns),
+        candle_volume: last.map_or(0, |c| c.volume),
         last_ts: head.last_ts,
-        last_price_bits: price_bits(head.last_price),
-        cvd: head.cvd,
-        poc_bits: head
-            .volume_profile
-            .as_ref()
-            .map(|vp| vp.poc.to_bits())
-            .unwrap_or(head.poc.to_bits()),
-        candle_start: last.map(|c| c.start_ns).unwrap_or(0),
-        candle_volume: last.map(|c| c.volume).unwrap_or(0),
-        candle_close_bits: last.map(|c| c.close.to_bits()).unwrap_or(0),
-        candle_trades: last.map(|c| c.trade_count).unwrap_or(0),
-        candle_count: head.candle_count,
-        sweeps_len: head.sweeps_len,
-        absorptions_len: head.absorptions_len,
-        sweep_abs_sig: sweep_abs_sig(&head.sweep_absorptions),
-        big_trades_len: head.big_trades_len,
-        options_len: head.options_flow_len,
-        last_heavy: Some(now),
-        vp_sig: head
-            .volume_profile
-            .as_ref()
-            .map(volume_sig)
-            .unwrap_or(0),
-        gex_sig: head.gex.as_ref().map(gex_sig).unwrap_or(0),
-        tpo_sig: tpo_sig(head.tpo.as_ref()),
-        initialized: true,
+        offsets: head.offsets,
+        zone_revision: head.zone_revision,
+        heavy_at: now,
+        heavy: Value::Null,
+        status: status(meta),
+    })
+}
+
+impl LiveCursor {
+    pub fn seed_heavy(&mut self, snap: &Snapshot) {
+        self.heavy = json!({"session":snap.session,"hvn":snap.hvn,"lvn":snap.lvn,"old_hvn":snap.old_hvn,"confluence":snap.confluence,
+            "volume_profile":snap.volume_profile,"gex":snap.gex,"tpo":snap.tpo});
+    }
+    pub fn head(&self, engine: &AnalyticsEngine, symbol: &str, now: Instant) -> Option<LiveHead> {
+        engine.live_head_since(
+            symbol,
+            DELTA_CANDLE_TAIL,
+            EVENT_TAIL,
+            parts(now.duration_since(self.heavy_at) >= HEAVY_INTERVAL),
+            Some((self.offsets, self.zone_revision)),
+        )
+    }
+    pub fn needs_snapshot(&self, head: &LiveHead, meta: &EnvelopeMeta) -> bool {
+        let tails = [
+            head.sweeps.len(),
+            head.absorptions.len(),
+            head.big_trades.len(),
+            head.options_flow.len(),
+        ];
+        self.generation != meta.generation
+            || self.contract != head.symbol
+            || self
+                .candle_start
+                .is_some_and(|ts| !head.candles.iter().any(|c| c.start_ns == ts))
+            || (0..4).any(|i| {
+                head.offsets[i]
+                    .checked_sub(self.offsets[i])
+                    .is_none_or(|d| d > tails[i] as u64)
+            })
+    }
+    pub fn delta(&mut self, head: LiveHead, meta: &EnvelopeMeta, now: Instant) -> Option<String> {
+        let last = head.candles.last();
+        let start = last.map(|c| c.start_ns);
+        let volume = last.map_or(0, |c| c.volume);
+        let new_status = status(meta);
+        let zones = self.zone_revision != head.zone_revision;
+        let changed = self.status != new_status
+            || start != self.candle_start
+            || volume != self.candle_volume
+            || head.last_ts != self.last_ts
+            || self.offsets != head.offsets
+            || zones;
+        let mut body = json!(meta);
+        let mut heavy_changed = false;
+        if head.analytics.is_some() {
+            let heavy = heavy_sections(&head);
+            for (k, v) in heavy.as_object().unwrap() {
+                if self.heavy.get(k) != Some(v) {
+                    body[k] = v.clone();
+                    heavy_changed = true;
+                }
+            }
+            self.heavy = heavy;
+            self.heavy_at = now;
+        }
+        if !changed && !heavy_changed {
+            return None;
+        }
+        self.seq += 1;
+        body.as_object_mut().unwrap().extend(json!({
+            "type":"delta","seq":self.seq,"symbol":head.root,"schema_version":head.schema_version,
+            "last_price":head.last_price,"last_ts":head.last_ts,"cvd":head.cvd,
+            "candle_count":head.candle_count,"candles":head.candles,"symbols":head.symbols,
+            "offsets":head.offsets,
+            "sweeps_len":head.sweeps_len,"absorptions_len":head.absorptions_len,
+            "big_trades_len":head.big_trades_len,"options_flow_len":head.options_flow_len
+        }).as_object_mut().unwrap().clone());
+        let count = |i: usize| (head.offsets[i] - self.offsets[i]) as usize;
+        body["sweeps"] = json!(&head.sweeps[head.sweeps.len() - count(0)..]);
+        body["absorptions"] = json!(&head.absorptions[head.absorptions.len() - count(1)..]);
+        body["big_trades"] = json!(&head.big_trades[head.big_trades.len() - count(2)..]);
+        body["options_flow"] = json!(&head.options_flow[head.options_flow.len() - count(3)..]);
+        if zones {
+            body["sweep_absorptions"] = json!(head.sweep_absorptions);
+        }
+        self.offsets = head.offsets;
+        self.zone_revision = head.zone_revision;
+        self.status = new_status;
+        self.candle_start = start;
+        self.candle_volume = volume;
+        self.last_ts = head.last_ts;
+        Some(body.to_string())
     }
 }
 
-pub fn init_cursor(engine: &AnalyticsEngine, symbol: &str, seq: u64, now: Instant) -> Option<LiveCursor> {
-    let head = engine.live_head(
-        symbol,
-        DELTA_CANDLE_TAIL,
-        DELTA_EVENT_TAIL,
-        LiveHeadParts {
-            volume_profile: true,
-            tpo: true,
-            gex: true,
-        },
-    )?;
-    Some(cursor_from_head(&head, seq, now))
-}
-
-pub fn maybe_live_delta(
+#[cfg(test)]
+fn maybe_live_delta(
     engine: &AnalyticsEngine,
     symbol: &str,
     cursor: &LiveCursor,
     meta: &EnvelopeMeta,
     now: Instant,
 ) -> Option<(LiveCursor, String)> {
-    if !cursor.initialized {
-        return None;
-    }
-    let heavy_due = cursor
-        .last_heavy
-        .map(|prev| now.duration_since(prev) >= HEAVY_INTERVAL)
-        .unwrap_or(true);
-    let parts = LiveHeadParts {
-        volume_profile: heavy_due,
-        tpo: heavy_due,
-        gex: heavy_due,
-    };
-    let head = engine.live_head(symbol, DELTA_CANDLE_TAIL, DELTA_EVENT_TAIL, parts)?;
-    let changed = head_changed(cursor, &head);
-    if !changed && !heavy_sections_changed(cursor, &head) {
-        return None;
-    }
-
+    let head = cursor.head(engine, symbol, now)?;
     let mut next = cursor.clone();
-    next.seq = cursor.seq.saturating_add(1);
-    apply_head_to_cursor(&mut next, &head);
-
-    let mut body = json!({
-        "type": "delta",
-        "seq": next.seq,
-        "symbol": head.root,
-        "mode": meta.mode,
-        "source": meta.source,
-        "note": meta.note,
-        "range": meta.range,
-        "loading": meta.loading,
-        "progress_stage": meta.progress_stage,
-        "chunks_completed": meta.chunks_completed,
-        "chunks_total": meta.chunks_total,
-        "cache_hit": meta.cache_hit,
-        "cache_enabled": meta.cache_enabled,
-        "error": meta.error,
-        "live_feed": meta.live_feed,
-        "live_error": meta.live_error,
-        "last_live_age_ms": meta.last_live_age_ms,
-        "schema_version": head.schema_version,
-        "last_price": head.last_price,
-        "last_ts": head.last_ts,
-        "cvd": head.cvd,
-        "candle_count": head.candle_count,
-        "candles": head.candles,
-        "symbols": head.symbols,
-        "sweeps": head.sweeps,
-        "absorptions": head.absorptions,
-        "sweep_absorptions": head.sweep_absorptions,
-        "big_trades": head.big_trades,
-        "options_flow": head.options_flow,
-        "sweeps_len": head.sweeps_len,
-        "absorptions_len": head.absorptions_len,
-        "sweep_absorptions_len": head.sweep_absorptions_len,
-        "big_trades_len": head.big_trades_len,
-        "options_flow_len": head.options_flow_len,
-    });
-
-    if let Some(vp) = head.volume_profile.as_ref() {
-        let sig = volume_sig(vp);
-        body["poc"] = json!(vp.poc);
-        if sig != cursor.vp_sig {
-            body["volume_profile"] = serde_json::to_value(vp).unwrap_or(Value::Null);
-            next.vp_sig = sig;
-            next.poc_bits = vp.poc.to_bits();
-        }
-    } else {
-        body["poc"] = json!(f64::from_bits(cursor.poc_bits));
-    }
-    if let Some(gex) = head.gex.as_ref() {
-        let sig = gex_sig(gex);
-        if sig != cursor.gex_sig {
-            body["gex"] = serde_json::to_value(gex).unwrap_or(Value::Null);
-            next.gex_sig = sig;
-        }
-    }
-    if heavy_due {
-        let sig = tpo_sig(head.tpo.as_ref());
-        if sig != cursor.tpo_sig {
-            body["tpo"] = serde_json::to_value(&head.tpo).unwrap_or(Value::Null);
-            next.tpo_sig = sig;
-        }
-        next.last_heavy = Some(now);
-    }
-
-    if !changed && body.get("volume_profile").is_none() && body.get("gex").is_none() && body.get("tpo").is_none()
-    {
-        return None;
-    }
-
-    Some((next, body.to_string()))
-}
-
-fn head_changed(cursor: &LiveCursor, head: &LiveHead) -> bool {
-    let last = head.candles.last();
-    cursor.last_price_bits != price_bits(head.last_price)
-        || cursor.cvd != head.cvd
-        || cursor.candle_count != head.candle_count
-        || cursor.candle_start != last.map(|c| c.start_ns).unwrap_or(0)
-        || cursor.candle_volume != last.map(|c| c.volume).unwrap_or(0)
-        || cursor.candle_close_bits != last.map(|c| c.close.to_bits()).unwrap_or(0)
-        || cursor.candle_trades != last.map(|c| c.trade_count).unwrap_or(0)
-        || cursor.sweeps_len != head.sweeps_len
-        || cursor.absorptions_len != head.absorptions_len
-        || cursor.sweep_abs_sig != sweep_abs_sig(&head.sweep_absorptions)
-        || cursor.big_trades_len != head.big_trades_len
-        || cursor.options_len != head.options_flow_len
-}
-
-fn heavy_sections_changed(cursor: &LiveCursor, head: &LiveHead) -> bool {
-    if let Some(vp) = head.volume_profile.as_ref() {
-        if volume_sig(vp) != cursor.vp_sig {
-            return true;
-        }
-    }
-    if let Some(gex) = head.gex.as_ref() {
-        if gex_sig(gex) != cursor.gex_sig {
-            return true;
-        }
-    }
-    if head.volume_profile.is_some() || head.gex.is_some() || head.tpo.is_some() {
-        if tpo_sig(head.tpo.as_ref()) != cursor.tpo_sig {
-            return true;
-        }
-    }
-    false
-}
-
-fn apply_head_to_cursor(cursor: &mut LiveCursor, head: &LiveHead) {
-    let last = head.candles.last();
-    cursor.last_ts = head.last_ts;
-    cursor.last_price_bits = price_bits(head.last_price);
-    cursor.cvd = head.cvd;
-    cursor.candle_start = last.map(|c| c.start_ns).unwrap_or(0);
-    cursor.candle_volume = last.map(|c| c.volume).unwrap_or(0);
-    cursor.candle_close_bits = last.map(|c| c.close.to_bits()).unwrap_or(0);
-    cursor.candle_trades = last.map(|c| c.trade_count).unwrap_or(0);
-    cursor.candle_count = head.candle_count;
-    cursor.sweeps_len = head.sweeps_len;
-    cursor.absorptions_len = head.absorptions_len;
-    cursor.sweep_abs_sig = sweep_abs_sig(&head.sweep_absorptions);
-    cursor.big_trades_len = head.big_trades_len;
-    cursor.options_len = head.options_flow_len;
-    cursor.initialized = true;
-}
-
-fn price_bits(px: Option<f64>) -> u64 {
-    px.map(|v| v.to_bits()).unwrap_or(0)
-}
-
-fn volume_sig(vp: &flow_core::volume_profile::VolumeProfile) -> u64 {
-    vp.total_volume
-        ^ vp.poc.to_bits()
-        ^ vp.vah.to_bits().rotate_left(7)
-        ^ vp.val.to_bits().rotate_left(13)
-        ^ (vp.levels.len() as u64).rotate_left(21)
-}
-
-fn gex_sig(gex: &flow_core::gex::GexProfile) -> u64 {
-    gex.total_net_gex.to_bits()
-        ^ gex.spot.to_bits().rotate_left(5)
-        ^ gex.call_wall.unwrap_or(0.0).to_bits().rotate_left(11)
-        ^ gex.put_wall.unwrap_or(0.0).to_bits().rotate_left(17)
-        ^ gex.zero_gamma.unwrap_or(0.0).to_bits().rotate_left(23)
-        ^ (gex.strikes.len() as u64).rotate_left(3)
-        ^ (gex.levels.len() as u64).rotate_left(9)
-}
-
-fn tpo_sig(tpo: Option<&flow_core::tpo::TpoProfile>) -> u64 {
-    match tpo {
-        Some(t) => {
-            t.total_tpos as u64
-                ^ t.poc.to_bits()
-                ^ t.vah.to_bits().rotate_left(8)
-                ^ t.val.to_bits().rotate_left(16)
-                ^ (t.levels.len() as u64).rotate_left(4)
-                ^ (t.session_date.len() as u64)
-        }
-        None => 0,
-    }
-}
-
-fn sweep_abs_sig(events: &[flow_core::absorption::SweepAbsorptionEvent]) -> u64 {
-    let mut sig = events.len() as u64;
-    for ev in events.iter().rev().take(24) {
-        sig ^= ev.ts_event.rotate_left(3);
-        sig ^= (ev.mitigated as u64).rotate_left(11);
-        sig ^= ev.zone_end_ns.unwrap_or(0).rotate_left(19);
-        sig = sig.rotate_left(1);
-    }
-    sig
+    let payload = next.delta(head, meta, now)?;
+    Some((next, payload))
 }
 
 #[cfg(test)]
@@ -398,6 +237,8 @@ mod tests {
 
     fn meta() -> EnvelopeMeta {
         EnvelopeMeta {
+            generation: 1,
+            native_bar_secs: 15,
             mode: "live".into(),
             source: "sample".into(),
             note: "test".into(),
@@ -422,7 +263,7 @@ mod tests {
         let snap = engine.snapshot("ES", 45_000).expect("ES snapshot");
         let full = snapshot_message(&meta(), &snap, 1);
         let now = Instant::now();
-        let mut cursor = init_cursor(&engine, "ES", 1, now).expect("cursor");
+        let mut cursor = init_cursor(&engine, "ES", 1, now, &meta()).expect("cursor");
 
         let idle = maybe_live_delta(&engine, "ES", &cursor, &meta(), now);
         assert!(idle.is_none(), "unchanged engine must skip the broadcast");
@@ -474,9 +315,9 @@ mod tests {
         let before = engine.snapshot("ES", 8).expect("ES snapshot");
         let last = before.candles.last().cloned().expect("candle");
         let start = Instant::now();
-        let cursor = init_cursor(&engine, "ES", 1, start).expect("cursor");
+        let cursor = init_cursor(&engine, "ES", 1, start, &meta()).expect("cursor");
 
-        let same_bucket = last.start_ns + 1_000_000_000;
+        let same_bucket = before.last_ts;
         engine.on_events(&live_tick(11, same_bucket, last.close, 22_140.0));
         let updated = engine.snapshot("ES", 8).expect("updated snapshot");
         let updated_last = updated.candles.last().expect("updated candle");
@@ -485,7 +326,9 @@ mod tests {
         assert!(updated_last.trade_count > last.trade_count);
         assert_ne!(updated.cvd, before.cvd);
         assert!(updated.last_price.is_some());
-        assert!(!updated_last.footprint.cells.is_empty() || updated_last.footprint.rows().len() > 0);
+        assert!(
+            !updated_last.footprint.cells.is_empty() || updated_last.footprint.rows().len() > 0
+        );
 
         let (_cursor, delta) = maybe_live_delta(&engine, "ES", &cursor, &meta(), start)
             .expect("in-place candle update should emit a delta");
@@ -498,14 +341,19 @@ mod tests {
         );
 
         let next_bucket = last.start_ns + 15_000_000_000;
-        engine.on_events(&live_tick(12, next_bucket, updated.last_price.unwrap_or(last.close), 22_140.0));
+        engine.on_events(&live_tick(
+            12,
+            next_bucket,
+            updated.last_price.unwrap_or(last.close),
+            22_140.0,
+        ));
         let rolled = engine.snapshot("ES", 8).expect("rolled snapshot");
         let rolled_last = rolled.candles.last().expect("rolled candle");
         assert!(
             rolled_last.start_ns > last.start_ns,
             "a tick in the next 15s bucket must open a new candle"
         );
-        let cursor = init_cursor(&engine, "ES", 2, start).expect("cursor");
+        let cursor = init_cursor(&engine, "ES", 2, start, &meta()).expect("cursor");
         engine.on_events(&live_tick(
             13,
             next_bucket + 400_000_000,
@@ -529,7 +377,7 @@ mod tests {
         let mut engine = sample_engine();
         let snap = engine.snapshot("ES", 45_000).expect("ES snapshot");
         let start = Instant::now();
-        let cursor = init_cursor(&engine, "ES", 1, start).expect("cursor");
+        let cursor = init_cursor(&engine, "ES", 1, start, &meta()).expect("cursor");
         let last_px = snap.last_price.unwrap_or(6125.0);
         engine.on_events(&live_tick(2, snap.last_ts + 400_000_000, last_px, 22_140.0));
 
@@ -540,5 +388,62 @@ mod tests {
         assert_eq!(parsed["type"], "delta");
         assert!(parsed.get("volume_profile").is_some() || parsed.get("gex").is_some());
         assert!(parsed["candles"].as_array().unwrap().len() <= DELTA_CANDLE_TAIL);
+    }
+
+    #[test]
+    fn silent_feed_failure_is_published() {
+        let engine = sample_engine();
+        let now = Instant::now();
+        let mut m = meta();
+        let cursor = init_cursor(&engine, "ES", 1, now, &m).unwrap();
+        m.live_feed = "error".into();
+        m.live_error = Some("disconnected".into());
+        let (_, frame) = maybe_live_delta(&engine, "ES", &cursor, &m, now).unwrap();
+        assert!(frame.contains("disconnected"));
+    }
+
+    #[test]
+    fn burst_and_rolling_capacity_keep_every_execution() {
+        use flow_core::types::{Instrument, InstrumentKind, MarketEvent, Side, Trade};
+        let mut e = AnalyticsEngine::new(EngineConfig {
+            options_tape_capacity: 18,
+            ..Default::default()
+        });
+        e.on_event(&MarketEvent::Definition(Instrument::future(
+            1, "ESZ6", "ES", 0.25, 50.,
+        )));
+        let mut opt = Instrument::future(2, "ESZ6 C6100", "ES", 0.05, 50.);
+        opt.kind = InstrumentKind::Call;
+        e.on_event(&MarketEvent::Definition(opt));
+        let tick = MarketEvent::Trade(Trade {
+            ts_event: 1,
+            ts_recv: 1,
+            instrument_id: 2,
+            price: 1_000_000_000,
+            size: 1,
+            side: Side::Buy,
+            flags: flow_core::F_LAST,
+            sequence: 1,
+            bid_px: None,
+            ask_px: None,
+            bid_sz: None,
+            ask_sz: None,
+        });
+        let now = Instant::now();
+        let mut c = init_cursor(&e, "ES", 1, now, &meta()).unwrap();
+        for count in [18, 1, 19] {
+            for _ in 0..count {
+                e.on_event(&tick);
+            }
+            let head = c.head(&e, "ES", now).unwrap();
+            if count > 18 {
+                assert!(c.needs_snapshot(&head, &meta()));
+                break;
+            }
+            assert!(!c.needs_snapshot(&head, &meta()));
+            let msg: Value = serde_json::from_str(&c.delta(head, &meta(), now).unwrap()).unwrap();
+            assert_eq!(msg["options_flow"].as_array().unwrap().len(), count);
+            assert_eq!(msg["options_flow_len"], 18);
+        }
     }
 }

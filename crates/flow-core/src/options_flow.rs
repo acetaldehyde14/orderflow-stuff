@@ -74,7 +74,8 @@ pub struct OptionsFlowEngine {
     last_trade_px: HashMap<u32, i64>,
     last_print: HashMap<u32, LastPrint>,
     intern: HashMap<String, Arc<str>>,
-    pub tape: Vec<OptionsPrint>,
+    tapes: HashMap<String, std::collections::VecDeque<OptionsPrint>>,
+    counts: HashMap<String, u64>,
     max_tape: usize,
 }
 
@@ -85,11 +86,23 @@ impl OptionsFlowEngine {
             last_trade_px: HashMap::new(),
             last_print: HashMap::new(),
             intern: HashMap::new(),
-            tape: Vec::new(),
+            tapes: HashMap::new(),
+            counts: HashMap::new(),
             max_tape,
         }
     }
 
+    pub fn count(&self, root: &str) -> u64 {
+        self.counts.get(root).copied().unwrap_or(0)
+    }
+    pub fn tail(&self, root: &str, limit: usize) -> Vec<OptionsPrint> {
+        let Some(tape) = self.tapes.get(root) else {
+            return Vec::new();
+        };
+        tape.range(tape.len().saturating_sub(limit)..)
+            .cloned()
+            .collect()
+    }
     pub fn on_trade(
         &mut self,
         trade: &Trade,
@@ -97,29 +110,44 @@ impl OptionsFlowEngine {
         quote: Option<&Quote>,
         underlying_price: Option<f64>,
     ) -> Option<OptionsPrint> {
-        if !def.kind.is_option() {
+        if !def.kind.is_option() || !trade.valid_for(def.tick_size) {
             return None;
         }
-        let (aggressor, class) = classify(trade, quote, self.last_trade_px.get(&trade.instrument_id).copied());
+        let (aggressor, class) = classify(
+            trade,
+            quote,
+            self.last_trade_px.get(&trade.instrument_id).copied(),
+        );
         self.last_trade_px.insert(trade.instrument_id, trade.price);
 
         let mut sweep = false;
         if let Some(prev) = self.last_print.get(&trade.instrument_id) {
             if aggressor != Side::None
                 && prev.side == aggressor
+                && trade.ts_event >= prev.ts
                 && trade.ts_event.saturating_sub(prev.ts) <= self.cfg.sweep_window_ns
-                && prev.size + trade.size >= self.cfg.sweep_min_size
+                && prev.size.saturating_add(trade.size) >= self.cfg.sweep_min_size
             {
                 sweep = true;
             }
         }
-        if matches!(class, AggressorClass::AtOrAboveAsk | AggressorClass::AtOrBelowBid)
-            && trade.size >= self.cfg.sweep_min_size
+        if matches!(
+            class,
+            AggressorClass::AtOrAboveAsk | AggressorClass::AtOrBelowBid
+        ) && trade.size >= self.cfg.sweep_min_size
         {
             // A large print that takes the displayed quote is treated as a sweep-style lift/hit.
             if let Some(q) = quote {
-                let take_ask = aggressor == Side::Buy && trade.size >= q.ask_sz.max(1);
-                let take_bid = aggressor == Side::Sell && trade.size >= q.bid_sz.max(1);
+                let take_ask = aggressor == Side::Buy
+                    && q.ask_px != crate::UNDEF_PRICE
+                    && trade.price >= q.ask_px
+                    && q.ask_sz > 0
+                    && trade.size >= q.ask_sz;
+                let take_bid = aggressor == Side::Sell
+                    && q.bid_px != crate::UNDEF_PRICE
+                    && trade.price <= q.bid_px
+                    && q.bid_sz > 0
+                    && trade.size >= q.bid_sz;
                 sweep = sweep || take_ask || take_bid;
             }
         }
@@ -133,17 +161,12 @@ impl OptionsFlowEngine {
         );
 
         let px = price_to_f64(trade.price);
-        let underlying = def
-            .underlying
-            .clone()
-            .unwrap_or_else(|| def.root.clone());
-        let parent_root = crate::roots::parent_future_root(
-            def.underlying.as_deref().unwrap_or(""),
-        )
-        .or_else(|| crate::roots::parent_future_root(&def.root))
-        .or_else(|| crate::roots::parent_future_root(&def.symbol))
-        .unwrap_or(def.root.as_str())
-        .to_string();
+        let underlying = def.underlying.clone().unwrap_or_else(|| def.root.clone());
+        let parent_root = crate::roots::parent_future_root(def.underlying.as_deref().unwrap_or(""))
+            .or_else(|| crate::roots::parent_future_root(&def.root))
+            .or_else(|| crate::roots::parent_future_root(&def.symbol))
+            .unwrap_or(def.root.as_str())
+            .to_string();
         let print = OptionsPrint {
             ts_event: trade.ts_event,
             instrument_id: trade.instrument_id,
@@ -179,10 +202,11 @@ impl OptionsFlowEngine {
                 || sweep
                 || px * trade.size as f64 * def.multiplier >= 25_000.0,
         };
-        self.tape.push(print.clone());
-        if self.tape.len() > self.max_tape {
-            let drop = self.tape.len() - self.max_tape;
-            self.tape.drain(0..drop);
+        *self.counts.entry(parent_root.clone()).or_default() += 1;
+        let tape = self.tapes.entry(parent_root).or_default();
+        tape.push_back(print.clone());
+        if tape.len() > self.max_tape {
+            tape.pop_front();
         }
         Some(print)
     }
@@ -230,7 +254,7 @@ fn quote_class(price: i64, quote: &Quote) -> AggressorClass {
     } else if price <= quote.bid_px {
         AggressorClass::AtOrBelowBid
     } else {
-        let mid = (quote.bid_px + quote.ask_px) / 2;
+        let mid = quote.bid_px.midpoint(quote.ask_px);
         if price == mid {
             AggressorClass::Mid
         } else if price > mid {
@@ -302,7 +326,11 @@ mod tests {
         let (side, class) = classify(&trade(10.00, 1, Side::None), Some(&q), None);
         assert_eq!(side, Side::Sell);
         assert_eq!(class, AggressorClass::AtOrBelowBid);
-        let (side, class) = classify(&trade(10.25, 1, Side::None), Some(&q), Some(f64_to_price(10.00)));
+        let (side, class) = classify(
+            &trade(10.25, 1, Side::None),
+            Some(&q),
+            Some(f64_to_price(10.00)),
+        );
         assert_eq!(class, AggressorClass::Mid);
         assert_eq!(side, Side::Buy);
     }
@@ -325,5 +353,26 @@ mod tests {
         assert_eq!(print.underlying_price, Some(6100.0));
         assert!((print.premium - 10.50 * 60.0 * 50.0).abs() < 1e-6);
         assert_eq!(print.aggressor, Side::Buy);
+    }
+
+    #[test]
+    fn inside_spread_is_not_a_single_sweep_and_roots_have_independent_limits() {
+        let mut engine = OptionsFlowEngine::new(OptionsFlowConfig::default(), 1);
+        let q = Quote {
+            bid_px: f64_to_price(1.),
+            ask_px: f64_to_price(2.),
+            bid_sz: 5,
+            ask_sz: 5,
+        };
+        let t = trade(1.75, 20, Side::Buy);
+        assert!(!engine.on_trade(&t, &def(), Some(&q), None).unwrap().sweep);
+        assert!(engine.on_trade(&t, &def(), Some(&q), None).unwrap().sweep);
+        let mut other = def();
+        other.root = "NQ".into();
+        other.underlying = Some("NQZ6".into());
+        engine.on_trade(&t, &other, None, None);
+        for root in ["ES", "NQ"] {
+            assert_eq!(engine.tail(root, 10).len(), 1);
+        }
     }
 }

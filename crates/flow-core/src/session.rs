@@ -137,7 +137,14 @@ pub fn prior_day_profile(candles: &[Candle], tick_size: f64, session_date: &str)
 }
 
 fn profile_from_ticks(map: &std::collections::BTreeMap<i64, u64>, tick_size: f64) -> VolumeProfile {
-    if map.is_empty() {
+    if map.is_empty()
+        || map
+            .last_key_value()
+            .unwrap()
+            .0
+            .abs_diff(*map.first_key_value().unwrap().0)
+            > 100_000
+    {
         return VolumeProfile {
             window_days: 1,
             tick_size,
@@ -178,96 +185,121 @@ fn profile_from_ticks(map: &std::collections::BTreeMap<i64, u64>, tick_size: f64
     }
 }
 
-pub fn build_session_map(candles: &[Candle], last_ts: u64) -> SessionMap {
-    let mut map = SessionMap::default();
-    if candles.is_empty() {
-        return map;
-    }
-    let anchor = if last_ts > 0 {
-        last_ts
-    } else {
-        candles.last().map(|c| c.start_ns).unwrap_or(0)
-    };
-    let Some(mut today) = ny_date(anchor) else {
-        return map;
-    };
-    let rth_dates: Vec<String> = candles
-        .iter()
-        .filter(|c| in_rth(c.start_ns))
-        .filter_map(|c| ny_date(c.start_ns))
-        .collect();
-    if !rth_dates.iter().any(|d| d == &today) {
-        if let Some(last_rth) = rth_dates.last() {
-            today = last_rth.clone();
-        }
-    }
-    map.session_date = today.clone();
-    let prior = rth_dates
-        .iter()
-        .rev()
-        .find(|d| d.as_str() < today.as_str())
-        .cloned()
-        .or_else(|| previous_weekday_date(anchor));
-    if let Some(prior) = prior.as_deref() {
-        map.prior_date = prior.to_string();
-    }
-    let mut pdh = f64::NEG_INFINITY;
-    let mut pdl = f64::INFINITY;
-    let mut pdc = None;
-    let mut onh = f64::NEG_INFINITY;
-    let mut onl = f64::INFINITY;
-    let mut vwap_num = 0.0;
-    let mut vwap_den = 0.0;
-    for candle in candles {
-        let Some(date) = ny_date(candle.start_ns) else {
-            continue;
-        };
-        if let Some(prior) = prior.as_deref() {
-            if date == prior && in_rth(candle.start_ns) {
-                pdh = pdh.max(candle.high);
-                pdl = pdl.min(candle.low);
-                pdc = Some(candle.close);
-            }
-        }
-        if in_overnight_for_session(candle.start_ns, &today, prior.as_deref()) {
-            onh = onh.max(candle.high);
-            onl = onl.min(candle.low);
-        }
-        if date == today && in_rth(candle.start_ns) {
-            let typical = (candle.high + candle.low + candle.close) / 3.0;
-            vwap_num += typical * candle.volume as f64;
-            vwap_den += candle.volume as f64;
-        }
-    }
-    if pdh.is_finite() {
-        map.pdh = Some(pdh);
-    }
-    if pdl.is_finite() {
-        map.pdl = Some(pdl);
-    }
-    map.pdc = pdc;
-    if onh.is_finite() {
-        map.onh = Some(onh);
-    }
-    if onl.is_finite() {
-        map.onl = Some(onl);
-    }
-    if vwap_den > 0.0 {
-        map.vwap = Some(vwap_num / vwap_den);
-    }
-    if let Some(prior) = prior {
-        let profile = prior_day_profile(candles, candles[0].footprint.tick_size, &prior);
-        if profile.total_volume > 0 {
-            map.pd_poc = Some(profile.poc);
-            map.pd_vah = Some(profile.vah);
-            map.pd_val = Some(profile.val);
-        }
-    }
-    map.ny_open_start_ns = ny_clock_ns(anchor, 9, 30);
-    map.ny_open_end_ns = ny_clock_ns(anchor, 11, 0);
-    map
+#[derive(Clone, Default)]
+struct Day {
+    high: Option<f64>,
+    low: Option<f64>,
+    close: Option<f64>,
+    on_high: Option<f64>,
+    on_low: Option<f64>,
+    weighted: f64,
+    volume: u64,
+    ticks: std::collections::BTreeMap<i64, u64>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct SessionTracker(std::collections::BTreeMap<chrono::NaiveDate, Day>);
+
+fn trading_date(local: chrono::DateTime<chrono_tz::Tz>) -> chrono::NaiveDate {
+    let mut d = local.date_naive();
+    if local.hour() >= 18 {
+        d = d.succ_opt().unwrap();
+    }
+    while matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+        d = d.succ_opt().unwrap();
+    }
+    d
+}
+
+impl SessionTracker {
+    fn update(&mut self, ts: u64, high: f64, low: f64, close: f64) -> Option<&mut Day> {
+        let local = ny_local(ts)?;
+        let date = trading_date(local);
+        self.0.entry(date).or_default();
+        if self.0.len() > 10 {
+            self.0.pop_first();
+        }
+        let day = self.0.get_mut(&date)?;
+        let minute = local.hour() * 60 + local.minute();
+        if (local.date_naive() == date && minute < 570)
+            || (local.date_naive().succ_opt() == Some(date) && minute >= 1080)
+        {
+            day.on_high = Some(day.on_high.unwrap_or(high).max(high));
+            day.on_low = Some(day.on_low.unwrap_or(low).min(low));
+        }
+        if local.date_naive() != date || !(570..975).contains(&minute) {
+            return None;
+        }
+        day.high = Some(day.high.unwrap_or(high).max(high));
+        day.low = Some(day.low.unwrap_or(low).min(low));
+        day.close = Some(close);
+        Some(day)
+    }
+
+    pub fn on_trade(&mut self, t: &crate::types::Trade, tick: f64) {
+        let px = t.price_f64();
+        if let Some(day) = self.update(t.ts_event, px, px, px) {
+            day.volume += u64::from(t.size);
+            day.weighted += px * f64::from(t.size);
+            *day.ticks
+                .entry(crate::types::tick_index(t.price, tick))
+                .or_default() += u64::from(t.size);
+        }
+    }
+
+    pub fn snapshot(&self, ts: u64, tick: f64) -> (SessionMap, Vec<VolumeNode>) {
+        let mut map = SessionMap::default();
+        let Some(local) = ny_local(ts) else {
+            return (map, vec![]);
+        };
+        let date = trading_date(local);
+        map.session_date = date.to_string();
+        map.ny_open_start_ns = ny_clock_ns(date, 9, 30);
+        map.ny_open_end_ns = ny_clock_ns(date, 11, 0);
+        if let Some(day) = self.0.get(&date) {
+            map.onh = day.on_high;
+            map.onl = day.on_low;
+            map.vwap = (day.volume > 0).then(|| day.weighted / day.volume as f64);
+        }
+        let mut old = Vec::new();
+        if let Some((prior, day)) = self.0.range(..date).rev().find(|(_, d)| d.close.is_some()) {
+            map.prior_date = prior.to_string();
+            map.pdh = day.high;
+            map.pdl = day.low;
+            map.pdc = day.close;
+            let profile = profile_from_ticks(&day.ticks, tick);
+            if profile.total_volume > 0 {
+                map.pd_poc = Some(profile.poc);
+                map.pd_vah = Some(profile.vah);
+                map.pd_val = Some(profile.val);
+                old = volume_nodes(&profile).0;
+            }
+        }
+        (map, old)
+    }
+}
+
+pub fn build_session_map(candles: &[Candle], last_ts: u64) -> SessionMap {
+    let Some(last) = candles.last() else {
+        return SessionMap::default();
+    };
+    let mut tracker = SessionTracker::default();
+    for c in candles {
+        if let Some(day) = tracker.update(c.start_ns, c.high, c.low, c.close) {
+            for cell in &c.footprint.cells {
+                let vol = u64::from(cell.bid) + u64::from(cell.ask);
+                day.volume += vol;
+                day.weighted += vol as f64 * f64::from(cell.tick) * c.footprint.tick_size;
+                *day.ticks.entry(i64::from(cell.tick)).or_default() += vol;
+            }
+        }
+    }
+    tracker
+        .snapshot(last_ts.max(last.start_ns), last.footprint.tick_size)
+        .0
+}
+
+/// Retrospective matches against current levels, newest first.
 pub fn confluence_hits(
     prints: &[(u64, f64, &str)],
     session: &SessionMap,
@@ -301,10 +333,14 @@ pub fn confluence_hits(
     }
     let tol = tick.max(0.25) * 4.0;
     let mut out = Vec::new();
-    for (ts, price, kind) in prints {
-        if let Some((level, level_price)) = levels
-            .iter()
-            .find(|(_, lp)| (*price - *lp).abs() <= tol)
+    let mut newest = prints.to_vec();
+    newest.sort_by_key(|p| std::cmp::Reverse(p.0));
+    for (ts, price, kind) in &newest {
+        if out.len() == 80 {
+            break;
+        }
+        if let Some((level, level_price)) =
+            levels.iter().find(|(_, lp)| (*price - *lp).abs() <= tol)
         {
             out.push(ConfluenceHit {
                 ts_event: *ts,
@@ -315,7 +351,7 @@ pub fn confluence_hits(
             });
         }
     }
-    out.truncate(80);
+
     out
 }
 
@@ -339,29 +375,7 @@ fn in_rth(ts_event: u64) -> bool {
     minutes >= 9 * 60 + 30 && minutes < 16 * 60 + 15
 }
 
-fn in_overnight_for_session(ts_event: u64, today: &str, prior: Option<&str>) -> bool {
-    let Some(local) = ny_local(ts_event) else {
-        return false;
-    };
-    let minutes = local.hour() * 60 + local.minute();
-    let date = local.format("%Y-%m-%d").to_string();
-    if date == today {
-        return minutes < 9 * 60 + 30;
-    }
-    prior.is_some_and(|prev| date == prev && minutes >= 18 * 60)
-}
-
-fn previous_weekday_date(ts_event: u64) -> Option<String> {
-    let local = ny_local(ts_event)?;
-    let mut date = local.date_naive().pred_opt()?;
-    while matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
-        date = date.pred_opt()?;
-    }
-    Some(date.format("%Y-%m-%d").to_string())
-}
-
-fn ny_clock_ns(ts_event: u64, hour: u32, min: u32) -> Option<u64> {
-    let local = ny_local(ts_event)?;
+fn ny_clock_ns(local: chrono::NaiveDate, hour: u32, min: u32) -> Option<u64> {
     let stamped = New_York
         .with_ymd_and_hms(local.year(), local.month(), local.day(), hour, min, 0)
         .single()?;
@@ -435,8 +449,28 @@ mod tests {
         };
         let (hvn, lvn) = volume_nodes(&profile);
         assert!(!hvn.is_empty(), "expected an HVN band");
-        assert!(hvn.iter().any(|n| (n.price - 100.50).abs() < 0.3 || (n.price - 100.75).abs() < 0.3));
+        assert!(hvn
+            .iter()
+            .any(|n| (n.price - 100.50).abs() < 0.3 || (n.price - 100.75).abs() < 0.3));
         assert!(!lvn.is_empty(), "expected an LVN band");
+    }
+
+    #[test]
+    fn sunday_evening_belongs_to_monday() {
+        let mut bars = vec![
+            candle(ts_et(2026, 12, 18, 10, 0), 100., 100., 100., 1),
+            candle(ts_et(2026, 12, 20, 18, 1), 110., 110., 110., 1),
+            candle(ts_et(2026, 12, 21, 8, 0), 102., 102., 102., 1),
+        ];
+        let map = build_session_map(&bars, 0);
+        assert_eq!(map.session_date, "2026-12-21");
+        assert_eq!(map.prior_date, "2026-12-18");
+        assert_eq!(map.ny_open_start_ns, Some(ts_et(2026, 12, 21, 9, 30)));
+        bars.push(candle(ts_et(2026, 12, 21, 10, 0), 101., 101., 101., 9));
+        bars.push(candle(ts_et(2026, 12, 21, 10, 1), 111., 111., 111., 1));
+        let map = build_session_map(&bars, 0);
+        assert_eq!(map.onh, Some(110.));
+        assert_eq!(map.vwap, Some(102.));
     }
 
     #[test]

@@ -3,11 +3,11 @@ use std::ffi::c_char;
 use databento::dbn::{
     InstrumentDefMsg, MboMsg, Mbp10Msg, Mbp1Msg, RecordRef, Schema, StatMsg, UNDEF_PRICE,
 };
+use flow_core::price_to_f64;
 use flow_core::types::{
     Action, BookLevel, BookUpdate, Instrument, InstrumentKind, MarketEvent, OpenInterest, Quote,
     Side, Trade,
 };
-use flow_core::price_to_f64;
 
 const STAT_OPEN_INTEREST: u16 = 9;
 
@@ -19,6 +19,18 @@ pub fn map_record(rec: RecordRef<'_>) -> Option<MarketEvent> {
 }
 
 pub fn map_record_with_schema(rec: RecordRef<'_>, schema: Option<Schema>) -> Option<MarketEvent> {
+    let event = map_raw(rec, schema)?;
+    match &event {
+        MarketEvent::Trade(t) if t.price == UNDEF_PRICE || t.size == 0 || t.size == u32::MAX => {
+            None
+        }
+        MarketEvent::Definition(_) => Some(event),
+        _ if event.ts_event() == u64::MAX => None,
+        _ => Some(event),
+    }
+}
+
+fn map_raw(rec: RecordRef<'_>, schema: Option<Schema>) -> Option<MarketEvent> {
     if let Some(msg) = rec.get::<TradeMsgAlias>() {
         return Some(MarketEvent::Trade(trade_from_trade(msg)));
     }
@@ -73,6 +85,20 @@ pub fn mbp1_emits_trade(schema: Option<Schema>, rtype: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_multiplier_uses_product_defaults() {
+        let mut msg = InstrumentDefMsg::default();
+        msg.instrument_class = b'C' as c_char;
+        for (root, expected) in [(b"ES", 50.), (b"NQ", 20.), (b"ZZ", 1.)] {
+            msg.asset[0] = root[0] as c_char;
+            msg.asset[1] = root[1] as c_char;
+            msg.contract_multiplier = i32::MAX;
+            assert_eq!(map_definition(&msg).multiplier, expected);
+            msg.contract_multiplier = 3;
+            assert_eq!(map_definition(&msg).multiplier, 3.);
+        }
+    }
 
     #[test]
     fn tbbo_emits_trades_and_depth_schemas_do_not() {
@@ -195,17 +221,16 @@ fn map_definition(msg: &InstrumentDefMsg) -> Instrument {
     } else {
         price_to_f64(msg.min_price_increment)
     };
-    let multiplier = if msg.contract_multiplier > 0 {
+    let multiplier = if msg.contract_multiplier > 0 && msg.contract_multiplier != i32::MAX {
         msg.contract_multiplier as f64
     } else if kind.is_option() {
-        if flow_core::roots::parent_future_root(&asset)
+        match flow_core::roots::parent_future_root(&asset)
             .or_else(|| flow_core::roots::parent_future_root(&underlying))
             .or_else(|| flow_core::roots::parent_future_root(&symbol))
-            == Some("NQ")
         {
-            20.0
-        } else {
-            50.0
+            Some("NQ") => 20.,
+            Some("ES") => 50.,
+            _ => 1.,
         }
     } else {
         1.0
@@ -227,7 +252,7 @@ fn map_definition(msg: &InstrumentDefMsg) -> Instrument {
         kind,
         tick_size: tick,
         multiplier,
-        strike: if msg.strike_price == UNDEF_PRICE {
+        strike: if msg.strike_price <= 0 || msg.strike_price == UNDEF_PRICE {
             None
         } else {
             Some(price_to_f64(msg.strike_price))

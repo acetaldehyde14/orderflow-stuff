@@ -112,7 +112,13 @@ pub struct Instrument {
 }
 
 impl Instrument {
-    pub fn future(instrument_id: u32, symbol: &str, root: &str, tick: f64, multiplier: f64) -> Self {
+    pub fn future(
+        instrument_id: u32,
+        symbol: &str,
+        root: &str,
+        tick: f64,
+        multiplier: f64,
+    ) -> Self {
         Self {
             instrument_id,
             symbol: symbol.to_string(),
@@ -141,7 +147,7 @@ impl Quote {
         if self.bid_px == crate::UNDEF_PRICE || self.ask_px == crate::UNDEF_PRICE {
             return None;
         }
-        Some((self.bid_px + self.ask_px) / 2)
+        Some(self.bid_px.midpoint(self.ask_px))
     }
 
     pub fn mid(&self) -> Option<f64> {
@@ -166,6 +172,16 @@ pub struct Trade {
 }
 
 impl Trade {
+    pub fn valid_for(&self, tick: f64) -> bool {
+        self.size > 0
+            && self.size != u32::MAX
+            && self.price != crate::UNDEF_PRICE
+            && self.ts_event != u64::MAX
+            && tick.is_finite()
+            && tick > 0.0
+            && i32::try_from(tick_index(self.price, tick)).is_ok()
+    }
+
     pub fn price_f64(&self) -> f64 {
         price_to_f64(self.price)
     }

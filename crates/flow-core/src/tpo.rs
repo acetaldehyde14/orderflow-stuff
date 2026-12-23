@@ -20,8 +20,10 @@ pub struct TpoLevel {
 pub struct TpoProfile {
     pub session_date: String,
     pub tick_size: f64,
-    pub ib_high: f64,
-    pub ib_low: f64,
+    pub ib_high: Option<f64>,
+    pub ib_low: Option<f64>,
+    #[serde(default)]
+    pub ib_complete: bool,
     pub poc: f64,
     pub vah: f64,
     pub val: f64,
@@ -52,25 +54,27 @@ impl TpoEngine {
     }
 
     pub fn on_trade(&mut self, trade: &Trade) {
+        if !trade.valid_for(self.tick_size) {
+            return;
+        }
         let Some((date, bracket)) = session_bracket(trade.ts_event) else {
             return;
         };
         let tick = tick_index(trade.price, self.tick_size);
-        let session = self.sessions.entry(date.clone()).or_insert_with(|| SessionTpo {
-            date: date.clone(),
-            brackets: BTreeMap::new(),
-        });
+        let session = self
+            .sessions
+            .entry(date.clone())
+            .or_insert_with(|| SessionTpo {
+                date: date.clone(),
+                brackets: BTreeMap::new(),
+            });
         let range = session.brackets.entry(bracket).or_insert((tick, tick));
         range.0 = range.0.min(tick);
         range.1 = range.1.max(tick);
-        self.latest_session = Some(date);
         if self.sessions.len() > 10 {
-            if let Some(oldest) = self.sessions.keys().next().cloned() {
-                if Some(&oldest) != self.latest_session.as_ref() {
-                    self.sessions.remove(&oldest);
-                }
-            }
+            self.sessions.pop_first();
         }
+        self.latest_session = self.sessions.keys().next_back().cloned();
     }
 
     pub fn snapshot(&self) -> Option<TpoProfile> {
@@ -80,6 +84,11 @@ impl TpoEngine {
             return None;
         }
 
+        let low = session.brackets.values().map(|b| b.0).min()?;
+        let high = session.brackets.values().map(|b| b.1).max()?;
+        if high.abs_diff(low) > 100_000 {
+            return None;
+        }
         let mut letters_at: BTreeMap<i64, BTreeSet<char>> = BTreeMap::new();
         let mut ib_low = i64::MAX;
         let mut ib_high = i64::MIN;
@@ -93,11 +102,6 @@ impl TpoEngine {
                 ib_high = ib_high.max(*hi);
             }
         }
-        if ib_low == i64::MAX {
-            ib_low = *letters_at.keys().next().unwrap();
-            ib_high = *letters_at.keys().next_back().unwrap();
-        }
-
         let min_tick = *letters_at.keys().next().unwrap();
         let max_tick = *letters_at.keys().next_back().unwrap();
         let mut levels = Vec::new();
@@ -121,8 +125,11 @@ impl TpoEngine {
         Some(TpoProfile {
             session_date: session.date.clone(),
             tick_size: self.tick_size,
-            ib_high: tick_price(ib_high, self.tick_size),
-            ib_low: tick_price(ib_low, self.tick_size),
+            ib_complete: session.brackets.contains_key(&0)
+                && session.brackets.contains_key(&1)
+                && session.brackets.keys().any(|b| *b >= 2),
+            ib_high: (ib_high != i64::MIN).then(|| tick_price(ib_high, self.tick_size)),
+            ib_low: (ib_low != i64::MAX).then(|| tick_price(ib_low, self.tick_size)),
             poc: levels[va.poc_index].price,
             vah: levels[va.vah_index].price,
             val: levels[va.val_index].price,
@@ -201,8 +208,8 @@ mod tests {
 
         let snap = tpo.snapshot().unwrap();
         assert_eq!(snap.session_date, "2026-12-18");
-        assert!((snap.ib_low - 100.00).abs() < 1e-9);
-        assert!((snap.ib_high - 100.75).abs() < 1e-9);
+        assert!((snap.ib_low.unwrap() - 100.00).abs() < 1e-9);
+        assert!((snap.ib_high.unwrap() - 100.75).abs() < 1e-9);
         let at_10025 = snap
             .levels
             .iter()
@@ -212,5 +219,15 @@ mod tests {
         assert!(at_10025.letters.contains('B'));
         assert!(snap.val <= snap.poc && snap.poc <= snap.vah);
         assert!(snap.total_tpos > 0);
+    }
+
+    #[test]
+    fn midday_only_has_no_ib_and_late_day_does_not_displace_it() {
+        let mut profile = TpoEngine::new(0.25);
+        profile.on_trade(&trade(ts_et(2026, 12, 18, 12, 0), 101.));
+        profile.on_trade(&trade(ts_et(2026, 12, 17, 9, 31), 100.));
+        let p = profile.snapshot().unwrap();
+        assert_eq!(p.session_date, "2026-12-18");
+        assert!(p.ib_low.is_none() && p.ib_high.is_none() && !p.ib_complete);
     }
 }

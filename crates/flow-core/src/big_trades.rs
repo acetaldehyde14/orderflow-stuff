@@ -50,6 +50,7 @@ pub struct BigTradeDetector {
     cfg: BigTradeConfig,
     recent: VecDeque<u32>,
     open: Option<OpenPrint>,
+    pub emitted: u64,
     pub events: Vec<BigTrade>,
     max_events: usize,
 }
@@ -60,6 +61,7 @@ impl BigTradeDetector {
             cfg,
             recent: VecDeque::new(),
             open: None,
+            emitted: 0,
             events: Vec::new(),
             max_events,
         }
@@ -118,6 +120,7 @@ impl BigTradeDetector {
             aggregated: open.parts > 1,
             threshold,
         };
+        self.emitted += 1;
         self.events.push(event.clone());
         if self.events.len() > self.max_events {
             let drop = self.events.len() - self.max_events;

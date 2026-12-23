@@ -33,32 +33,7 @@ function imprintTickSize(snap) {
 }
 
 function footprintLevels(candle) {
-  const fp = candle?.footprint || {};
-  const rows = (Array.isArray(fp.rows) && fp.rows.length)
-    ? fp.rows.map((row) => [
-        Array.isArray(row) ? row[0] : row.price,
-        Array.isArray(row) ? row[1] : row.bid_volume,
-        Array.isArray(row) ? row[2] : row.ask_volume,
-      ])
-    : (fp.levels || []).map((lvl) => [lvl.price, lvl.bid_volume || 0, lvl.ask_volume || 0]);
-  const tick = fp.tick_size || 0.25;
-  const byTick = new Map(rows.map((row) => [Math.round(row[0] / tick), row]));
-  return rows.map((row) => {
-    const t = Math.round(row[0] / tick);
-    const below = byTick.get(t - 1);
-    const above = byTick.get(t + 1);
-    const bid = row[1] || 0;
-    const ask = row[2] || 0;
-    return {
-      price: row[0],
-      bid_volume: bid,
-      ask_volume: ask,
-      delta: ask - bid,
-      buy_imbalance: ask >= 6 && below && (below[1] || 0) > 0 && ask >= 3 * below[1],
-      sell_imbalance: bid >= 6 && above && (above[2] || 0) > 0 && bid >= 3 * above[2],
-      high_volume_node: false,
-    };
-  });
+  return footprintLevelsFromRows(candle);
 }
 
 function bucketFootprint(levels, tickSize, interval) {
@@ -149,39 +124,42 @@ function valueAreaRange(levels, fraction) {
   return { poc, vah: hi, val: lo, pocPrice: levels[poc].price, vahPrice: levels[hi].price, valPrice: levels[lo].price };
 }
 
-function markImbalances(levels, interval) {
+function markImbalances(levels, interval, tick = 0.25) {
   const ratio = Math.max(1, imprintState.imbalancePct / 100);
   const filter = Math.max(0, imprintState.deltaFilter);
-  const byPrice = new Map(levels.map((lvl) => [Math.round(lvl.price * 1e6), lvl]));
-  const step = interval; // grouped rows are `interval` ticks apart in price index space; compare neighbors in the array
-  levels.forEach((lvl, i) => {
-    const below = levels[i - 1];
-    const above = levels[i + 1];
+  const byPrice = new Map(levels.map(lvl => [Math.round(lvl.price / tick), lvl]));
+  levels.forEach((lvl) => {
+    const index = Math.round(lvl.price / tick);
+    const below = byPrice.get(index - interval);
+    const above = byPrice.get(index + interval);
     const ask = lvl.ask_volume || 0;
     const bid = lvl.bid_volume || 0;
     const bidBelow = below ? (below.bid_volume || 0) : 0;
     const askAbove = above ? (above.ask_volume || 0) : 0;
     lvl.buy_imbalance = bidBelow > 0 && ask >= ratio * bidBelow && Math.abs(ask - bidBelow) >= filter;
     lvl.sell_imbalance = askAbove > 0 && bid >= ratio * askAbove && Math.abs(bid - askAbove) >= filter;
-    void byPrice;
-    void step;
+
   });
   return levels;
 }
 
-function stackedZones(levels, buy) {
+function stackedZones(levels, buy, step = 0.25, minLength = imprintState.stackLen) {
   const zones = [];
   let start = null;
   for (let i = 0; i < levels.length; i++) {
+    if (start != null && Math.abs(levels[i].price - levels[i - 1].price - step) > 1e-8) {
+      if (i - start >= minLength) zones.push({ lo: levels[start].price, hi: levels[i - 1].price, buy });
+      start = null;
+    }
     const hit = buy ? levels[i].buy_imbalance : levels[i].sell_imbalance;
     if (hit) {
       if (start == null) start = i;
     } else if (start != null) {
-      if (i - start >= imprintState.stackLen) zones.push({ lo: levels[start].price, hi: levels[i - 1].price, buy });
+      if (i - start >= minLength) zones.push({ lo: levels[start].price, hi: levels[i - 1].price, buy });
       start = null;
     }
   }
-  if (start != null && levels.length - start >= imprintState.stackLen) {
+  if (start != null && levels.length - start >= minLength) {
     zones.push({ lo: levels[start].price, hi: levels[levels.length - 1].price, buy });
   }
   return zones;
@@ -194,27 +172,22 @@ function absorptionAt(candle, lvl, tickSize) {
   return null;
 }
 
-const imprintPrepCache = new Map();
+const imprintPrepCache = new WeakMap();
 
 function preparedBars(snap, candles, i0, i1, interval) {
   const tick = imprintTickSize(snap);
   const out = [];
-  const stamp = `${interval}:${tick}:${imprintState.imbalancePct}:${imprintState.vaPct}:${imprintState.imbalances ? 1 : 0}`;
+  const stamp = `${imprintState.deltaFilter}:${interval}:${tick}:${imprintState.imbalancePct}:${imprintState.vaPct}:${imprintState.imbalances ? 1 : 0}`;
   for (let i = i0; i <= i1; i++) {
     const candle = candles[i];
-    const key = `${candle.start_ns}:${candle.volume}:${candle.trade_count}:${candle.close}:${stamp}`;
-    let prepared = imprintPrepCache.get(key);
-    if (!prepared) {
-      const levels = markImbalances(bucketFootprint(footprintLevels(candle), tick, interval), interval);
+    let prepared = imprintPrepCache.get(candle);
+    if (!prepared || prepared.stamp !== stamp || prepared.volume !== candle.volume || prepared.fp !== candle.footprint) {
+      const levels = markImbalances(bucketFootprint(footprintLevels(candle), tick, interval), interval, tick);
       const va = valueAreaRange(levels, imprintState.vaPct / 100);
-      const maxAbs = Math.max(1, ...levels.map((lvl) => Math.abs(lvl.delta)));
-      const maxVol = Math.max(1, ...levels.map((lvl) => lvl.volume));
-      prepared = { levels, va, maxAbs, maxVol, tick };
-      imprintPrepCache.set(key, prepared);
-      if (imprintPrepCache.size > 400) {
-        const first = imprintPrepCache.keys().next().value;
-        imprintPrepCache.delete(first);
-      }
+      const maxAbs = levels.reduce((m, lvl) => Math.max(m, Math.abs(lvl.delta)), 1);
+      const maxVol = levels.reduce((m, lvl) => Math.max(m, lvl.volume), 1);
+      prepared = { levels, va, maxAbs, maxVol, tick, stamp, interval, volume: candle.volume, fp: candle.footprint };
+      imprintPrepCache.set(candle, prepared);
     }
     out.push({ i, candle, ...prepared });
   }
@@ -309,17 +282,17 @@ function drawImprintBar(ctx, prepared, geom, interval, showText, maxAbsVisible) 
     }
 
     if (!showText || rh < 9 || cellW < 28) return;
-    ctx.font = lvl.buy_imbalance || lvl.sell_imbalance ? "bold 10px sans-serif" : "10px sans-serif";
+    ctx.font = imprintState.imbalances && (lvl.buy_imbalance || lvl.sell_imbalance) ? "bold 10px sans-serif" : "10px sans-serif";
     ctx.textBaseline = "middle";
     if (type === "bidask") {
       const bidTxt = String(lvl.bid_volume);
       const askTxt = String(lvl.ask_volume);
-      ctx.fillStyle = lvl.sell_imbalance ? "#ff8aa0" : "#e7eef7";
+      ctx.fillStyle = imprintState.imbalances && lvl.sell_imbalance ? "#ff8aa0" : "#e7eef7";
       ctx.fillText(bidTxt, cellLeft + 3, yy);
       ctx.fillStyle = "#8ea0b5";
       const mid = cellLeft + cellW / 2;
       ctx.fillText("×", mid - 3, yy);
-      ctx.fillStyle = lvl.buy_imbalance ? "#7ddeb0" : "#e7eef7";
+      ctx.fillStyle = imprintState.imbalances && lvl.buy_imbalance ? "#7ddeb0" : "#e7eef7";
       const askW = ctx.measureText(askTxt).width;
       ctx.fillText(askTxt, cellLeft + cellW - askW - 3, yy);
     } else if (type === "delta") {
@@ -385,7 +358,7 @@ function drawStackedZones(ctx, bars, candles, geom) {
   if (!imprintState.stacked) return;
   const { xAt, y, right } = geom;
   bars.forEach((bar) => {
-    const zones = [...stackedZones(bar.levels, true), ...stackedZones(bar.levels, false)];
+    const zones = [...stackedZones(bar.levels, true, bar.interval * bar.tick), ...stackedZones(bar.levels, false, bar.interval * bar.tick)];
     zones.forEach((zone) => {
       let end = candles.length - 1;
       for (let j = bar.i + 1; j < candles.length; j++) {
@@ -439,8 +412,8 @@ function drawSummaryProfile(ctx, snap, candles, geom, interval) {
   const levels = summaryLevels(snap, candles, geom, interval);
   if (!levels.length) return;
   const va = valueAreaRange(levels, imprintState.vaPct / 100);
-  const maxVol = Math.max(1, ...levels.map((l) => l.volume));
-  const maxAbs = Math.max(1, ...levels.map((l) => Math.abs(l.delta)));
+  const maxVol = levels.reduce((m, l) => Math.max(m, l.volume), 1);
+  const maxAbs = levels.reduce((m, l) => Math.max(m, Math.abs(l.delta)), 1);
   const left = geom.right + 4;
   const width = geom.summaryW - 8;
   const tick = imprintTickSize(snap);
@@ -533,13 +506,13 @@ function drawTotalsTable(ctx, candles, geom) {
   ctx.rect(0, top, geom.right, geom.totalsH);
   ctx.clip();
   const maxAbs = {
-    delta: Math.max(1, ...rows.map((r) => Math.abs(r.delta))),
-    cvd: Math.max(1, ...rows.map((r) => Math.abs(r.cvd))),
-    dpct: Math.max(1, ...rows.map((r) => Math.abs(r.dpct))),
-    min: Math.max(1, ...rows.map((r) => Math.abs(r.min))),
-    max: Math.max(1, ...rows.map((r) => Math.abs(r.max))),
-    vol: Math.max(1, ...rows.map((r) => r.vol)),
-    avap: Math.max(1, ...rows.map((r) => r.avap)),
+    delta: rows.reduce((m, r) => Math.max(m, Math.abs(r.delta)), 1),
+    cvd: rows.reduce((m, r) => Math.max(m, Math.abs(r.cvd)), 1),
+    dpct: rows.reduce((m, r) => Math.max(m, Math.abs(r.dpct)), 1),
+    min: rows.reduce((m, r) => Math.max(m, Math.abs(r.min)), 1),
+    max: rows.reduce((m, r) => Math.max(m, Math.abs(r.max)), 1),
+    vol: rows.reduce((m, r) => Math.max(m, r.vol), 1),
+    avap: rows.reduce((m, r) => Math.max(m, r.avap), 1),
   };
   ctx.font = "9px sans-serif";
   labels.forEach((label, li) => {
@@ -578,7 +551,7 @@ function drawImprintLayer(ctx, snap, candles, geom) {
   const i0 = Math.max(0, Math.floor(geom.start) - 1);
   const i1 = Math.min(candles.length - 1, Math.ceil(geom.start + geom.count) + 1);
   const bars = preparedBars(snap, candles, i0, i1, interval);
-  const maxAbsVisible = Math.max(1, ...bars.flatMap((b) => b.levels.map((l) => Math.abs(l.delta))));
+  const maxAbsVisible = bars.reduce((max, bar) => Math.max(max, bar.maxAbs), 1);
   const showText = geom.slot >= 26;
   drawStackedZones(ctx, bars, candles, geom);
   bars.forEach((bar) => {
