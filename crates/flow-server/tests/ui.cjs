@@ -82,6 +82,27 @@ for (const symbol of ["es", "nq"]) {
     const expected = Math.min(20, snap.sweep_absorptions.length)
       + Math.min(20, snap.absorptions.filter(a => !a.from_sweep).length);
     assert.equal($("absorptions").children.length, expected);
+    const live = JSON.parse(JSON.stringify(snap));
+    state.staticMode = false;
+    state.range = "7d";
+    state.barSecs = 60;
+    state.nativeBarSecs = 15;
+    state.baseSnapshot = live;
+    const initial = viewSnapshot();
+    const firstAggregated = initial.candles[0];
+    const tail = JSON.parse(JSON.stringify(live.candles.at(-1)));
+    tail.close += 0.25;
+    tail.high = Math.max(tail.high, tail.close);
+    state.wsSeq = 0;
+    applySnapshot = () => {};
+    applyDelta({ seq: 1, symbol: live.root, generation: state.generation, mode: "live",
+      last_ts: live.last_ts, last_price: tail.close, candles: [tail] });
+    bumpDataRevision();
+    const updated = viewSnapshot();
+    assert.equal(updated.candles[0], firstAggregated, "live updates reuse completed aggregated candles");
+    assert.equal(updated.candles.at(-1).close, tail.close);
+    assert.equal(mergeEvents([{ side: "buy" }], [], 0).length, 0);
+    state.barSecs = 15;
     state.liveSnap = snap;
     releaseSnapshotMemory();
     const start = snap.candles.at(-1).start_ns;

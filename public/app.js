@@ -231,10 +231,10 @@ function aggregateCandles(candles, barSecs, nativeSecs) {
   return out;
 }
 
-function viewSnapshot() {
+function viewSnapshot(filtered = null) {
   const base = state.baseSnapshot;
   if (!base) return base;
-  const ranged = filterSnapshotRange(base);
+  const ranged = filtered || filterSnapshotRange(base);
   const native = state.nativeBarSecs || BASE_BAR_SECS;
   if ((state.barSecs || native) === native) return ranged;
   const bars = ranged.candles || [];
@@ -244,7 +244,7 @@ function viewSnapshot() {
   let candles;
   const stable = state.baseSnapshot;
   if (aggregateCache?.width === width && aggregateCache.base === stable && bars.length > 4 &&
-      aggregateCache.first === bars[0].start_ns && aggregateCache.last <= bars.at(-1).start_ns) {
+      aggregateCache.native === native && aggregateCache.first === bars[0] && aggregateCache.last <= bars.at(-1).start_ns) {
     const from = bucket(bars.at(-4));
     let i = bars.length - 4;
     while (i && bars[i - 1].start_ns >= from) i--;
@@ -254,7 +254,7 @@ function viewSnapshot() {
   } else {
     candles = aggregateCandles(bars, state.barSecs, native);
   }
-  aggregateCache = { base: stable, width, first: bars[0].start_ns, last: bars.at(-1)?.start_ns, candles };
+  aggregateCache = { base: stable, width, native, first: bars[0], last: bars.at(-1)?.start_ns, candles };
   return { ...ranged, candles };
 }
 
@@ -559,7 +559,6 @@ function filterSnapshotRange(snap, range = state.range) {
 function bumpDataRevision() {
   state.dataRevision += 1;
   if (typeof invalidateChartCaches === "function") invalidateChartCaches();
-  aggregateCache = null;
   eventIndexCache = null;
 }
 
@@ -603,6 +602,7 @@ function updateCacheUi(body) {
 function releaseSnapshotMemory() {
   aggregateCache = null;
   eventIndexCache = null;
+  if (typeof invalidateChartCaches === "function") invalidateChartCaches();
   state.streamReady = false;
   state.generation = 0;
   state.snapshot = null;
@@ -756,7 +756,7 @@ function applySnapshot(snap, note, opts = {}) {
   state.nativeBarSecs = state.staticMode ? BASE_BAR_SECS : nativeBarSecs();
   state.baseSnapshot = snap;
   bumpDataRevision();
-  const view = viewSnapshot();
+  const view = viewSnapshot(opts.ranged);
   const prev = state.snapshot?.candles || [];
   state.snapshot = view;
   snap = view;
@@ -809,7 +809,7 @@ function applySnapshot(snap, note, opts = {}) {
 function mergeEvents(existing, incoming, retained) {
   const out = existing?.length ? existing.slice() : [];
   for (const item of incoming || []) out.push(item);
-  const cap = Number.isFinite(retained) && retained > 0 ? retained : out.length;
+  const cap = Number.isFinite(retained) && retained >= 0 ? retained : out.length;
   if (out.length > cap) out.splice(0, out.length - cap);
   return out;
 }
@@ -856,10 +856,11 @@ function applyDelta(msg) {
                      "session", "hvn", "lvn", "old_hvn", "confluence"]) {
     if (Object.hasOwn(msg, key)) snap[key] = msg[key];
   }
-  bumpDataRevision();
+  // Drop expired data from the retained live snapshot as well as the view.
+  Object.assign(snap, filterSnapshotRange(snap));
   updateCacheUi(msg);
   applyLiveMeta(msg);
-  applySnapshot(snap, msg.note);
+  applySnapshot(snap, msg.note, { ranged: { ...snap } });
 }
 
 function bannerText() {
@@ -2615,7 +2616,8 @@ function startStaticLive() {
     if (!state.staticMode || state.mode !== "live") return;
     if (state.historyLoadInFlight || state.liveSnap?.root !== state.symbol) return;
     const snap = advanceSample(state.liveSnap, ++state.liveStep);
-    applySnapshot(snap, staticNote());
+    Object.assign(snap, filterSnapshotRange(snap));
+    applySnapshot(snap, staticNote(), { ranged: { ...snap } });
   }, 400);
 }
 

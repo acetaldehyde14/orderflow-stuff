@@ -613,18 +613,25 @@ function applyWorkspaceToUi(ws) {
   }
   chartFeat.drawings = Array.isArray(ws.drawings) ? ws.drawings : [];
   saveDrawings(sym);
+  syncWorkspaceTimeframeUi(ws);
+  chartFeat.selectedId = null;
+  chartFeat.drag = null;
+  let switched = false;
   if (st && sym !== st.symbol) {
     const symEl = document.getElementById("symbol");
     if (symEl) symEl.value = sym;
-    st.symbol = sym;
-    if (typeof loadDrawings === "function") loadDrawings(sym);
-    if (typeof loadAlerts === "function") loadAlerts(sym);
-  } else if (typeof loadDrawings === "function") {
-    loadDrawings(sym);
+    if (symEl && typeof symEl.onchange === "function") {
+      symEl.onchange({ target: symEl });
+      switched = true;
+    } else {
+      st.symbol = sym;
+      loadAlerts(sym);
+    }
   }
-  syncWorkspaceTimeframeUi(ws);
+  loadDrawings(sym);
   invalidateChartCaches();
   if (typeof scheduleDraw === "function") scheduleDraw();
+  return switched;
 }
 
 function bindFeatureControls() {
@@ -707,8 +714,8 @@ function bindFeatureControls() {
       pushNotification("Workspace not found");
       return;
     }
-    applyWorkspaceToUi(ws);
-    if (typeof loadHistory === "function") loadHistory(ws.range);
+    const switched = applyWorkspaceToUi(ws);
+    if (!switched && typeof loadHistory === "function") loadHistory(ws.range);
     pushNotification(`Loaded workspace “${ws.name}”`);
   });
   document.getElementById("ws-select")?.addEventListener("change", (ev) => {
