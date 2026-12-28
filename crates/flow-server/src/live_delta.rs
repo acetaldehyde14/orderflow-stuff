@@ -123,6 +123,10 @@ pub fn init_cursor(
 }
 
 impl LiveCursor {
+    pub fn same_generation(&self, meta: &EnvelopeMeta) -> bool {
+        self.generation == meta.generation
+    }
+
     pub fn seed_heavy(&mut self, snap: &Snapshot) {
         self.heavy = json!({"session":snap.session,"hvn":snap.hvn,"lvn":snap.lvn,"old_hvn":snap.old_hvn,"confluence":snap.confluence,
             "volume_profile":snap.volume_profile,"gex":snap.gex,"tpo":snap.tpo});
@@ -166,38 +170,84 @@ impl LiveCursor {
             || head.last_ts != self.last_ts
             || self.offsets != head.offsets
             || zones;
-        let mut body = json!(meta);
         let mut heavy_changed = false;
-        if head.analytics.is_some() {
-            let heavy = heavy_sections(&head);
-            for (k, v) in heavy.as_object().unwrap() {
-                if self.heavy.get(k) != Some(v) {
-                    body[k] = v.clone();
-                    heavy_changed = true;
-                }
-            }
-            self.heavy = heavy;
-            self.heavy_at = now;
+        let heavy = head.analytics.is_some().then(|| heavy_sections(&head));
+        if let Some(heavy) = &heavy {
+            heavy_changed = heavy
+                .as_object()
+                .into_iter()
+                .flat_map(|o| o.iter())
+                .any(|(k, v)| self.heavy.get(k) != Some(v));
         }
         if !changed && !heavy_changed {
             return None;
         }
+        let mut body = serde_json::Map::new();
+        body.insert("generation".into(), meta.generation.into());
+        body.insert("native_bar_secs".into(), meta.native_bar_secs.into());
+        body.insert("mode".into(), meta.mode.clone().into());
+        body.insert("source".into(), meta.source.clone().into());
+        body.insert("note".into(), meta.note.clone().into());
+        body.insert("range".into(), meta.range.clone().into());
+        body.insert("loading".into(), meta.loading.into());
+        body.insert("progress_stage".into(), meta.progress_stage.clone().into());
+        body.insert("chunks_completed".into(), meta.chunks_completed.into());
+        body.insert("chunks_total".into(), meta.chunks_total.into());
+        body.insert("cache_hit".into(), meta.cache_hit.into());
+        body.insert("cache_enabled".into(), meta.cache_enabled.into());
+        if let Some(error) = &meta.error {
+            body.insert("error".into(), error.clone().into());
+        }
+        body.insert("visible_bars".into(), meta.visible_bars.into());
+        body.insert("live_feed".into(), meta.live_feed.clone().into());
+        if let Some(err) = &meta.live_error {
+            body.insert("live_error".into(), err.clone().into());
+        }
+        if let Some(age) = meta.last_live_age_ms {
+            body.insert("last_live_age_ms".into(), age.into());
+        }
+        if let Some(heavy) = heavy {
+            for (k, v) in heavy.as_object().unwrap() {
+                body.insert(k.clone(), v.clone());
+            }
+            self.heavy = heavy;
+            self.heavy_at = now;
+        }
         self.seq += 1;
-        body.as_object_mut().unwrap().extend(json!({
-            "type":"delta","seq":self.seq,"symbol":head.root,"schema_version":head.schema_version,
-            "last_price":head.last_price,"last_ts":head.last_ts,"cvd":head.cvd,
-            "candle_count":head.candle_count,"candles":head.candles,"symbols":head.symbols,
-            "offsets":head.offsets,
-            "sweeps_len":head.sweeps_len,"absorptions_len":head.absorptions_len,
-            "big_trades_len":head.big_trades_len,"options_flow_len":head.options_flow_len
-        }).as_object_mut().unwrap().clone());
+        body.insert("type".into(), "delta".into());
+        body.insert("seq".into(), self.seq.into());
+        body.insert("symbol".into(), head.root.clone().into());
+        body.insert("schema_version".into(), head.schema_version.into());
+        body.insert("last_price".into(), json!(head.last_price));
+        body.insert("last_ts".into(), head.last_ts.into());
+        body.insert("cvd".into(), head.cvd.into());
+        body.insert("candle_count".into(), head.candle_count.into());
+        body.insert("candles".into(), json!(head.candles));
+        body.insert("symbols".into(), json!(head.symbols));
+        body.insert("offsets".into(), json!(head.offsets));
+        body.insert("sweeps_len".into(), head.sweeps_len.into());
+        body.insert("absorptions_len".into(), head.absorptions_len.into());
+        body.insert("big_trades_len".into(), head.big_trades_len.into());
+        body.insert("options_flow_len".into(), head.options_flow_len.into());
         let count = |i: usize| (head.offsets[i] - self.offsets[i]) as usize;
-        body["sweeps"] = json!(&head.sweeps[head.sweeps.len() - count(0)..]);
-        body["absorptions"] = json!(&head.absorptions[head.absorptions.len() - count(1)..]);
-        body["big_trades"] = json!(&head.big_trades[head.big_trades.len() - count(2)..]);
-        body["options_flow"] = json!(&head.options_flow[head.options_flow.len() - count(3)..]);
+        body.insert(
+            "sweeps".into(),
+            json!(&head.sweeps[head.sweeps.len().saturating_sub(count(0))..]),
+        );
+        body.insert(
+            "absorptions".into(),
+            json!(&head.absorptions[head.absorptions.len().saturating_sub(count(1))..]),
+        );
+        body.insert(
+            "big_trades".into(),
+            json!(&head.big_trades[head.big_trades.len().saturating_sub(count(2))..]),
+        );
+        body.insert(
+            "options_flow".into(),
+            json!(&head.options_flow[head.options_flow.len().saturating_sub(count(3))..]),
+        );
         if zones {
-            body["sweep_absorptions"] = json!(head.sweep_absorptions);
+            body.insert("sweep_absorptions".into(), json!(head.sweep_absorptions));
         }
         self.offsets = head.offsets;
         self.zone_revision = head.zone_revision;
@@ -205,7 +255,7 @@ impl LiveCursor {
         self.candle_start = start;
         self.candle_volume = volume;
         self.last_ts = head.last_ts;
-        Some(body.to_string())
+        Some(serde_json::Value::Object(body).to_string())
     }
 }
 

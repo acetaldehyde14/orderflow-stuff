@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +18,6 @@ use crate::tpo::{TpoEngine, TpoProfile};
 use crate::types::{
     tick_index, Instrument, InstrumentKind, MarketEvent, PricingModel, Quote, Side, Trade,
 };
-use crate::order_flow::{book_levels, OrderFlowPrint, OrderFlowView};
 use crate::volume_profile::{RollingVolumeProfile, VolumeProfile};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,7 +163,6 @@ struct FutureState {
     last_price: Option<i64>,
     last_side_px: Option<i64>,
     last_ts: u64,
-    recent_trades: VecDeque<OrderFlowPrint>,
 }
 
 impl FutureState {
@@ -192,7 +190,6 @@ impl FutureState {
             last_price: None,
             last_side_px: None,
             last_ts: 0,
-            recent_trades: VecDeque::new(),
             def,
         }
     }
@@ -368,16 +365,6 @@ impl AnalyticsEngine {
         if side != Side::None {
             fut.last_side_px = Some(trade.price);
         }
-        fut.recent_trades.push_back(OrderFlowPrint {
-            ts_event: trade.ts_event,
-            price: trade.price_f64(),
-            size: trade.size,
-            side,
-        });
-        const TRADE_TAPE_CAP: usize = 2_000;
-        while fut.recent_trades.len() > TRADE_TAPE_CAP {
-            fut.recent_trades.pop_front();
-        }
         fut.last_price = Some(trade.price);
         fut.last_ts = fut.last_ts.max(trade.ts_event);
         fut.session.on_trade(trade, fut.def.tick_size);
@@ -435,36 +422,6 @@ impl AnalyticsEngine {
             lvn,
             old_hvn,
             confluence,
-        })
-    }
-
-    pub fn order_flow(&self, root: &str, depth: usize, trades: usize) -> Option<OrderFlowView> {
-        let fut_id = self.front_month_id(root)?;
-        let fut = self.futures.get(&fut_id)?;
-        let depth = depth.clamp(1, 50);
-        let trades = trades.min(200);
-        let (bids, asks) = book_levels(&fut.book.bids, &fut.book.asks, depth);
-        let trade_tail: Vec<OrderFlowPrint> = if trades == 0 {
-            Vec::new()
-        } else {
-            fut.recent_trades
-                .iter()
-                .rev()
-                .take(trades)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect()
-        };
-        Some(OrderFlowView {
-            root: fut.def.root.clone(),
-            symbol: fut.def.symbol.clone(),
-            last_price: fut.last_price.map(price_to_f64),
-            last_ts: fut.last_ts,
-            bids,
-            asks,
-            trades: trade_tail,
         })
     }
 

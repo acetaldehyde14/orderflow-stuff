@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -34,6 +33,7 @@ use crate::ingest::{
 use crate::live_delta::{init_cursor, snapshot_message, EnvelopeMeta, LiveCursor};
 use crate::live_merge::Journal;
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
+use crate::orderflow;
 
 const RANGE_LRU_CAP: usize = 2;
 
@@ -47,8 +47,6 @@ pub struct ServeOptions {
     pub cache: CacheConfig,
 }
 
-type WsSnapshotKey = (u64, String, String, u32, usize);
-
 #[derive(Clone)]
 struct AppState {
     inner: Arc<RwLock<Runtime>>,
@@ -56,7 +54,6 @@ struct AppState {
     tx: broadcast::Sender<()>,
     control: Arc<Mutex<()>>,
     loads: Arc<LoadCoordinator>,
-    ws_snapshots: Arc<StdMutex<HashMap<WsSnapshotKey, Arc<str>>>>,
 }
 
 struct LoadedRange {
@@ -183,7 +180,6 @@ pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
         tx,
         control: Arc::new(Mutex::new(())),
         loads: Arc::new(LoadCoordinator::new()),
-        ws_snapshots: Arc::new(StdMutex::new(HashMap::new())),
     };
     spawn_live_loop(state.clone());
     spawn_bootstrap(state.clone(), opts.clone());
@@ -727,39 +723,22 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
         let mut rt = state.inner.write().await;
         if rt.mode != body.mode {
             rt.mode = body.mode;
-            let live_mode = rt.mode == "live" && rt.source != "dbn";
+            rt.journal = Journal::default();
+            rt.live_seq = 0;
             rt.generation += 1;
             let generation = rt.generation;
-            let journal = std::mem::take(&mut rt.journal);
+            let live = rt.mode == "live" && rt.source != "dbn";
             for view in rt.ranges.values_mut() {
                 view.generation = generation;
-                if live_mode {
-                    if view.live.is_none() {
-                        let end = view.end;
-                        let mut live = view.history.clone();
-                        if let Some(warn) = journal.try_replay(&mut live, end) {
-                            view.warning = Some(warn);
-                        }
-                        view.live = Some(live);
-                    }
-                } else {
-                    view.live = None;
-                }
+                view.live = live.then(|| view.history.clone());
             }
-            rt.journal = journal;
-            let clock = rt.current().map(|view| {
-                let ts = view.view().last_ts().max(view.end);
-                (view.note.clone(), ts)
-            });
-            if let Some((note, ts)) = clock {
+            if let Some(view) = rt.current() {
+                let (note, end) = (view.note.clone(), view.end);
                 rt.note = note;
-                if live_mode {
-                    rt.sim_clock = ts;
-                }
+                rt.sim_clock = end;
             }
             refresh_prices(&mut rt);
             rt.update_feed();
-            state.ws_snapshots.lock().unwrap().clear();
         }
         (rt.lookback, rt.bar_secs)
     };
@@ -792,6 +771,7 @@ async fn snapshot_response(
     limit: usize,
 ) -> axum::response::Response {
     let native = native_bar_secs(width);
+    let schema_version = flow_core::FOOTPRINT_SCHEMA_VERSION;
     let (meta, snapshot) = {
         let rt = state.inner.read().await;
         let snapshot = rt
@@ -809,13 +789,13 @@ async fn snapshot_response(
         )
             .into_response();
     }
-    Json(ResponseBody {
+    let body = ResponseBody {
         meta,
         bar_secs: width,
-        schema_version: flow_core::FOOTPRINT_SCHEMA_VERSION,
+        schema_version,
         snapshot,
-    })
-    .into_response()
+    };
+    Json(body).into_response()
 }
 
 async fn cache_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -837,23 +817,25 @@ async fn order_flow(
         .to_uppercase();
     let depth = q.depth.unwrap_or(10).clamp(1, 50);
     let trades = q.trades.unwrap_or(100).clamp(0, 200);
-    let rt = state.inner.read().await;
-    if rt.loading && rt.current().is_none() {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":"loading"})),
-        )
-            .into_response();
-    }
-    let Some(view) = rt.current() else {
-        return (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error":format!("unknown symbol {symbol}")})),
-        )
-            .into_response();
+    let body = {
+        let rt = state.inner.read().await;
+        if rt.loading && rt.current().is_none() {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"loading"})),
+            )
+                .into_response();
+        }
+        let Some(view) = rt.current() else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error":format!("unknown symbol {symbol}")})),
+            )
+                .into_response();
+        };
+        orderflow::order_flow_view(view.view(), &symbol, depth, trades)
     };
-    let engine = view.view();
-    match engine.order_flow(&symbol, depth, trades) {
+    match body {
         Some(body) => Json(body).into_response(),
         None => (
             axum::http::StatusCode::NOT_FOUND,
@@ -972,13 +954,6 @@ async fn load_range(
     let mut note = "Built-in ES/NQ sample tape.".to_string();
     let mut end = 0;
     let mut history = AnalyticsEngine::new(engine_config(native));
-    let prior_live = state
-        .inner
-        .read()
-        .await
-        .ranges
-        .peek(native)
-        .and_then(|v| v.live.clone());
     let mut coverage_range = range;
     if !dbn.is_empty() {
         source = "dbn";
@@ -1000,9 +975,6 @@ async fn load_range(
         let (a, b) = globex_history_window(OffsetDateTime::now_utc(), range);
         let (a, b) = crate::ingest::clamp_historical_window("GLBX.MDP3", a, b).await;
         state.loads.fetches.bump();
-        let shared = Arc::new(std::sync::Mutex::new(history));
-        let history_worker = shared.clone();
-        let history_check = shared.clone();
         // Both roots share one ordered window, including the same exclusive
         // watermark. An options failure is never cached as a complete schema.
         let result = stream_historical_bundle(
@@ -1011,14 +983,8 @@ async fn load_range(
             a,
             b,
             Some(&cache),
-            move |chunk, done, total| {
-                let history = history_worker.clone();
-                tokio::task::block_in_place(|| {
-                    history
-                        .lock()
-                        .expect("history mutex poisoned")
-                        .on_events(&chunk);
-                });
+            |chunk, done, total| {
+                tokio::task::block_in_place(|| history.on_events(&chunk));
                 let progress =
                     LoadProgress::loading(symbol, &range.label(), "databento", done, total);
                 if let Ok(mut rt) = state.inner.try_write() {
@@ -1034,20 +1000,12 @@ async fn load_range(
         )
         .await
         .and_then(|c| {
-            let guard = history_check
-                .lock()
-                .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
             anyhow::ensure!(
-                guard.last_price_for(symbol).is_some(),
+                history.last_price_for(symbol).is_some(),
                 "no usable {symbol} futures trades"
             );
-            drop(guard);
             Ok(c)
         });
-        history = Arc::try_unwrap(shared)
-            .map_err(|_| anyhow::anyhow!("concurrent history ingest"))?
-            .into_inner()
-            .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
         match result {
             Ok(mut c) => {
                 end = u64::try_from(c.end.unix_timestamp_nanos())?;
@@ -1095,7 +1053,6 @@ async fn load_range(
     let live_mode = state.inner.read().await.mode == "live" && source != "dbn";
     let mut live = live_mode.then(|| history.clone());
     let mut rt = state.inner.write().await;
-    let mut replay_warning = None;
     let source_changed = rt.source != source
         && !matches!(
             (rt.source.as_str(), source),
@@ -1108,22 +1065,7 @@ async fn load_range(
         rt.live_seq = 0;
     }
     if let Some(engine) = live.as_mut() {
-        if let Some(warn) = rt.journal.try_replay(engine, end) {
-            if refresh {
-                replay_warning = Some(warn);
-                live = prior_live.or_else(|| live_mode.then(|| history.clone()));
-            } else {
-                anyhow::bail!(warn);
-            }
-        }
-    }
-    rt.journal.compact_through(end);
-    if let Some(warn) = replay_warning {
-        warning = Some(if let Some(prev) = warning {
-            format!("{prev}. {warn}")
-        } else {
-            warn
-        });
+        rt.journal.replay(engine, end)?;
     }
     rt.generation += 1;
     let generation = rt.generation;
@@ -1155,30 +1097,7 @@ async fn load_range(
         refresh_live_note(&mut rt);
     }
     refresh_prices(&mut rt);
-    state.ws_snapshots.lock().unwrap().clear();
     Ok(())
-}
-
-fn cached_ws_snapshot(
-    state: &AppState,
-    key: WsSnapshotKey,
-    meta: &EnvelopeMeta,
-    snap: &Snapshot,
-    seq: u64,
-) -> Arc<str> {
-    if let Ok(cache) = state.ws_snapshots.lock() {
-        if let Some(payload) = cache.get(&key) {
-            return Arc::clone(payload);
-        }
-    }
-    let payload: Arc<str> = snapshot_message(meta, snap, seq).into();
-    if let Ok(mut cache) = state.ws_snapshots.lock() {
-        if cache.len() > 8 {
-            cache.clear();
-        }
-        cache.insert(key, Arc::clone(&payload));
-    }
-    payload
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -1216,71 +1135,71 @@ async fn client_ws(socket: WebSocket, state: AppState) {
                     _=>continue,
                 }
             }
-        }
-        let rt = state.inner.read().await;
-        let meta = envelope_meta(&rt, native, range);
-        let Some(view) = rt.ready(native, range) else {
-            drop(rt);
-            if full || cursor.is_some() || meta.error.is_some() {
-                let mut body = serde_json::json!(meta);
-                body["type"] = "snapshot".into();
-                body["symbol"] = symbol.clone().into();
-                body["data"] = serde_json::Value::Null;
-                if sink
-                    .send(Message::Text(body.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+            let skip_historical_idle = {
+                let rt = state.inner.read().await;
+                let meta = envelope_meta(&rt, native, range);
+                rt.mode == "historical"
+                    && !meta.loading
+                    && cursor.as_ref().is_some_and(|c| c.same_generation(&meta))
+            };
+            if skip_historical_idle {
+                continue;
             }
-            cursor = None;
-            full = false;
-            continue;
-        };
-        let now = Instant::now();
-        let engine = view.view();
-        if !full {
-            if let Some(prev) = cursor.as_mut() {
-                if let Some(head) = prev.head(engine, &symbol, now) {
-                    if !prev.needs_snapshot(&head, &meta) {
-                        drop(rt);
-                        if let Some(payload) = prev.delta(head, &meta, now) {
-                            seq = prev.seq;
-                            if sink.send(Message::Text(payload.into())).await.is_err() {
-                                break;
+        }
+        let built = {
+            let rt = state.inner.read().await;
+            let meta = envelope_meta(&rt, native, range);
+            let Some(view) = rt.ready(native, range) else {
+                drop(rt);
+                if full || cursor.is_some() || meta.error.is_some() {
+                    let mut body = serde_json::json!(&meta);
+                    body["type"] = "snapshot".into();
+                    body["symbol"] = symbol.clone().into();
+                    body["data"] = serde_json::Value::Null;
+                    let text = body.to_string();
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                cursor = None;
+                full = false;
+                continue;
+            };
+            let now = Instant::now();
+            let engine = view.view();
+            if !full {
+                if let Some(prev) = cursor.as_mut() {
+                    if let Some(head) = prev.head(engine, &symbol, now) {
+                        if !prev.needs_snapshot(&head, &meta) {
+                            let payload = prev.delta(head, &meta, now);
+                            let seq_out = prev.seq;
+                            drop(rt);
+                            if let Some(payload) = payload {
+                                seq = seq_out;
+                                if sink.send(Message::Text(payload.into())).await.is_err() {
+                                    break;
+                                }
                             }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
-        }
-        full = false;
-        let Some(snap) = snapshot_for(
-            engine,
-            &symbol,
-            range,
-            native,
-            candle_limit_for(range, native),
-        ) else {
-            break;
+            full = false;
+            let limit = candle_limit_for(range, native);
+            let Some(snap) = snapshot_for(engine, &symbol, range, native, limit) else {
+                break;
+            };
+            seq += 1;
+            let mut next = init_cursor(engine, &symbol, seq, now, &meta);
+            if let Some(c) = next.as_mut() {
+                c.seed_heavy(&snap);
+            }
+            (meta, snap, next)
         };
-        seq += 1;
-        cursor = init_cursor(engine, &symbol, seq, now, &meta);
-        drop(rt);
-        if let Some(c) = cursor.as_mut() {
-            c.seed_heavy(&snap);
-        }
-        let cache_key = (
-            meta.generation,
-            symbol.clone(),
-            range.label().to_string(),
-            native,
-            candle_limit_for(range, native),
-        );
-        let payload = cached_ws_snapshot(&state, cache_key, &meta, &snap, seq);
-        if sink.send(Message::Text(payload.as_ref().into())).await.is_err() {
+        let payload = snapshot_message(&built.0, &built.1, seq);
+        cursor = built.2;
+        if sink.send(Message::Text(payload.into())).await.is_err() {
             break;
         }
     }

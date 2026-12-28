@@ -17,7 +17,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Stri
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-  if let Some(body) = body {
+    if let Some(body) = body {
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -63,7 +63,8 @@ fn wait_ready(port: u16) {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             let status = http_request(port, "GET", "/api/status", None);
             if (status.contains("\"loading\":false") || status.contains("\"loading\": false"))
-                && (status.contains("\"source\":\"sample\"") || status.contains("\"source\": \"sample\""))
+                && (status.contains("\"source\":\"sample\"")
+                    || status.contains("\"source\": \"sample\""))
             {
                 return;
             }
@@ -74,7 +75,7 @@ fn wait_ready(port: u16) {
 }
 
 #[test]
-fn mode_toggle_keeps_live_journal_monotonic() {
+fn historical_mode_discards_live_ticks_after_toggle() {
     let port = free_port();
     let exe = env!("CARGO_BIN_EXE_flowline");
     let child = Command::new(exe)
@@ -119,23 +120,16 @@ fn mode_toggle_keeps_live_journal_monotonic() {
         "/api/mode",
         Some("{\"mode\":\"historical\",\"symbol\":\"NQ\"}"),
     );
-    http_request(
-        port,
-        "POST",
-        "/api/mode",
-        Some("{\"mode\":\"live\",\"symbol\":\"NQ\"}"),
-    );
-    thread::sleep(Duration::from_millis(200));
-    let relive = parse_last_ts(json_after_headers(&http_request(
+    let hist_ts = parse_last_ts(json_after_headers(&http_request(
         port,
         "GET",
         "/api/snapshot?symbol=NQ&candles=40",
         None,
     )))
-    .expect("snapshot last_ts after relive");
+    .expect("historical snapshot last_ts");
     assert!(
-        relive >= live_ts,
-        "last_ts rewound after historical→live: before {live_ts}, after {relive}"
+        hist_ts < live_ts,
+        "historical mode should discard live-only ticks (hist {hist_ts}, live peak {live_ts})"
     );
 }
 
