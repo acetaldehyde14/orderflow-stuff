@@ -556,9 +556,9 @@ function filterSnapshotRange(snap, range = state.range) {
   return next;
 }
 
-function bumpDataRevision() {
+function bumpDataRevision(changedFrom = null) {
   state.dataRevision += 1;
-  if (typeof invalidateChartCaches === "function") invalidateChartCaches();
+  if (typeof invalidateChartCaches === "function") invalidateChartCaches(changedFrom);
   eventIndexCache = null;
 }
 
@@ -602,7 +602,7 @@ function updateCacheUi(body) {
 function releaseSnapshotMemory() {
   aggregateCache = null;
   eventIndexCache = null;
-  if (typeof invalidateChartCaches === "function") invalidateChartCaches();
+  if (typeof releaseChartCaches === "function") releaseChartCaches();
   state.streamReady = false;
   state.generation = 0;
   state.snapshot = null;
@@ -710,16 +710,20 @@ function scheduleDraw() {
   });
 }
 
-function scheduleCrosshairDraw() {
-  if (crosshairQueued) return;
-  crosshairQueued = true;
-  raf(() => {
-    crosshairQueued = false;
+function renderCrosshairOverlay() {
   if (!state.snapshot || !state.chartGeom) return;
   const overlay = $("chart-overlay");
   if (!overlay) return;
   const { ctx, w, h } = prepareCanvas(overlay, chartHeight());
   drawCrosshairOverlay(ctx, state.snapshot, { ...state.chartGeom, w, h });
+}
+
+function scheduleCrosshairDraw() {
+  if (crosshairQueued) return;
+  crosshairQueued = true;
+  raf(() => {
+    crosshairQueued = false;
+    renderCrosshairOverlay();
   });
 }
 
@@ -755,7 +759,7 @@ function applySnapshot(snap, note, opts = {}) {
   }
   state.nativeBarSecs = state.staticMode ? BASE_BAR_SECS : nativeBarSecs();
   state.baseSnapshot = snap;
-  bumpDataRevision();
+  bumpDataRevision(opts.changedFrom ?? null);
   const view = viewSnapshot(opts.ranged);
   const prev = state.snapshot?.candles || [];
   state.snapshot = view;
@@ -785,9 +789,9 @@ function applySnapshot(snap, note, opts = {}) {
   }
   $("vp-panel").classList.toggle("hidden-panel", !layerOn("show-vp"));
   $("tpo-panel").classList.toggle("hidden-panel", !layerOn("show-tpo"));
-  if (state.mode === "live") {
-    if (!state.alertsPrimed && !opts.forcePanels) state.alertsPrimed = true;
-    else if (state.alertsPrimed && typeof evaluateAlerts === "function") evaluateAlerts(snap, state.symbol);
+  if (state.mode === "live" && !opts.forcePanels && typeof evaluateAlerts === "function") {
+    state.alertsPrimed = true;
+    evaluateAlerts(snap, state.symbol);
   }
   scheduleDraw();
   const liveTick = state.mode === "live" && !opts.forcePanels;
@@ -807,15 +811,18 @@ function applySnapshot(snap, note, opts = {}) {
 // A frame contains exactly the appended positions. Never key a print by
 // its rounded JavaScript nanosecond timestamp.
 function mergeEvents(existing, incoming, retained) {
-  const out = existing?.length ? existing.slice() : [];
+  const hasCap = Number.isFinite(retained) && retained >= 0;
+  if (!incoming?.length && (!hasCap || (existing?.length || 0) <= retained)) {
+    return existing || [];
+  }
+  const out = existing || [];
   for (const item of incoming || []) out.push(item);
-  const cap = Number.isFinite(retained) && retained >= 0 ? retained : out.length;
-  if (out.length > cap) out.splice(0, out.length - cap);
+  if (hasCap && out.length > retained) out.splice(0, out.length - retained);
   return out;
 }
 
 function mergeTailCandles(existing, tail) {
-  const out = existing?.length ? existing.slice() : [];
+  const out = existing || [];
   for (const candle of tail || []) {
     let found = -1;
     for (let i = out.length - 1; i >= 0 && i >= out.length - 8; i--) {
@@ -856,11 +863,15 @@ function applyDelta(msg) {
                      "session", "hvn", "lvn", "old_hvn", "confluence"]) {
     if (Object.hasOwn(msg, key)) snap[key] = msg[key];
   }
+  let changedFrom = Infinity;
+  for (const candle of msg.candles || []) changedFrom = Math.min(changedFrom, candle.start_ns);
+  const width = (state.barSecs || state.nativeBarSecs || BASE_BAR_SECS) * 1e9;
+  if (Number.isFinite(changedFrom)) changedFrom = Math.floor(changedFrom / width) * width;
   // Drop expired data from the retained live snapshot as well as the view.
   Object.assign(snap, filterSnapshotRange(snap));
   updateCacheUi(msg);
   applyLiveMeta(msg);
-  applySnapshot(snap, msg.note, { ranged: { ...snap } });
+  applySnapshot(snap, msg.note, { ranged: { ...snap }, changedFrom });
 }
 
 function bannerText() {
@@ -1210,13 +1221,11 @@ function displayCandlesForChart(candles) {
 
 function indicatorBundle(candles) {
   const flags = [
-    state.dataRevision,
     state.barSecs,
     state.range,
     document.getElementById("ind-sma")?.checked ? 1 : 0,
     document.getElementById("ind-ema")?.checked ? 1 : 0,
     document.getElementById("ind-vwap")?.checked ? 1 : 0,
-    typeof candleSeriesFingerprint === "function" ? candleSeriesFingerprint(candles) : candles.length,
   ].join(":");
   if (typeof indicatorBundleCached === "function") return indicatorBundleCached(candles, flags);
   return {
@@ -1391,7 +1400,7 @@ function drawChart(snap) {
   if (volPane && volOn) {
     drawVolumePane(volPane, rawCandles, state.chartGeom);
   }
-  scheduleCrosshairDraw();
+  renderCrosshairOverlay();
 }
 
 function drawCrosshairOverlay(ctx, snap, geom) {
@@ -2615,9 +2624,12 @@ function startStaticLive() {
   staticLiveTimer = setInterval(() => {
     if (!state.staticMode || state.mode !== "live") return;
     if (state.historyLoadInFlight || state.liveSnap?.root !== state.symbol) return;
+    const previousStart = state.liveSnap.candles.at(-1)?.start_ns ?? 0;
     const snap = advanceSample(state.liveSnap, ++state.liveStep);
     Object.assign(snap, filterSnapshotRange(snap));
-    applySnapshot(snap, staticNote(), { ranged: { ...snap } });
+    const width = (state.barSecs || BASE_BAR_SECS) * 1e9;
+    const changedFrom = Math.floor(previousStart / width) * width;
+    applySnapshot(snap, staticNote(), { ranged: { ...snap }, changedFrom });
   }, 400);
 }
 

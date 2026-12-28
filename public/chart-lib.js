@@ -6,23 +6,20 @@ const NY_SESSION_FMT = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
   month: "2-digit",
   day: "2-digit",
+  hour: "2-digit",
+  hourCycle: "h23",
 });
 
-const nySessionKeyCache = new Map();
-
+// CME futures sessions begin at 18:00 New York time.
 function nySessionKey(startNs) {
-  const coarse = Math.floor(startNs / 3_600_000_000_000);
-  let key = nySessionKeyCache.get(coarse);
-  if (key) return key;
   const parts = NY_SESSION_FMT.formatToParts(new Date(startNs / 1e6));
   const get = (t) => parts.find((p) => p.type === t)?.value || "";
-  key = `${get("year")}-${get("month")}-${get("day")}`;
-  nySessionKeyCache.set(coarse, key);
-  if (nySessionKeyCache.size > 48) {
-    const first = nySessionKeyCache.keys().next().value;
-    nySessionKeyCache.delete(first);
+  const date = new Date(Date.UTC(Number(get("year")), Number(get("month")) - 1, Number(get("day"))));
+  if (Number(get("hour")) >= 18) date.setUTCDate(date.getUTCDate() + 1);
+  while (date.getUTCDay() === 0 || date.getUTCDay() === 6) {
+    date.setUTCDate(date.getUTCDate() + 1);
   }
-  return key;
+  return date.toISOString().slice(0, 10);
 }
 
 function isTypingTarget(el) {
@@ -72,10 +69,14 @@ function mergeCandleDeltaExtrema(last, candle) {
   return last;
 }
 
-function heikinAshiCandles(candles) {
-  const out = [];
-  let prevHa = null;
-  for (const c of candles || []) {
+function heikinAshiCandles(candles, ctx = null) {
+  const src = candles || [];
+  const out = ctx?.resume ? ctx.previous : [];
+  const start = ctx?.resume ? ctx.index : 0;
+  out.length = start;
+  let prevHa = start > 0 ? out[start - 1] : null;
+  for (let i = start; i < src.length; i++) {
+    const c = src[i];
     const haClose = (c.open + c.high + c.low + c.close) / 4;
     const haOpen = prevHa ? (prevHa.open + prevHa.close) / 2 : (c.open + c.close) / 2;
     const haHigh = Math.max(c.high, haOpen, haClose);
@@ -87,18 +88,19 @@ function heikinAshiCandles(candles) {
   return out;
 }
 
-function transformDisplayCandles(candles, chartType) {
+function transformDisplayCandles(candles, chartType, ctx = null) {
   const src = candles || [];
-  if (chartType === "heikin") return heikinAshiCandles(src);
+  if (chartType === "heikin") return heikinAshiCandles(src, ctx);
   return src;
 }
 
-function computeSma(candles, period) {
+function computeSma(candles, period, ctx = null) {
   const p = Math.max(1, period | 0);
   const n = (candles || []).length;
-  const out = new Array(n).fill(null);
-  let sum = 0;
-  for (let i = 0; i < n; i++) {
+  const out = ctx?.resume ? ctx.previous.sma20 : new Array(n).fill(null);
+  let sum = ctx?.resume ? ctx.saved.sma20 : 0;
+  for (let i = ctx?.resume ? ctx.index : 0; i < n; i++) {
+    if (ctx && i === ctx.saveAt) ctx.savedNext.sma20 = sum;
     sum += candles[i].close;
     if (i >= p) sum -= candles[i - p].close;
     if (i >= p - 1) out[i] = sum / p;
@@ -106,13 +108,14 @@ function computeSma(candles, period) {
   return out;
 }
 
-function computeEma(candles, period) {
+function computeEma(candles, period, ctx = null) {
   const p = Math.max(1, period | 0);
   const n = (candles || []).length;
-  const out = new Array(n).fill(null);
+  const out = ctx?.resume ? ctx.previous.ema50 : new Array(n).fill(null);
   const k = 2 / (p + 1);
-  let ema = null;
-  for (let i = 0; i < n; i++) {
+  let ema = ctx?.resume ? ctx.saved.ema50 : null;
+  for (let i = ctx?.resume ? ctx.index : 0; i < n; i++) {
+    if (ctx && i === ctx.saveAt) ctx.savedNext.ema50 = ema;
     if (i < p - 1) continue;
     const close = candles[i].close;
     if (ema == null) {
@@ -127,35 +130,49 @@ function computeEma(candles, period) {
   return out;
 }
 
-function computeSessionVwap(candles) {
+function computeSessionVwap(candles, ctx = null) {
   const n = (candles || []).length;
-  const vwap = new Array(n).fill(null);
-  const upper1 = new Array(n).fill(null);
-  const lower1 = new Array(n).fill(null);
-  const upper2 = new Array(n).fill(null);
-  const lower2 = new Array(n).fill(null);
+  const prev = ctx?.resume ? ctx.previous.vwap : null;
+  const result = prev || {
+    vwap: new Array(n).fill(null),
+    upper1: new Array(n).fill(null),
+    lower1: new Array(n).fill(null),
+    upper2: new Array(n).fill(null),
+    lower2: new Array(n).fill(null),
+  };
+  const { vwap, upper1, lower1, upper2, lower2 } = result;
   let session = null;
-  let sumPv = 0;
+  let hour = null;
+  let mean = 0;
   let sumV = 0;
-  let sumTp2V = 0;
-  for (let i = 0; i < n; i++) {
+  let m2 = 0;
+  if (prev) ({ session, hour, mean, sumV, m2 } = ctx.saved.vwap);
+  for (let i = ctx?.resume ? ctx.index : 0; i < n; i++) {
+    if (ctx && i === ctx.saveAt) ctx.savedNext.vwap = { session, hour, mean, sumV, m2 };
     const c = candles[i];
-    const key = nySessionKey(c.start_ns);
-    if (key !== session) {
-      session = key;
-      sumPv = 0;
-      sumV = 0;
-      sumTp2V = 0;
+    vwap[i] = upper1[i] = lower1[i] = upper2[i] = lower2[i] = null;
+    // New York session boundaries fall on whole UTC hours.
+    const h = Math.floor(c.start_ns / 3_600_000_000_000);
+    if (h !== hour) {
+      hour = h;
+      const key = nySessionKey(c.start_ns);
+      if (key !== session) {
+        session = key;
+        mean = 0;
+        sumV = 0;
+        m2 = 0;
+      }
     }
     const tp = (c.high + c.low + c.close) / 3;
     const vol = Math.max(0, c.volume || 0);
-    sumPv += tp * vol;
-    sumTp2V += tp * tp * vol;
-    sumV += vol;
+    if (vol > 0) {
+      const delta = tp - mean;
+      sumV += vol;
+      mean += delta * vol / sumV;
+      m2 += vol * delta * (tp - mean);
+    }
     if (sumV > 0) {
-      const mean = sumPv / sumV;
-      const variance = Math.max(0, sumTp2V / sumV - mean * mean);
-      const stdev = Math.sqrt(variance);
+      const stdev = Math.sqrt(Math.max(0, m2 / sumV));
       vwap[i] = mean;
       upper1[i] = mean + stdev;
       lower1[i] = mean - stdev;
@@ -163,7 +180,7 @@ function computeSessionVwap(candles) {
       lower2[i] = mean - 2 * stdev;
     }
   }
-  return { vwap, upper1, lower1, upper2, lower2 };
+  return result;
 }
 
 function candleIndexForTs(candles, ts, barNs) {

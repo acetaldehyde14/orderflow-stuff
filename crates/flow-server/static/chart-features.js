@@ -52,8 +52,10 @@ function loadAlerts(symbol) {
     const raw = JSON.parse(localStorage.getItem(alertsStorageKey()) || "[]");
     const all = Array.isArray(raw) ? raw.map(validateAlert).filter(Boolean) : [];
     chartFeat.alerts = all.filter((a) => a.symbol === sym);
+    chartFeat.otherAlerts = all.filter((a) => a.symbol !== sym);
   } catch {
     chartFeat.alerts = [];
+    chartFeat.otherAlerts = [];
   }
   renderAlertsList();
 }
@@ -133,9 +135,55 @@ function applyLayerState(layers) {
   });
 }
 
-function invalidateChartCaches() {
+function invalidateChartCaches(changedFrom = null) {
+  for (const cache of [chartFeat.indicatorCache, chartFeat.displayCandleCache]) {
+    if (!cache) continue;
+    cache.dirty = true;
+    if (changedFrom == null) cache.full = true;
+    else cache.changedFrom = Math.min(cache.changedFrom ?? Infinity, changedFrom);
+  }
+}
+
+function releaseChartCaches() {
   chartFeat.indicatorCache = null;
   chartFeat.displayCandleCache = null;
+}
+
+function seriesCacheContext(cache, candles, key, previousField = null) {
+  const st = appState();
+  const n = candles?.length || 0;
+  const resume = !!(
+    cache && st && !cache.full && cache.key === key &&
+    cache.base === st.baseSnapshot &&
+    cache.length > 0 && n >= cache.length &&
+    cache.first === candles[0]?.start_ns &&
+    cache.index < cache.length &&
+    candles[cache.index]?.start_ns === cache.checkpointTs &&
+    (cache.changedFrom == null || cache.changedFrom >= cache.checkpointTs)
+  );
+  return {
+    resume,
+    index: resume ? cache.index : 0,
+    previous: resume ? (previousField ? cache[previousField] : cache.data) : null,
+    saved: resume ? cache.saved : {},
+    savedNext: {},
+    saveAt: Math.max(0, n - 8),
+  };
+}
+
+function seriesCacheEntry(ctx, candles, key) {
+  return {
+    key,
+    dirty: false,
+    full: false,
+    changedFrom: Infinity,
+    base: appState()?.baseSnapshot || null,
+    length: candles?.length || 0,
+    first: candles?.[0]?.start_ns,
+    index: ctx.saveAt,
+    checkpointTs: candles?.[ctx.saveAt]?.start_ns,
+    saved: ctx.savedNext,
+  };
 }
 
 function loadWorkspacesMap() {
@@ -188,25 +236,27 @@ function geomTsPrice(geom, mx, my) {
 }
 
 function displayCandlesCached(rawCandles, chartType) {
+  if (chartType !== "heikin") return rawCandles || [];
   const st = appState();
-  const fp = typeof candleSeriesFingerprint === "function"
-    ? candleSeriesFingerprint(rawCandles)
-    : `${rawCandles?.length}:${rawCandles?.at(-1)?.start_ns}`;
-  const key = `${st?.dataRevision ?? 0}|${chartType}|${st?.barSecs ?? 0}|${st?.range ?? ""}|${fp}`;
-  if (chartFeat.displayCandleCache?.key === key) return chartFeat.displayCandleCache.candles;
-  const candles = transformDisplayCandles(rawCandles, chartType);
-  chartFeat.displayCandleCache = { key, candles };
+  const key = `${chartType}|${st?.barSecs ?? 0}|${st?.range ?? ""}`;
+  const prev = chartFeat.displayCandleCache;
+  if (prev && !prev.dirty && prev.key === key) return prev.candles;
+  const ctx = seriesCacheContext(prev, rawCandles, key, "candles");
+  const candles = transformDisplayCandles(rawCandles, chartType, ctx);
+  chartFeat.displayCandleCache = { ...seriesCacheEntry(ctx, rawCandles, key), candles };
   return candles;
 }
 
 function indicatorBundleCached(candles, flags) {
-  if (chartFeat.indicatorCache?.key === flags) return chartFeat.indicatorCache.data;
+  const prev = chartFeat.indicatorCache;
+  if (prev && !prev.dirty && prev.key === flags) return prev.data;
+  const ctx = seriesCacheContext(prev, candles, flags);
   const data = {
-    sma20: document.getElementById("ind-sma")?.checked ? computeSma(candles, 20) : null,
-    ema50: document.getElementById("ind-ema")?.checked ? computeEma(candles, 50) : null,
-    vwap: document.getElementById("ind-vwap")?.checked ? computeSessionVwap(candles) : null,
+    sma20: document.getElementById("ind-sma")?.checked ? computeSma(candles, 20, ctx) : null,
+    ema50: document.getElementById("ind-ema")?.checked ? computeEma(candles, 50, ctx) : null,
+    vwap: document.getElementById("ind-vwap")?.checked ? computeSessionVwap(candles, ctx) : null,
   };
-  chartFeat.indicatorCache = { key: flags, data };
+  chartFeat.indicatorCache = { ...seriesCacheEntry(ctx, candles, flags), data };
   return data;
 }
 
@@ -401,31 +451,66 @@ function evaluateAlerts(snap, activeSymbol) {
   let dirty = false;
   const price = snap.last_price;
   const sweeps = snap.sweeps || [];
-  const lastSweep = sweeps[sweeps.length - 1];
   const big = snap.big_trades || [];
-  const lastBig = big[big.length - 1];
+  const findNew = (events, since, matches) => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i];
+      if (e.ts_event <= since) break;
+      if (matches(e)) return e;
+    }
+    return null;
+  };
   for (const a of chartFeat.alerts) {
     if (a.fired || a.symbol !== activeSymbol) continue;
+    let message = null;
     if (a.type === "price_above" && price != null && a.level != null && price >= a.level) {
-      a.fired = true;
-      dirty = true;
-      pushNotification(`${activeSymbol} crossed above ${a.level}`);
+      message = `${activeSymbol} crossed above ${a.level}`;
     } else if (a.type === "price_below" && price != null && a.level != null && price <= a.level) {
+      message = `${activeSymbol} crossed below ${a.level}`;
+    } else if (a.type === "sweep") {
+      const sweep = findNew(sweeps, a.since, () => true);
+      if (sweep) message = `${activeSymbol} new sweep ${sweep.direction}`;
+    } else if (a.type === "big") {
+      let trade = null;
+      for (let i = big.length - 1; i >= 0; i--) {
+        const t = big[i];
+        if (t === a.checkedEvent || t.ts_event <= a.since) break;
+        if (t.size >= (a.minSize || 40)) {
+          trade = t;
+          break;
+        }
+      }
+      a.checkedEvent = big[big.length - 1];
+      if (trade) message = `${activeSymbol} big trade ${trade.size} @ ${trade.price}`;
+    }
+    if (message) {
       a.fired = true;
       dirty = true;
-      pushNotification(`${activeSymbol} crossed below ${a.level}`);
-    } else if (a.type === "sweep" && lastSweep && lastSweep.ts_event > a.since) {
+      pushNotification(message);
+    }
+  }
+  for (const a of chartFeat.otherAlerts || []) {
+    if (a.fired || (a.type !== "price_above" && a.type !== "price_below")) continue;
+    const other = (snap.symbols || []).find((s) => s.root === a.symbol);
+    const p = other?.last_price;
+    if (p == null || a.level == null) continue;
+    const above = a.type === "price_above" && p >= a.level;
+    const below = a.type === "price_below" && p <= a.level;
+    if (above || below) {
       a.fired = true;
       dirty = true;
-      pushNotification(`${activeSymbol} new sweep ${lastSweep.direction}`);
-    } else if (a.type === "big" && lastBig && lastBig.ts_event > a.since && lastBig.size >= (a.minSize || 40)) {
-      a.fired = true;
-      dirty = true;
-      pushNotification(`${activeSymbol} big trade ${lastBig.size} @ ${lastBig.price}`);
+      pushNotification(`${a.symbol} crossed ${above ? "above" : "below"} ${a.level}`);
     }
   }
   if (dirty) {
-    saveAlertsForSymbol(activeSymbol, chartFeat.alerts);
+    const firedIds = new Set(
+      chartFeat.alerts.concat(chartFeat.otherAlerts || []).filter((a) => a.fired).map((a) => `${a.symbol}:${a.id}`),
+    );
+    const stored = loadAllAlertsFromStorage();
+    stored.forEach((a) => {
+      if (firedIds.has(`${a.symbol}:${a.id}`)) a.fired = true;
+    });
+    persistAlerts(stored);
     renderAlertsList();
   }
   return dirty;
