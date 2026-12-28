@@ -164,6 +164,13 @@ struct CacheBody {
     clear: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct OrderFlowQuery {
+    symbol: Option<String>,
+    depth: Option<usize>,
+    trades: Option<usize>,
+}
+
 pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
     let runtime = empty_runtime(&opts);
     let (tx, _) = broadcast::channel(64);
@@ -185,6 +192,7 @@ pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
         .route("/api/history", get(history))
         .route("/api/mode", post(set_mode))
         .route("/api/cache", get(cache_status).post(cache_control))
+        .route("/api/orderflow", get(order_flow))
         .route("/api/ws", get(ws_handler))
         .route_service("/", ServeFile::new(index))
         .fallback_service(ServeDir::new(static_dir))
@@ -797,6 +805,44 @@ async fn cache_status(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+async fn order_flow(
+    State(state): State<AppState>,
+    Query(q): Query<OrderFlowQuery>,
+) -> impl IntoResponse {
+    let symbol = q
+        .symbol
+        .unwrap_or_else(|| DEFAULT_SYMBOL.into())
+        .to_uppercase();
+    let depth = q.depth.unwrap_or(10).clamp(1, 50);
+    let trades = q.trades.unwrap_or(100).clamp(0, 200);
+    let body = {
+        let rt = state.inner.read().await;
+        if rt.loading && rt.current().is_none() {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"loading"})),
+            )
+                .into_response();
+        }
+        let Some(view) = rt.current() else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error":format!("unknown symbol {symbol}")})),
+            )
+                .into_response();
+        };
+        view.view().order_flow(&symbol, depth, trades)
+    };
+    match body {
+        Some(body) => Json(body).into_response(),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":format!("unknown symbol {symbol}")})),
+        )
+            .into_response(),
+    }
+}
+
 async fn cache_control(
     State(state): State<AppState>,
     Json(body): Json<CacheBody>,
@@ -990,6 +1036,7 @@ async fn load_range(
                     "Databento history failed ({e}). Using sample data."
                 ));
                 history = AnalyticsEngine::new(engine_config(native));
+                source = "sample";
             }
         }
     }

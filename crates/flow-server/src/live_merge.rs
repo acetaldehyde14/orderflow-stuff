@@ -2,11 +2,12 @@
 //! numbers identify venue messages and can repeat across and within events.
 use flow_core::{engine::AnalyticsEngine, types::MarketEvent};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Journal {
-    definitions: HashMap<u32, MarketEvent>,
-    events: VecDeque<MarketEvent>,
+    definitions: HashMap<u32, Arc<MarketEvent>>,
+    events: VecDeque<Arc<MarketEvent>>,
     evicted_through: Option<u64>,
 }
 
@@ -14,10 +15,11 @@ impl Journal {
     pub fn record(&mut self, events: &[MarketEvent]) {
         for event in events {
             if let MarketEvent::Definition(d) = event {
-                self.definitions.insert(d.instrument_id, event.clone());
+                self.definitions
+                    .insert(d.instrument_id, Arc::new(event.clone()));
                 continue;
             }
-            self.events.push_back(event.clone());
+            self.events.push_back(Arc::new(event.clone()));
             if self.events.len() > 250_000 {
                 let ts = self.events.pop_front().unwrap().ts_event();
                 self.evicted_through = Some(self.evicted_through.unwrap_or(0).max(ts));
