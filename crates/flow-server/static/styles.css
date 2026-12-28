@@ -204,10 +204,11 @@ canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
 .more-body .alert-row button { background: transparent; padding: 0 6px; }
 .more-body #ws-name { width: 120px; }
 .more-body #alert-level { width: 100px; }
+.more-menu:not([open]) > .more-body { display: none; }
 @media (max-width: 640px) {
-  .more-menu[open] { flex-basis: 100%; width: 100%; max-width: 100%; }
   .more-body, .workspace-body {
-    position: static; min-width: 0; width: 100%;
+    position: fixed; left: 8px; right: 8px; bottom: 8px; z-index: 20;
+    min-width: 0; width: auto;
     max-height: 70vh; overflow-y: auto; box-sizing: border-box;
   }
 }
@@ -245,6 +246,7 @@ canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
 .of-ladder h4, .of-tape h4 { margin: 4px 6px; font-size: 11px; color: var(--muted); font-weight: 600; }
 .workspace-body { min-width: 320px; }
 .alert-list { width: 100%; max-height: 120px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
+.alert-list:empty { display: none; }
 .alert-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 11px; padding: 2px 0; }
 .alert-row button { background: transparent; border: 1px solid var(--line); color: var(--muted); border-radius: 4px; cursor: pointer; }
 

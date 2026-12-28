@@ -664,7 +664,7 @@ function renderOrderflow(host, data) {
     .map((t) => [`of-row ${t.side || "none"}`, `${fmtNyTapeTs(Number(t.ts))} ${Number(t.price).toFixed(2)} · ${t.size}`]));
   if (initial) {
     const ladder = grid.querySelector(".of-ladder");
-    ladder.scrollTop = Math.max(0, mid.offsetTop - ladder.offsetTop - ladder.clientHeight / 2 + mid.clientHeight / 2);
+    ladder.scrollTop = Math.max(0, mid.offsetTop - ladder.clientHeight / 2 + mid.clientHeight / 2);
   }
 }
 
