@@ -19,10 +19,7 @@ fn historical_sample_replay_matches_live_incremental_updates() {
 
     assert_eq!(hist.candles.len(), after.candles.len());
     assert_eq!(hist.cvd, after.cvd);
-    assert_eq!(
-        hist.volume_profile.total_volume,
-        after.volume_profile.total_volume
-    );
+    assert_eq!(hist.volume_profile.total_volume, after.volume_profile.total_volume);
     assert!((hist.volume_profile.poc - after.volume_profile.poc).abs() < 1e-9);
     assert_eq!(hist.sweeps.len(), after.sweeps.len());
     assert_eq!(hist.sweep_absorptions.len(), after.sweep_absorptions.len());

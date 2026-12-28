@@ -355,21 +355,14 @@ fn emit_options_day(
     let open = rth_open(day);
     // Definitions cover a fixed ladder so later sessions still join after spot drifts.
     for (i, strike) in strikes.iter().enumerate() {
-        for (j, kind) in [InstrumentKind::Call, InstrumentKind::Put]
-            .iter()
-            .enumerate()
-        {
+        for (j, kind) in [InstrumentKind::Call, InstrumentKind::Put].iter().enumerate() {
             let id = option_id(*strike, *kind, chain.id_base);
             out.push(MarketEvent::Definition(Instrument {
                 instrument_id: id,
                 symbol: format!(
                     "{} {}{:.0}",
                     chain.future_symbol,
-                    if *kind == InstrumentKind::Call {
-                        "C"
-                    } else {
-                        "P"
-                    },
+                    if *kind == InstrumentKind::Call { "C" } else { "P" },
                     strike
                 ),
                 root: chain.root.into(),
@@ -381,13 +374,7 @@ fn emit_options_day(
                 underlying: Some(chain.future_symbol.into()),
                 underlying_id: Some(chain.future_id),
             }));
-            let oi = 800
-                + ((i * 137 + j * 91) % 4200) as i64
-                + if (*strike - spot).abs() < 15.0 {
-                    2500
-                } else {
-                    0
-                };
+            let oi = 800 + ((i * 137 + j * 91) % 4200) as i64 + if (*strike - spot).abs() < 15.0 { 2500 } else { 0 };
             out.push(MarketEvent::OpenInterest(OpenInterest {
                 ts_event: open + 1_000_000,
                 instrument_id: id,
@@ -396,11 +383,7 @@ fn emit_options_day(
         }
     }
 
-    let step = if dense {
-        15 * 60_000_000_000
-    } else {
-        45 * 60_000_000_000
-    };
+    let step = if dense { 15 * 60_000_000_000 } else { 45 * 60_000_000_000 };
     let mut ts = open + 5 * 60_000_000_000;
     let close = rth_close(day);
     let mut n = 0u64;
@@ -565,11 +548,7 @@ fn one_live_future(
         }));
         return out;
     }
-    let side = if rng.chance(0.5) {
-        Side::Buy
-    } else {
-        Side::Sell
-    };
+    let side = if rng.chance(0.5) { Side::Buy } else { Side::Sell };
     px = round_tick(px + (rng.f64() - 0.5) * tick * 2.0, tick);
     let size = if seq % 23 == 0 {
         48
@@ -594,13 +573,7 @@ fn one_live_future(
     out
 }
 
-fn one_live_option(
-    ts: u64,
-    spot: f64,
-    seq: u64,
-    rng: &mut Rng,
-    chain: OptionChain,
-) -> Vec<MarketEvent> {
+fn one_live_option(ts: u64, spot: f64, seq: u64, rng: &mut Rng, chain: OptionChain) -> Vec<MarketEvent> {
     let strike = (spot / chain.strike_step).round() * chain.strike_step;
     let kind = if rng.chance(0.5) {
         InstrumentKind::Call
@@ -760,10 +733,7 @@ mod tests {
         let mut engine = AnalyticsEngine::new(EngineConfig::default());
         engine.on_events(&tape.events);
         let snap = engine.snapshot("ES", 45_000).expect("ES snapshot");
-        assert!(
-            snap.candles.len() > 8_000,
-            "7-day sample should expose every RTH session"
-        );
+        assert!(snap.candles.len() > 8_000, "7-day sample should expose every RTH session");
         assert!(snap.volume_profile.total_volume > 0);
         assert!(snap.volume_profile.poc > 0.0);
         assert!(snap.tpo.is_some());
@@ -776,9 +746,7 @@ mod tests {
         );
         assert!(!snap.options_flow.is_empty(), "options tape missing");
         assert!(
-            snap.options_flow
-                .iter()
-                .any(|p| p.underlying_price.is_some()),
+            snap.options_flow.iter().any(|p| p.underlying_price.is_some()),
             "options prints missing underlying price"
         );
         assert!(!snap.gex.strikes.is_empty(), "GEX strikes missing");
@@ -813,7 +781,11 @@ mod tests {
         let tape = generate_sample();
         let mut engine = AnalyticsEngine::new(EngineConfig::default());
         engine.on_events(&tape.events);
-        let before = engine.snapshot("ES", 20).unwrap().sweep_absorptions.len();
+        let before = engine
+            .snapshot("ES", 20)
+            .unwrap()
+            .sweep_absorptions
+            .len();
         let mut es = engine.snapshot("ES", 1).and_then(|s| s.last_price).unwrap();
         let mut nq = engine.snapshot("NQ", 1).and_then(|s| s.last_price).unwrap();
         let start = tape.end_ns + 1_000_000_000;

@@ -93,20 +93,8 @@ mod tests {
     #[test]
     fn maps_es_weekly_eom_and_serial_roots() {
         for token in [
-            "ES",
-            "ESZ6",
-            "EW",
-            "EW1",
-            "EW2",
-            "EW3",
-            "EW4",
-            "EW1Z6",
-            "E1A",
-            "E2B",
-            "E3C",
-            "E4D",
-            "E5A",
-            "E1AZ6 C6100",
+            "ES", "ESZ6", "EW", "EW1", "EW2", "EW3", "EW4", "EW1Z6", "E1A", "E2B", "E3C", "E4D",
+            "E5A", "E1AZ6 C6100",
         ] {
             assert_eq!(parent_future_root(token), Some("ES"), "{token}");
         }
@@ -115,22 +103,8 @@ mod tests {
     #[test]
     fn maps_nq_weekly_eom_and_serial_roots() {
         for token in [
-            "NQ",
-            "NQZ6",
-            "QN",
-            "QNE",
-            "QN1",
-            "QN2",
-            "QN3",
-            "QN4",
-            "QN5",
-            "QNEZ6",
-            "Q1A",
-            "Q2B",
-            "Q3C",
-            "Q4D",
-            "Q5A",
-            "QN1Z6 C22150",
+            "NQ", "NQZ6", "QN", "QNE", "QN1", "QN2", "QN3", "QN4", "QN5", "QNEZ6", "Q1A", "Q2B",
+            "Q3C", "Q4D", "Q5A", "QN1Z6 C22150",
         ] {
             assert_eq!(parent_future_root(token), Some("NQ"), "{token}");
         }

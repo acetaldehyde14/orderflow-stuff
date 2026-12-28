@@ -170,7 +170,6 @@ impl FootprintBar {
             })
             .collect();
         self.raw.clear();
-        self.sort_cells();
         self.rebuild_from_cells();
     }
 

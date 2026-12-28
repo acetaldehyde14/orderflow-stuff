@@ -156,12 +156,12 @@ mod tests {
     use crate::f64_to_price;
     use crate::F_LAST;
 
-    fn tr(ts: u64, price: f64, size: u32, last: bool) -> Trade {
+    fn tr(ts: u64, px: f64, size: u32, last: bool) -> Trade {
         Trade {
             ts_event: ts,
             ts_recv: ts,
             instrument_id: 1,
-            price: f64_to_price(price),
+            price: f64_to_price(px),
             size,
             side: Side::Buy,
             flags: if last { F_LAST } else { 0 },
@@ -175,19 +175,25 @@ mod tests {
 
     #[test]
     fn groups_multi_level_event_on_f_last() {
-        let mut det = SweepDetector::new(SweepConfig::default(), 10);
-        det.on_trade(&tr(1, 100.0, 3, false), Side::Buy);
-        det.on_trade(&tr(1, 100.25, 3, false), Side::Buy);
-        let ev = det
-            .on_trade(&tr(1, 100.50, 4, true), Side::Buy)
+        let mut d = SweepDetector::new(SweepConfig::default(), 20);
+        let ts = 1_000_000;
+        assert!(d.on_trade(&tr(ts, 100.00, 4, false), Side::Buy).is_none());
+        assert!(d.on_trade(&tr(ts, 100.25, 5, false), Side::Buy).is_none());
+        let ev = d
+            .on_trade(&tr(ts, 100.50, 6, true), Side::Buy)
             .expect("sweep");
         assert_eq!(ev.levels_swept, 3);
-        assert_eq!(ev.total_size, 10);
+        assert_eq!(ev.total_size, 15);
+        assert_eq!(ev.direction, Side::Buy);
+        assert!(ev.grouped_by_f_last);
+        assert!((ev.start_price - 100.00).abs() < 1e-9);
+        assert!((ev.end_price - 100.50).abs() < 1e-9);
     }
 
     #[test]
     fn single_level_prints_are_not_sweeps() {
-        let mut det = SweepDetector::new(SweepConfig::default(), 10);
-        assert!(det.on_trade(&tr(1, 100.0, 20, true), Side::Buy).is_none());
+        let mut d = SweepDetector::new(SweepConfig::default(), 20);
+        assert!(d.on_trade(&tr(1, 100.00, 20, true), Side::Buy).is_none());
+        assert!(d.events.is_empty());
     }
 }

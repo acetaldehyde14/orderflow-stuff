@@ -99,6 +99,11 @@ struct IvCacheKey {
     strike_bits: u64,
     expiration_ns: u64,
     open_interest: i64,
+    model: u8,
+    rate_bits: u64,
+    dividend_bits: u64,
+    is_call: bool,
+    iv_seed_bits: u64,
 }
 
 #[derive(Debug)]
@@ -161,23 +166,20 @@ impl GexEngine {
     }
 
     pub fn set_quote(&mut self, instrument_id: u32, quote: Quote) {
-        if self.options.contains_key(&instrument_id) {
-            self.options.get_mut(&instrument_id).unwrap().quote = Some(quote);
-            self.drop_iv_cache(instrument_id);
+        if let Some(state) = self.options.get_mut(&instrument_id) {
+            state.quote = Some(quote);
         }
     }
 
     pub fn set_last(&mut self, instrument_id: u32, price: f64) {
         if let Some(state) = self.options.get_mut(&instrument_id) {
             state.last = Some(price);
-            self.drop_iv_cache(instrument_id);
         }
     }
 
     pub fn set_open_interest(&mut self, instrument_id: u32, qty: i64) {
         if let Some(state) = self.options.get_mut(&instrument_id) {
             state.open_interest = qty.max(0);
-            self.drop_iv_cache(instrument_id);
         }
     }
 
@@ -222,9 +224,19 @@ impl GexEngine {
         self.build_profile_for(root, spot, now_ns)
     }
 
-    fn iv_cache_key(state: &OptionState, spot: f64, now_ns: u64, mark: f64) -> Option<IvCacheKey> {
+    fn iv_cache_key(
+        &self,
+        state: &OptionState,
+        spot: f64,
+        now_ns: u64,
+        mark: f64,
+    ) -> Option<IvCacheKey> {
         let strike = state.def.strike?;
         let expiration_ns = state.def.expiration_ns?;
+        let model = match self.model {
+            PricingModel::Black76 => 0,
+            PricingModel::BlackScholes => 1,
+        };
         Some(IvCacheKey {
             mark_bits: mark.to_bits(),
             spot_bits: spot.to_bits(),
@@ -232,6 +244,11 @@ impl GexEngine {
             strike_bits: strike.to_bits(),
             expiration_ns,
             open_interest: state.open_interest,
+            model,
+            rate_bits: self.rate.to_bits(),
+            dividend_bits: self.dividend.to_bits(),
+            is_call: state.def.kind == InstrumentKind::Call,
+            iv_seed_bits: state.iv.unwrap_or(0.20).to_bits(),
         })
     }
 
@@ -242,7 +259,7 @@ impl GexEngine {
                 .or(state.iv)
                 .unwrap_or(0.20);
         };
-        if let Some(key) = Self::iv_cache_key(state, spot, now_ns, mark) {
+        if let Some(key) = self.iv_cache_key(state, spot, now_ns, mark) {
             if let Ok(guard) = self.iv_cache.lock() {
                 if let Some((cached_key, iv)) = guard.get(&state.def.instrument_id) {
                     if *cached_key == key {
