@@ -9,6 +9,7 @@ pub mod footprint;
 pub mod gex;
 pub mod greeks;
 pub mod options_flow;
+pub mod order_flow;
 pub mod profile;
 pub mod roots;
 pub mod sample;
@@ -19,6 +20,7 @@ pub mod types;
 pub mod volume_profile;
 
 pub use engine::{AnalyticsEngine, EngineConfig, LiveHead, LiveHeadParts, Snapshot};
+pub use order_flow::OrderFlowView;
 pub use footprint::FOOTPRINT_SCHEMA_VERSION;
 pub use types::*;
 

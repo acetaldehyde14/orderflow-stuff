@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -90,13 +91,38 @@ pub struct OptionState {
     pub iv: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct ProfileCacheEntry {
+    root: Option<String>,
+    spot_bits: u64,
+    now_ns: u64,
+    revision: u64,
+    profile: GexProfile,
+}
+
+#[derive(Debug)]
 pub struct GexEngine {
     pub model: PricingModel,
     pub convention: DealerConvention,
     pub rate: f64,
     pub dividend: f64,
     pub options: BTreeMap<u32, OptionState>,
+    revision: u64,
+    profile_cache: Mutex<Option<ProfileCacheEntry>>,
+}
+
+impl Clone for GexEngine {
+    fn clone(&self) -> Self {
+        Self {
+            model: self.model,
+            convention: self.convention,
+            rate: self.rate,
+            dividend: self.dividend,
+            options: self.options.clone(),
+            revision: self.revision,
+            profile_cache: Mutex::new(None),
+        }
+    }
 }
 
 impl GexEngine {
@@ -107,6 +133,19 @@ impl GexEngine {
             rate: 0.04,
             dividend: 0.015,
             options: BTreeMap::new(),
+            revision: 0,
+            profile_cache: Mutex::new(None),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn invalidate_profile_cache(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        if let Ok(mut guard) = self.profile_cache.lock() {
+            *guard = None;
         }
     }
 
@@ -124,23 +163,27 @@ impl GexEngine {
                 open_interest: 0,
                 iv: None,
             });
+        self.invalidate_profile_cache();
     }
 
     pub fn set_quote(&mut self, instrument_id: u32, quote: Quote) {
         if let Some(state) = self.options.get_mut(&instrument_id) {
             state.quote = Some(quote);
+            self.invalidate_profile_cache();
         }
     }
 
     pub fn set_last(&mut self, instrument_id: u32, price: f64) {
         if let Some(state) = self.options.get_mut(&instrument_id) {
             state.last = Some(price);
+            self.invalidate_profile_cache();
         }
     }
 
     pub fn set_open_interest(&mut self, instrument_id: u32, qty: i64) {
         if let Some(state) = self.options.get_mut(&instrument_id) {
             state.open_interest = qty.max(0);
+            self.invalidate_profile_cache();
         }
     }
 
@@ -178,10 +221,37 @@ impl GexEngine {
             .and_then(|s| self.solved_iv(s, spot, ts))
         {
             self.options.get_mut(&id).unwrap().iv = Some(iv);
+            self.invalidate_profile_cache();
         }
     }
 
     pub fn profile_for(&self, root: Option<&str>, spot: f64, now_ns: u64) -> GexProfile {
+        let root_key = root.map(|r| r.to_string());
+        if let Ok(guard) = self.profile_cache.lock() {
+            if let Some(hit) = guard.as_ref() {
+                if hit.root == root_key
+                    && hit.spot_bits == spot.to_bits()
+                    && hit.now_ns == now_ns
+                    && hit.revision == self.revision
+                {
+                    return hit.profile.clone();
+                }
+            }
+        }
+        let profile = self.build_profile_for(root, spot, now_ns);
+        if let Ok(mut guard) = self.profile_cache.lock() {
+            *guard = Some(ProfileCacheEntry {
+                root: root_key,
+                spot_bits: spot.to_bits(),
+                now_ns,
+                revision: self.revision,
+                profile: profile.clone(),
+            });
+        }
+        profile
+    }
+
+    fn build_profile_for(&self, root: Option<&str>, spot: f64, now_ns: u64) -> GexProfile {
         let mut by_strike: BTreeMap<i64, StrikeGex> = BTreeMap::new();
         let mut chain = Vec::new();
         for state in self.options.values() {
@@ -217,9 +287,9 @@ impl GexEngine {
             {
                 continue;
             }
-            let iv = self
-                .solved_iv(state, spot, now_ns)
-                .or(state.iv)
+            let iv = state
+                .iv
+                .or_else(|| self.solved_iv(state, spot, now_ns))
                 .unwrap_or(0.20);
             let g = gamma(PriceInputs {
                 spot_or_future: spot,

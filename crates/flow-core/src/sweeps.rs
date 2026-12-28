@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::price_to_f64;
@@ -43,7 +45,7 @@ struct OpenSweep {
     last_recv: u64,
     start_price: i64,
     end_price: i64,
-    prices: Vec<i64>,
+    price_set: HashSet<i64>,
     total_size: u32,
     saw_last: bool,
 }
@@ -87,6 +89,8 @@ impl SweepDetector {
             finished = self.flush();
         }
         if self.open.is_none() {
+            let mut price_set = HashSet::new();
+            price_set.insert(trade.price);
             self.open = Some(OpenSweep {
                 instrument_id: trade.instrument_id,
                 side,
@@ -95,7 +99,7 @@ impl SweepDetector {
                 last_recv: trade.ts_recv,
                 start_price: trade.price,
                 end_price: trade.price,
-                prices: vec![trade.price],
+                price_set,
                 total_size: trade.size,
                 saw_last: trade.is_last(),
             });
@@ -107,9 +111,7 @@ impl SweepDetector {
                 open.end_price.min(trade.price)
             };
             open.total_size = open.total_size.saturating_add(trade.size);
-            if !open.prices.contains(&trade.price) {
-                open.prices.push(trade.price);
-            }
+            open.price_set.insert(trade.price);
             if trade.is_last() {
                 open.saw_last = true;
             }
@@ -124,7 +126,7 @@ impl SweepDetector {
 
     pub fn flush(&mut self) -> Option<SweepEvent> {
         let open = self.open.take()?;
-        let levels = open.prices.len() as u32;
+        let levels = open.price_set.len() as u32;
         if levels < self.cfg.min_levels || open.total_size < self.cfg.min_size {
             return None;
         }

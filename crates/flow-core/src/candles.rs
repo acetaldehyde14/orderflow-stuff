@@ -337,12 +337,31 @@ pub fn parse_bar_secs(value: &str) -> Option<u32> {
 /// Re-bucket finished candles into `bar_secs` bars by summing OHLCV, delta,
 /// CVD, and footprint bid/ask cells. Sub-source intervals cannot be split, so
 /// the original series is returned when `bar_secs` is finer than the input.
+fn infer_native_bar_ns(candles: &[Candle]) -> Option<u64> {
+    if candles.len() < 2 {
+        return None;
+    }
+    let mut min_gap = u64::MAX;
+    for pair in candles.windows(2) {
+        let gap = pair[1].start_ns.saturating_sub(pair[0].start_ns);
+        if gap > 0 {
+            min_gap = min_gap.min(gap);
+        }
+    }
+    (min_gap < u64::MAX).then_some(min_gap)
+}
+
 pub fn aggregate_candles(candles: &[Candle], bar_secs: u32) -> Vec<Candle> {
     if candles.is_empty() {
         return Vec::new();
     }
     let bar_secs = clamp_bar_secs(bar_secs);
     let bar_ns = u64::from(bar_secs) * 1_000_000_000;
+    if let Some(native_ns) = infer_native_bar_ns(candles) {
+        if bar_ns < native_ns {
+            return candles.to_vec();
+        }
+    }
     let mut out: Vec<Candle> = Vec::new();
     for candle in candles {
         let start = bucket_start_ns(candle.start_ns, bar_ns);
@@ -565,5 +584,18 @@ mod tests {
         let merged = aggregate_candles(&b.candles(), 60);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].volume, 2);
+    }
+
+    #[test]
+    fn aggregate_returns_input_when_target_is_finer_than_native_spacing() {
+        let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 10);
+        let t0 = 15_000_000_000u64;
+        b.on_trade(&trade(t0, 100., 5, Side::Buy), Side::Buy);
+        b.on_trade(&trade(t0 + 5_000_000_000, 100.25, 10, Side::Sell), Side::Sell);
+        let native = b.candles();
+        assert_eq!(native.len(), 1);
+        let finer = aggregate_candles(&native, 5);
+        assert_eq!(finer.len(), native.len());
+        assert_eq!(finer[0].volume, native[0].volume);
     }
 }

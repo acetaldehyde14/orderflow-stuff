@@ -53,6 +53,7 @@ pub struct BigTradeDetector {
     pub emitted: u64,
     pub events: Vec<BigTrade>,
     max_events: usize,
+    percentile_scratch: Vec<u32>,
 }
 
 impl BigTradeDetector {
@@ -64,6 +65,7 @@ impl BigTradeDetector {
             emitted: 0,
             events: Vec::new(),
             max_events,
+            percentile_scratch: Vec::new(),
         }
     }
 
@@ -129,20 +131,26 @@ impl BigTradeDetector {
         Some(event)
     }
 
-    fn threshold(&self) -> u32 {
-        let pct = percentile(&self.recent, self.cfg.percentile).unwrap_or(self.cfg.absolute_size);
+    fn threshold(&mut self) -> u32 {
+        let pct = percentile(
+            &self.recent,
+            self.cfg.percentile,
+            &mut self.percentile_scratch,
+        )
+        .unwrap_or(self.cfg.absolute_size);
         self.cfg.absolute_size.max(pct)
     }
 }
 
-fn percentile(values: &VecDeque<u32>, p: f64) -> Option<u32> {
+fn percentile(values: &VecDeque<u32>, p: f64, scratch: &mut Vec<u32>) -> Option<u32> {
     if values.len() < 20 {
         return None;
     }
-    let mut v: Vec<u32> = values.iter().copied().collect();
-    v.sort_unstable();
-    let idx = ((v.len() as f64 - 1.0) * p).round() as usize;
-    Some(v[idx.min(v.len() - 1)])
+    scratch.clear();
+    scratch.extend(values.iter().copied());
+    scratch.sort_unstable();
+    let idx = ((scratch.len() as f64 - 1.0) * p).round() as usize;
+    Some(scratch[idx.min(scratch.len() - 1)])
 }
 
 #[cfg(test)]

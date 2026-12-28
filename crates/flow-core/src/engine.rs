@@ -11,6 +11,7 @@ use crate::candles::{Candle, CandleBuilder};
 use crate::footprint::{FootprintConfig, FOOTPRINT_SCHEMA_VERSION};
 use crate::gex::{DealerConvention, GexEngine, GexProfile};
 use crate::options_flow::{OptionsFlowConfig, OptionsFlowEngine, OptionsPrint};
+use crate::order_flow::{book_depth, FuturesTape, OrderFlowView};
 use crate::price_to_f64;
 use crate::roots::parent_future_root;
 use crate::sweeps::{SweepConfig, SweepDetector, SweepEvent};
@@ -163,6 +164,7 @@ struct FutureState {
     last_price: Option<i64>,
     last_side_px: Option<i64>,
     last_ts: u64,
+    tape: Option<FuturesTape>,
 }
 
 impl FutureState {
@@ -190,6 +192,7 @@ impl FutureState {
             last_price: None,
             last_side_px: None,
             last_ts: 0,
+            tape: None,
             def,
         }
     }
@@ -206,6 +209,8 @@ pub struct AnalyticsEngine {
     gex: GexEngine,
     option_quotes: HashMap<u32, Quote>,
     last_ts: u64,
+    /// Front-month winner per root: (instrument_id, total_volume, expiration_ns).
+    volume_leaders: HashMap<String, (u32, u64, u64)>,
 }
 
 impl AnalyticsEngine {
@@ -222,6 +227,7 @@ impl AnalyticsEngine {
             gex,
             option_quotes: HashMap::new(),
             last_ts: 0,
+            volume_leaders: HashMap::new(),
         }
     }
 
@@ -354,29 +360,60 @@ impl AnalyticsEngine {
         if def.kind != InstrumentKind::Future {
             return;
         }
-        let Some(fut) = self.futures.get_mut(&trade.instrument_id) else {
-            return;
+        let volume = {
+            let Some(fut) = self.futures.get_mut(&trade.instrument_id) else {
+                return;
+            };
+            if let Some(q) = trade_quote(trade) {
+                fut.book.apply_quote(&q);
+                fut.quote = Some(q);
+            }
+            let side = classify_future(trade, fut.quote.as_ref(), fut.last_side_px);
+            if side != Side::None {
+                fut.last_side_px = Some(trade.price);
+            }
+            fut.last_price = Some(trade.price);
+            fut.last_ts = fut.last_ts.max(trade.ts_event);
+            fut.session.on_trade(trade, fut.def.tick_size);
+            fut.candles.on_trade(trade, side);
+            if fut.tape.is_none() {
+                fut.tape = Some(FuturesTape::default());
+            }
+            if let Some(tape) = fut.tape.as_mut() {
+                tape.record(trade.ts_event, trade.price, trade.size, side);
+            }
+            fut.volume.on_trade(trade, side);
+            fut.tpo.on_trade(trade);
+            fut.big_trades.on_trade(trade, side);
+            fut.absorption.on_trade(trade, side, &fut.book);
+            if let Some(sweep) = fut.sweeps.on_trade(trade, side) {
+                fut.absorption.on_sweep(&sweep, &fut.book);
+            }
+            fut.absorption.evaluate(trade, &fut.book);
+            fut.candles.total_volume()
         };
-        if let Some(q) = trade_quote(trade) {
-            fut.book.apply_quote(&q);
-            fut.quote = Some(q);
-        }
-        let side = classify_future(trade, fut.quote.as_ref(), fut.last_side_px);
-        if side != Side::None {
-            fut.last_side_px = Some(trade.price);
-        }
-        fut.last_price = Some(trade.price);
-        fut.last_ts = fut.last_ts.max(trade.ts_event);
-        fut.session.on_trade(trade, fut.def.tick_size);
-        fut.candles.on_trade(trade, side);
-        fut.volume.on_trade(trade, side);
-        fut.tpo.on_trade(trade);
-        fut.big_trades.on_trade(trade, side);
-        fut.absorption.on_trade(trade, side, &fut.book);
-        if let Some(sweep) = fut.sweeps.on_trade(trade, side) {
-            fut.absorption.on_sweep(&sweep, &fut.book);
-        }
-        fut.absorption.evaluate(trade, &fut.book);
+        self.refresh_volume_leader(&def, volume);
+    }
+
+    pub fn order_flow(&self, root: &str, depth: usize, trades: usize) -> Option<OrderFlowView> {
+        let fut_id = self.front_month_id(root)?;
+        let fut = self.futures.get(&fut_id)?;
+        let (bids, asks) = book_depth(&fut.book, depth);
+        let trade_list = fut
+            .tape
+            .as_ref()
+            .map(|tape| tape.newest_first(trades))
+            .unwrap_or_default();
+        Some(OrderFlowView {
+            root: fut.def.root.clone(),
+            symbol: fut.def.symbol.clone(),
+            tick_size: fut.def.tick_size,
+            last_price: fut.last_price.map(price_to_f64),
+            last_ts: fut.last_ts,
+            bids,
+            asks,
+            trades: trade_list,
+        })
     }
 
     pub fn snapshot(&self, root: &str, candle_limit: usize) -> Option<Snapshot> {
@@ -545,6 +582,13 @@ impl AnalyticsEngine {
     }
 
     fn front_month_id(&self, root: &str) -> Option<u32> {
+        if let Some((id, _, _)) = self.volume_leaders.get(root) {
+            if self.futures.get(id).is_some_and(|fut| {
+                fut.def.root == root && !fut.def.symbol.contains('-')
+            }) {
+                return Some(*id);
+            }
+        }
         self.futures
             .values()
             .filter(|fut| fut.def.root == root && !fut.def.symbol.contains('-'))
@@ -562,6 +606,27 @@ impl AnalyticsEngine {
             })
             .map(|fut| fut.def.instrument_id)
             .or_else(|| self.root_to_future.get(root).copied())
+    }
+
+    fn refresh_volume_leader(&mut self, def: &Instrument, volume: u64) {
+        if def.symbol.contains('-') {
+            return;
+        }
+        let exp = def.expiration_ns.unwrap_or(u64::MAX);
+        match self.volume_leaders.entry(def.root.clone()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((def.instrument_id, volume, exp));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (id, vol, old_exp) = *slot.get();
+                let better = volume > vol
+                    || (volume == vol && exp > old_exp)
+                    || (volume == vol && exp == old_exp && def.instrument_id > id);
+                if better {
+                    slot.insert((def.instrument_id, volume, exp));
+                }
+            }
+        }
     }
 
     fn resolve_underlying_price(&self, def: &Instrument) -> Option<f64> {
@@ -974,5 +1039,36 @@ mod tests {
                 vec![3 * size]
             );
         }
+    }
+
+    #[test]
+    fn order_flow_matches_front_month_and_serializes_tape() {
+        use crate::types::Quote;
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        engine.on_event(&MarketEvent::Trade(trade(2, 100, 22_140.0, 3)));
+        let mut sell = trade(2, 110, 22_139.75, 2);
+        sell.side = Side::Sell;
+        engine.on_event(&MarketEvent::Trade(sell));
+        engine.on_event(&MarketEvent::Quote {
+            ts_event: 110,
+            instrument_id: 2,
+            quote: Quote {
+                bid_px: f64_to_price(22_139.75),
+                ask_px: f64_to_price(22_140.25),
+                bid_sz: 8,
+                ask_sz: 4,
+            },
+        });
+        let flow = engine.order_flow("NQ", 5, 10).expect("order flow");
+        assert_eq!(flow.root, "NQ");
+        assert_eq!(flow.symbol, "NQZ6");
+        assert_eq!(flow.last_price, Some(22_139.75));
+        assert_eq!(flow.trades.len(), 2);
+        assert_eq!(flow.trades[0].side, crate::order_flow::TapeSide::Sell);
+        assert!(!flow.bids.is_empty() && !flow.asks.is_empty());
+        let json = serde_json::to_value(&flow).unwrap();
+        assert_eq!(json["trades"][0]["side"], "sell");
+        assert!(engine.order_flow("XX", 5, 10).is_none());
     }
 }
