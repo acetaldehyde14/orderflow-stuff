@@ -209,8 +209,6 @@ pub struct AnalyticsEngine {
     gex: GexEngine,
     option_quotes: HashMap<u32, Quote>,
     last_ts: u64,
-    /// Front-month winner per root: (instrument_id, total_volume, expiration_ns).
-    volume_leaders: HashMap<String, (u32, u64, u64)>,
 }
 
 impl AnalyticsEngine {
@@ -227,7 +225,6 @@ impl AnalyticsEngine {
             gex,
             option_quotes: HashMap::new(),
             last_ts: 0,
-            volume_leaders: HashMap::new(),
         }
     }
 
@@ -338,61 +335,64 @@ impl AnalyticsEngine {
         }
         self.last_trade.insert(trade.instrument_id, trade.ts_event);
         self.last_ts = self.last_ts.max(trade.ts_event);
-        let Some(def) = self.instruments.get(&trade.instrument_id).cloned() else {
-            return;
-        };
-        if def.kind.is_option() {
-            let quote = trade_quote(trade)
-                .or_else(|| self.option_quotes.get(&trade.instrument_id).cloned());
+        let instrument_id = trade.instrument_id;
+        let kind = self
+            .instruments
+            .get(&instrument_id)
+            .map(|def| def.kind)
+            .unwrap_or(InstrumentKind::Other);
+        if kind.is_option() {
+            let quote =
+                trade_quote(trade).or_else(|| self.option_quotes.get(&instrument_id).cloned());
             if let Some(q) = &quote {
-                self.gex.set_quote(trade.instrument_id, q.clone());
+                self.gex.set_quote(instrument_id, q.clone());
             }
-            self.gex.set_last(trade.instrument_id, trade.price_f64());
-            let underlying_price = self.resolve_underlying_price(&def);
+            self.gex.set_last(instrument_id, trade.price_f64());
+            let underlying_price = self
+                .instruments
+                .get(&instrument_id)
+                .and_then(|def| self.resolve_underlying_price(def));
             if let Some(spot) = underlying_price {
-                self.gex
-                    .update_iv(trade.instrument_id, spot, trade.ts_event);
+                self.gex.update_iv(instrument_id, spot, trade.ts_event);
             }
-            self.options
-                .on_trade(trade, &def, quote.as_ref(), underlying_price);
+            if let Some(def) = self.instruments.get(&instrument_id) {
+                self.options
+                    .on_trade(trade, def, quote.as_ref(), underlying_price);
+            }
             return;
         }
-        if def.kind != InstrumentKind::Future {
+        if kind != InstrumentKind::Future {
             return;
         }
-        let volume = {
-            let Some(fut) = self.futures.get_mut(&trade.instrument_id) else {
-                return;
-            };
-            if let Some(q) = trade_quote(trade) {
-                fut.book.apply_quote(&q);
-                fut.quote = Some(q);
-            }
-            let side = classify_future(trade, fut.quote.as_ref(), fut.last_side_px);
-            if side != Side::None {
-                fut.last_side_px = Some(trade.price);
-            }
-            fut.last_price = Some(trade.price);
-            fut.last_ts = fut.last_ts.max(trade.ts_event);
-            fut.session.on_trade(trade, fut.def.tick_size);
-            fut.candles.on_trade(trade, side);
-            if fut.tape.is_none() {
-                fut.tape = Some(FuturesTape::default());
-            }
-            if let Some(tape) = fut.tape.as_mut() {
-                tape.record(trade.ts_event, trade.price, trade.size, side);
-            }
-            fut.volume.on_trade(trade, side);
-            fut.tpo.on_trade(trade);
-            fut.big_trades.on_trade(trade, side);
-            fut.absorption.on_trade(trade, side, &fut.book);
-            if let Some(sweep) = fut.sweeps.on_trade(trade, side) {
-                fut.absorption.on_sweep(&sweep, &fut.book);
-            }
-            fut.absorption.evaluate(trade, &fut.book);
-            fut.candles.total_volume()
+        let Some(fut) = self.futures.get_mut(&instrument_id) else {
+            return;
         };
-        self.refresh_volume_leader(&def, volume);
+        if let Some(q) = trade_quote(trade) {
+            fut.book.apply_quote(&q);
+            fut.quote = Some(q);
+        }
+        let side = classify_future(trade, fut.quote.as_ref(), fut.last_side_px);
+        if side != Side::None {
+            fut.last_side_px = Some(trade.price);
+        }
+        fut.last_price = Some(trade.price);
+        fut.last_ts = fut.last_ts.max(trade.ts_event);
+        fut.session.on_trade(trade, fut.def.tick_size);
+        fut.candles.on_trade(trade, side);
+        if fut.tape.is_none() {
+            fut.tape = Some(FuturesTape::default());
+        }
+        if let Some(tape) = fut.tape.as_mut() {
+            tape.record(trade.ts_event, trade.price, trade.size, side);
+        }
+        fut.volume.on_trade(trade, side);
+        fut.tpo.on_trade(trade);
+        fut.big_trades.on_trade(trade, side);
+        fut.absorption.on_trade(trade, side, &fut.book);
+        if let Some(sweep) = fut.sweeps.on_trade(trade, side) {
+            fut.absorption.on_sweep(&sweep, &fut.book);
+        }
+        fut.absorption.evaluate(trade, &fut.book);
     }
 
     pub fn order_flow(&self, root: &str, depth: usize, trades: usize) -> Option<OrderFlowView> {
@@ -582,13 +582,6 @@ impl AnalyticsEngine {
     }
 
     fn front_month_id(&self, root: &str) -> Option<u32> {
-        if let Some((id, _, _)) = self.volume_leaders.get(root) {
-            if self.futures.get(id).is_some_and(|fut| {
-                fut.def.root == root && !fut.def.symbol.contains('-')
-            }) {
-                return Some(*id);
-            }
-        }
         self.futures
             .values()
             .filter(|fut| fut.def.root == root && !fut.def.symbol.contains('-'))
@@ -606,27 +599,6 @@ impl AnalyticsEngine {
             })
             .map(|fut| fut.def.instrument_id)
             .or_else(|| self.root_to_future.get(root).copied())
-    }
-
-    fn refresh_volume_leader(&mut self, def: &Instrument, volume: u64) {
-        if def.symbol.contains('-') {
-            return;
-        }
-        let exp = def.expiration_ns.unwrap_or(u64::MAX);
-        match self.volume_leaders.entry(def.root.clone()) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert((def.instrument_id, volume, exp));
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let (id, vol, old_exp) = *slot.get();
-                let better = volume > vol
-                    || (volume == vol && exp > old_exp)
-                    || (volume == vol && exp == old_exp && def.instrument_id > id);
-                if better {
-                    slot.insert((def.instrument_id, volume, exp));
-                }
-            }
-        }
     }
 
     fn resolve_underlying_price(&self, def: &Instrument) -> Option<f64> {

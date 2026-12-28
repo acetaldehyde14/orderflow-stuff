@@ -72,12 +72,7 @@ impl FuturesTape {
 
     pub fn newest_first(&self, limit: usize) -> Vec<TapePrint> {
         let take = limit.min(self.entries.len());
-        self.entries
-            .iter()
-            .rev()
-            .take(take)
-            .cloned()
-            .collect()
+        self.entries.iter().rev().take(take).cloned().collect()
     }
 }
 

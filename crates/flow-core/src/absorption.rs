@@ -190,7 +190,8 @@ impl AbsorptionDetector {
 
     pub fn evaluate(&mut self, trade: &Trade, book: &RestingBook) {
         self.cluster_keys_scratch.clear();
-        self.cluster_keys_scratch.extend(self.clusters.keys().copied());
+        self.cluster_keys_scratch
+            .extend(self.clusters.keys().copied());
         let key_count = self.cluster_keys_scratch.len();
         for idx in 0..key_count {
             let key = self.cluster_keys_scratch[idx];

@@ -148,9 +148,10 @@ fn percentile(values: &VecDeque<u32>, p: f64, scratch: &mut Vec<u32>) -> Option<
     }
     scratch.clear();
     scratch.extend(values.iter().copied());
-    scratch.sort_unstable();
     let idx = ((scratch.len() as f64 - 1.0) * p).round() as usize;
-    Some(scratch[idx.min(scratch.len() - 1)])
+    let idx = idx.min(scratch.len() - 1);
+    scratch.select_nth_unstable_by(idx, |a, b| a.cmp(b));
+    Some(scratch[idx])
 }
 
 #[cfg(test)]

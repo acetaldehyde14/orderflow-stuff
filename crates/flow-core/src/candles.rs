@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +39,7 @@ pub struct CandleBuilder {
     tick_size: f64,
     footprint_cfg: FootprintConfig,
     current: Option<WorkingCandle>,
-    finished: VecDeque<Candle>,
+    finished: VecDeque<Arc<Candle>>,
     retained_volume: u64,
     cvd: i64,
     max_bars: usize,
@@ -181,7 +182,7 @@ impl CandleBuilder {
                 max_delta: cur.max_delta,
                 footprint,
             };
-            self.finished.push_back(candle);
+            self.finished.push_back(Arc::new(candle));
             while self.finished.len() > self.max_bars {
                 if let Some(old) = self.finished.pop_front() {
                     self.retained_volume -= old.volume;
@@ -211,9 +212,14 @@ impl CandleBuilder {
         let skip_finished = self.finished.len().saturating_sub(finished_take);
         let mut out = Vec::with_capacity(take);
         if extra == 1 && take > self.finished.len() {
-            out.extend(self.finished.iter().cloned());
+            out.extend(self.finished.iter().map(|c| (**c).clone()));
         } else {
-            out.extend(self.finished.iter().skip(skip_finished).cloned());
+            out.extend(
+                self.finished
+                    .iter()
+                    .skip(skip_finished)
+                    .map(|c| (**c).clone()),
+            );
         }
         if extra == 1 && out.len() < take {
             if let Some(cur) = &self.current {
@@ -251,13 +257,14 @@ impl CandleBuilder {
         // Late / out-of-order print: keep it on the matching finished bar when
         // that bar is still the latest closed bucket; otherwise ignore so the
         // active live candle is not rewritten backward.
-        let Some(last) = self.finished.back_mut() else {
+        let Some(last_arc) = self.finished.back_mut() else {
             return;
         };
-        if last.start_ns != start {
+        if last_arc.start_ns != start {
             return;
         }
         self.retained_volume += u64::from(trade.size);
+        let last = Arc::make_mut(last_arc);
         Self::apply_trade_to_finished(last, trade, side, self.tick_size);
         match side {
             Side::Buy => {
@@ -335,33 +342,14 @@ pub fn parse_bar_secs(value: &str) -> Option<u32> {
 }
 
 /// Re-bucket finished candles into `bar_secs` bars by summing OHLCV, delta,
-/// CVD, and footprint bid/ask cells. Sub-source intervals cannot be split, so
-/// the original series is returned when `bar_secs` is finer than the input.
-fn infer_native_bar_ns(candles: &[Candle]) -> Option<u64> {
-    if candles.len() < 2 {
-        return None;
-    }
-    let mut min_gap = u64::MAX;
-    for pair in candles.windows(2) {
-        let gap = pair[1].start_ns.saturating_sub(pair[0].start_ns);
-        if gap > 0 {
-            min_gap = min_gap.min(gap);
-        }
-    }
-    (min_gap < u64::MAX).then_some(min_gap)
-}
-
+/// CVD, and footprint bid/ask cells. Sub-source intervals cannot be split;
+/// callers should only request widths that are multiples of the native bar.
 pub fn aggregate_candles(candles: &[Candle], bar_secs: u32) -> Vec<Candle> {
     if candles.is_empty() {
         return Vec::new();
     }
     let bar_secs = clamp_bar_secs(bar_secs);
     let bar_ns = u64::from(bar_secs) * 1_000_000_000;
-    if let Some(native_ns) = infer_native_bar_ns(candles) {
-        if bar_ns < native_ns {
-            return candles.to_vec();
-        }
-    }
     let mut out: Vec<Candle> = Vec::new();
     for candle in candles {
         let start = bucket_start_ns(candle.start_ns, bar_ns);
@@ -584,18 +572,5 @@ mod tests {
         let merged = aggregate_candles(&b.candles(), 60);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].volume, 2);
-    }
-
-    #[test]
-    fn aggregate_returns_input_when_target_is_finer_than_native_spacing() {
-        let mut b = CandleBuilder::new(0.25, FootprintConfig::default(), 10);
-        let t0 = 15_000_000_000u64;
-        b.on_trade(&trade(t0, 100., 5, Side::Buy), Side::Buy);
-        b.on_trade(&trade(t0 + 5_000_000_000, 100.25, 10, Side::Sell), Side::Sell);
-        let native = b.candles();
-        assert_eq!(native.len(), 1);
-        let finer = aggregate_candles(&native, 5);
-        assert_eq!(finer.len(), native.len());
-        assert_eq!(finer[0].volume, native[0].volume);
     }
 }

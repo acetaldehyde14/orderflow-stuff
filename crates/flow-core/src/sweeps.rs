@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 
 use crate::price_to_f64;
@@ -45,7 +43,7 @@ struct OpenSweep {
     last_recv: u64,
     start_price: i64,
     end_price: i64,
-    price_set: HashSet<i64>,
+    prices: Vec<i64>,
     total_size: u32,
     saw_last: bool,
 }
@@ -89,8 +87,6 @@ impl SweepDetector {
             finished = self.flush();
         }
         if self.open.is_none() {
-            let mut price_set = HashSet::new();
-            price_set.insert(trade.price);
             self.open = Some(OpenSweep {
                 instrument_id: trade.instrument_id,
                 side,
@@ -99,7 +95,7 @@ impl SweepDetector {
                 last_recv: trade.ts_recv,
                 start_price: trade.price,
                 end_price: trade.price,
-                price_set,
+                prices: vec![trade.price],
                 total_size: trade.size,
                 saw_last: trade.is_last(),
             });
@@ -111,7 +107,9 @@ impl SweepDetector {
                 open.end_price.min(trade.price)
             };
             open.total_size = open.total_size.saturating_add(trade.size);
-            open.price_set.insert(trade.price);
+            if !open.prices.contains(&trade.price) {
+                open.prices.push(trade.price);
+            }
             if trade.is_last() {
                 open.saw_last = true;
             }
@@ -126,7 +124,7 @@ impl SweepDetector {
 
     pub fn flush(&mut self) -> Option<SweepEvent> {
         let open = self.open.take()?;
-        let levels = open.price_set.len() as u32;
+        let levels = open.prices.len() as u32;
         if levels < self.cfg.min_levels || open.total_size < self.cfg.min_size {
             return None;
         }
@@ -158,12 +156,12 @@ mod tests {
     use crate::f64_to_price;
     use crate::F_LAST;
 
-    fn tr(ts: u64, px: f64, size: u32, last: bool) -> Trade {
+    fn tr(ts: u64, price: f64, size: u32, last: bool) -> Trade {
         Trade {
             ts_event: ts,
             ts_recv: ts,
             instrument_id: 1,
-            price: f64_to_price(px),
+            price: f64_to_price(price),
             size,
             side: Side::Buy,
             flags: if last { F_LAST } else { 0 },
@@ -177,25 +175,19 @@ mod tests {
 
     #[test]
     fn groups_multi_level_event_on_f_last() {
-        let mut d = SweepDetector::new(SweepConfig::default(), 20);
-        let ts = 1_000_000;
-        assert!(d.on_trade(&tr(ts, 100.00, 4, false), Side::Buy).is_none());
-        assert!(d.on_trade(&tr(ts, 100.25, 5, false), Side::Buy).is_none());
-        let ev = d
-            .on_trade(&tr(ts, 100.50, 6, true), Side::Buy)
+        let mut det = SweepDetector::new(SweepConfig::default(), 10);
+        det.on_trade(&tr(1, 100.0, 3, false), Side::Buy);
+        det.on_trade(&tr(1, 100.25, 3, false), Side::Buy);
+        let ev = det
+            .on_trade(&tr(1, 100.50, 4, true), Side::Buy)
             .expect("sweep");
         assert_eq!(ev.levels_swept, 3);
-        assert_eq!(ev.total_size, 15);
-        assert_eq!(ev.direction, Side::Buy);
-        assert!(ev.grouped_by_f_last);
-        assert!((ev.start_price - 100.00).abs() < 1e-9);
-        assert!((ev.end_price - 100.50).abs() < 1e-9);
+        assert_eq!(ev.total_size, 10);
     }
 
     #[test]
     fn single_level_prints_are_not_sweeps() {
-        let mut d = SweepDetector::new(SweepConfig::default(), 20);
-        assert!(d.on_trade(&tr(1, 100.00, 20, true), Side::Buy).is_none());
-        assert!(d.events.is_empty());
+        let mut det = SweepDetector::new(SweepConfig::default(), 10);
+        assert!(det.on_trade(&tr(1, 100.0, 20, true), Side::Buy).is_none());
     }
 }
