@@ -610,8 +610,8 @@ pub fn classify_live_record(rec: RecordRef<'_>) -> LiveRecordAction {
     }
     // Live TBBO historically shares rtype 1 with MBP-1. Treat L1 records as
     // TBBO so trades still emit; MBP-10 trades are dropped in `map_mbp10`.
-    // A simultaneous mbp-1 subscription can duplicate prints; the live journal
-    // keeps the full arrival stream for replay onto the active engine.
+    // Duplicate L1 prints from a simultaneous mbp-1 subscription are removed
+    // later by sequence / (ts, price, size).
     let schema = rec.rtype().ok().and_then(|rtype| match rtype {
         databento::dbn::RType::Mbp10 => Some(Schema::Mbp10),
         databento::dbn::RType::Tbbo | databento::dbn::RType::Mbp1 => Some(Schema::Tbbo),

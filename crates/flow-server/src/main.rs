@@ -5,7 +5,6 @@ mod ingest;
 mod live_delta;
 mod live_merge;
 mod loader;
-mod orderflow;
 mod server;
 
 use std::net::SocketAddr;

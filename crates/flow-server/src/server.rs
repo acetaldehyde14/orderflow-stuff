@@ -33,7 +33,6 @@ use crate::ingest::{
 use crate::live_delta::{init_cursor, snapshot_message, EnvelopeMeta, LiveCursor};
 use crate::live_merge::Journal;
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
-use crate::orderflow;
 
 const RANGE_LRU_CAP: usize = 2;
 
@@ -771,7 +770,6 @@ async fn snapshot_response(
     limit: usize,
 ) -> axum::response::Response {
     let native = native_bar_secs(width);
-    let schema_version = flow_core::FOOTPRINT_SCHEMA_VERSION;
     let (meta, snapshot) = {
         let rt = state.inner.read().await;
         let snapshot = rt
@@ -789,13 +787,13 @@ async fn snapshot_response(
         )
             .into_response();
     }
-    let body = ResponseBody {
+    Json(ResponseBody {
         meta,
         bar_secs: width,
-        schema_version,
+        schema_version: flow_core::FOOTPRINT_SCHEMA_VERSION,
         snapshot,
-    };
-    Json(body).into_response()
+    })
+    .into_response()
 }
 
 async fn cache_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -833,7 +831,7 @@ async fn order_flow(
             )
                 .into_response();
         };
-        orderflow::order_flow_view(view.view(), &symbol, depth, trades)
+        view.view().order_flow(&symbol, depth, trades)
     };
     match body {
         Some(body) => Json(body).into_response(),
@@ -1037,6 +1035,7 @@ async fn load_range(
                 warning = Some(format!(
                     "Databento history failed ({e}). Using sample data."
                 ));
+                history = AnalyticsEngine::new(engine_config(native));
                 source = "sample";
             }
         }
@@ -1135,70 +1134,63 @@ async fn client_ws(socket: WebSocket, state: AppState) {
                     _=>continue,
                 }
             }
-            let skip_historical_idle = {
-                let rt = state.inner.read().await;
-                let meta = envelope_meta(&rt, native, range);
-                rt.mode == "historical"
-                    && !meta.loading
-                    && cursor.as_ref().is_some_and(|c| c.same_generation(&meta))
-            };
-            if skip_historical_idle {
-                continue;
+        }
+        let rt = state.inner.read().await;
+        let meta = envelope_meta(&rt, native, range);
+        let Some(view) = rt.ready(native, range) else {
+            drop(rt);
+            if full || cursor.is_some() || meta.error.is_some() {
+                let mut body = serde_json::json!(meta);
+                body["type"] = "snapshot".into();
+                body["symbol"] = symbol.clone().into();
+                body["data"] = serde_json::Value::Null;
+                if sink
+                    .send(Message::Text(body.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            cursor = None;
+            full = false;
+            continue;
+        };
+        let now = Instant::now();
+        let engine = view.view();
+        if !full {
+            if let Some(prev) = cursor.as_mut() {
+                if let Some(head) = prev.head(engine, &symbol, now) {
+                    if !prev.needs_snapshot(&head, &meta) {
+                        drop(rt);
+                        if let Some(payload) = prev.delta(head, &meta, now) {
+                            seq = prev.seq;
+                            if sink.send(Message::Text(payload.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
         }
-        let built = {
-            let rt = state.inner.read().await;
-            let meta = envelope_meta(&rt, native, range);
-            let Some(view) = rt.ready(native, range) else {
-                drop(rt);
-                if full || cursor.is_some() || meta.error.is_some() {
-                    let mut body = serde_json::json!(&meta);
-                    body["type"] = "snapshot".into();
-                    body["symbol"] = symbol.clone().into();
-                    body["data"] = serde_json::Value::Null;
-                    let text = body.to_string();
-                    if sink.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
-                }
-                cursor = None;
-                full = false;
-                continue;
-            };
-            let now = Instant::now();
-            let engine = view.view();
-            if !full {
-                if let Some(prev) = cursor.as_mut() {
-                    if let Some(head) = prev.head(engine, &symbol, now) {
-                        if !prev.needs_snapshot(&head, &meta) {
-                            let payload = prev.delta(head, &meta, now);
-                            let seq_out = prev.seq;
-                            drop(rt);
-                            if let Some(payload) = payload {
-                                seq = seq_out;
-                                if sink.send(Message::Text(payload.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            full = false;
-            let limit = candle_limit_for(range, native);
-            let Some(snap) = snapshot_for(engine, &symbol, range, native, limit) else {
-                break;
-            };
-            seq += 1;
-            let mut next = init_cursor(engine, &symbol, seq, now, &meta);
-            if let Some(c) = next.as_mut() {
-                c.seed_heavy(&snap);
-            }
-            (meta, snap, next)
+        full = false;
+        let Some(snap) = snapshot_for(
+            engine,
+            &symbol,
+            range,
+            native,
+            candle_limit_for(range, native),
+        ) else {
+            break;
         };
-        let payload = snapshot_message(&built.0, &built.1, seq);
-        cursor = built.2;
+        seq += 1;
+        cursor = init_cursor(engine, &symbol, seq, now, &meta);
+        drop(rt);
+        if let Some(c) = cursor.as_mut() {
+            c.seed_heavy(&snap);
+        }
+        let payload = snapshot_message(&meta, &snap, seq);
         if sink.send(Message::Text(payload.into())).await.is_err() {
             break;
         }
