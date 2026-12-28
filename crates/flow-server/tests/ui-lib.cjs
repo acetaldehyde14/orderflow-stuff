@@ -22,42 +22,44 @@ assert.equal(
   true,
 );
 
-const snap = {
-  last_ts: 1e15,
-  candles: [
-    { start_ns: 1e15 - 100e9, volume: 1 },
-    { start_ns: 1e15 - 50e9, volume: 1 },
-    { start_ns: 1e15, volume: 1 },
-  ],
-  sweeps: [{ ts_event: 1e15 - 80e9 }, { ts_event: 1e15 - 10e9 }, { ts_event: 1e15 }],
-  big_trades: [{ ts_event: 1e15 - 200e9 }, { ts_event: 1e15 - 5e9 }],
-};
-const hours = 1;
-const limit = 45000;
-const meta = lib.rangeWindowMeta(snap.candles, snap.last_ts, hours, limit);
-const full = lib.buildRangedSnapshotView(snap, meta.startNs, meta.first);
-assert.equal(full.sweeps.length, 3);
-assert.ok(full.big_trades.length >= 1);
+const series = [
+  { start_ns: 1, close: 10, volume: 1, high: 10, low: 9 },
+  { start_ns: 2, close: 11, volume: 2, high: 11, low: 10 },
+];
+const fp0 = lib.candleSeriesFingerprint(series);
+series[1].close = 11.25;
+const fp1 = lib.candleSeriesFingerprint(series);
+assert.notEqual(fp0, fp1);
 
-const t0 = lib.trimSnapshotIncremental(snap, "1h", hours, limit, null);
-const t1 = lib.trimSnapshotIncremental(snap, "1h", hours, limit, t0);
-assert.equal(t1.view.sweeps.length, t0.view.sweeps.length);
-
-const base = JSON.parse(JSON.stringify(snap));
-lib.trimBaseSnapshotToRange(base, hours, limit);
-assert.ok(base.candles.length <= snap.candles.length);
-assert.ok((base.sweeps || []).every((e) => e.ts_event >= meta.startNs));
+const cacheKeyA = `1|heikin|15|1d|${fp0}`;
+const cacheKeyB = `2|heikin|15|1d|${fp0}`;
+assert.notEqual(cacheKeyA, cacheKeyB);
 
 const vwapSnap = {
   candles: [
-    { start_ns: 1, high: 10, low: 8, close: 9, volume: 10 },
-    { start_ns: 2, high: 11, low: 9, close: 10, volume: 10 },
+    { start_ns: 1e18, high: 10, low: 8, close: 9, volume: 10 },
+    { start_ns: 1e18 + 1e12, high: 11, low: 9, close: 10, volume: 10 },
   ],
 };
 const v = lib.computeSessionVwap(vwapSnap.candles);
 assert.ok(v.vwap[1] > 0);
 
-const alert = lib.validateAlert({ type: "price_above", symbol: "ES", level: 100, since: 1 });
-assert.equal(alert.symbol, "ES");
+assert.equal(lib.validateAlert({ type: "price_above", symbol: "ES", level: 100, since: 1 }).symbol, "ES");
+assert.equal(lib.validateAlert({ type: "price_above", symbol: "ES", level: null, since: 1 }), null);
+assert.equal(lib.validateWorkspace(null), null);
+assert.equal(lib.validateWorkspace([]), null);
+
+const ws = lib.validateWorkspace({
+  name: "T",
+  symbol: "NQ",
+  chartType: "heikin",
+  indicators: { sma20: true },
+  layers: { "show-big": false },
+  drawings: [],
+  barSecs: 60,
+  range: "3d",
+});
+assert.equal(ws.symbol, "NQ");
+assert.equal(ws.barSecs, 60);
 
 console.log("ui-lib.cjs passed");

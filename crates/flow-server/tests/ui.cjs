@@ -70,6 +70,12 @@ for (const symbol of ["es", "nq"]) {
     imprintState.deltaFilter = 100;
     assert.equal(prep(), false);
     assert.equal(mergeEvents([], [{side:"buy"},{side:"sell"}], 2).length, 2);
+    const evBase = [{side:"buy"}];
+    mergeEvents(evBase, [{side:"sell"}], 5);
+    assert.equal(evBase.length, 1);
+    state.dataRevision = 5;
+    bumpDataRevision();
+    assert.equal(state.dataRevision, 6);
     renderFeeds(snap);
     renderOptions({ ...snap, options_flow: [] });
     assert.equal($("options-tape").children[0].textContent, "No option prints");
