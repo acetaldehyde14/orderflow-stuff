@@ -57,6 +57,7 @@ let crosshairQueued = false;
 let lastPanelMs = 0;
 let liveSocket = null;
 let eventIndexCache = null;
+let drawPendingWhileHidden = false;
 const raf = typeof requestAnimationFrame === "function"
   ? requestAnimationFrame.bind(globalThis)
   : (fn) => { fn(); };
@@ -132,9 +133,8 @@ function footprintRows(candle) {
 
 function footprintLevelsFromRows(candle) {
   const pct = typeof imprintState !== "undefined" ? imprintState.imbalancePct : 300;
-  const minVol = typeof imprintState !== "undefined" ? imprintState.deltaFilter : 6;
   const stub = { footprint: { tick_size: candle?.footprint?.tick_size || 0.25, rows: footprintRows(candle) } };
-  return footprintLevelsFromConfig(stub, { pct, minVol });
+  return footprintLevelsFromConfig(stub, { pct, minVol: 6 });
 }
 
 function openSnapshotDb() {
@@ -552,21 +552,22 @@ function snapshotForView(base) {
   if (!base) return null;
   const hours = RANGE_HOURS[state.range] || parseLookbackHours(state.range) || 24;
   const limit = rangeCandleLimit(state.range);
-  const len = base.candles?.length || 0;
   const trimmed = trimSnapshotIncremental(base, state.range, hours, limit, state.rangeTrim);
-  if (trimmed?.view && trimmed.snap === base && trimmed.candleLen === len) {
+  if (trimmed?.view) {
+    const view = trimmed.view;
+    view.last_price = base.last_price;
+    view.last_ts = base.last_ts;
+    view.cvd = base.cvd;
     state.rangeTrim = trimmed;
-    return trimmed.view;
+    return view;
   }
-  const view = filterSnapshotRange(base);
-  state.rangeTrim = {
-    snap: base,
-    candleLen: len,
-    startNs: trimmed?.startNs,
-    first: trimmed?.first,
-    view,
-  };
-  return view;
+  return filterSnapshotRange(base);
+}
+
+function trimLiveBase(snap) {
+  const hours = RANGE_HOURS[state.range] || parseLookbackHours(state.range) || 24;
+  const limit = rangeCandleLimit(state.range);
+  trimBaseSnapshotToRange(snap, hours, limit);
 }
 
 function setLoading(on, message) {
@@ -705,7 +706,11 @@ function staticNote() {
 
 function scheduleDraw() {
   if (drawQueued) return;
-  if (document.hidden && state.mode === "live") return;
+  if (document.hidden) {
+    drawPendingWhileHidden = true;
+    return;
+  }
+  drawPendingWhileHidden = false;
   drawQueued = true;
   raf(() => {
     drawQueued = false;
@@ -789,6 +794,8 @@ function applySnapshot(snap, note, opts = {}) {
   }
   $("vp-panel").classList.toggle("hidden-panel", !layerOn("show-vp"));
   $("tpo-panel").classList.toggle("hidden-panel", !layerOn("show-tpo"));
+  if (state.mode === "live" && state.alertsPrimed) evaluateAlerts(snap, state.symbol);
+  else if (state.mode === "live" && !opts.forcePanels) state.alertsPrimed = true;
   scheduleDraw();
   const liveTick = state.mode === "live" && !opts.forcePanels;
   const now = Date.now();
@@ -801,17 +808,6 @@ function applySnapshot(snap, note, opts = {}) {
     renderOptions(snap);
     renderGex(snap);
     renderFootprint(snap);
-  }
-  if (state.mode === "live" && state.alertsPrimed) evaluateAlerts(snap, true);
-  else if (state.mode === "live" && !opts.forcePanels) state.alertsPrimed = true;
-  const volPane = document.getElementById("vol-pane");
-  const volOn = document.getElementById("ind-volpane")?.checked;
-  if (volPane) volPane.classList.toggle("hidden", !volOn);
-  if (volPane && volOn) {
-    drawVolumePane(volPane, snap.candles, state.view.start, visibleCount(snap.candles || []));
-  } else if (volPane) {
-    const ctx = volPane.getContext("2d");
-    ctx?.clearRect(0, 0, volPane.width, volPane.height);
   }
 }
 
@@ -866,7 +862,8 @@ function applyDelta(msg) {
                      "session", "hvn", "lvn", "old_hvn", "confluence"]) {
     if (Object.hasOwn(msg, key)) snap[key] = msg[key];
   }
-  state.rangeTrim = null;
+  trimLiveBase(snap);
+  if (state.mode === "live" && state.alertsPrimed) evaluateAlerts(snap, state.symbol);
   updateCacheUi(msg);
   applyLiveMeta(msg);
   applySnapshot(snap, msg.note);
@@ -1197,6 +1194,7 @@ function chartTypeId() {
 }
 
 function displayCandlesForChart(candles) {
+  if (typeof displayCandlesCached === "function") return displayCandlesCached(candles, chartTypeId());
   return transformDisplayCandles(candles, chartTypeId());
 }
 
@@ -1208,14 +1206,12 @@ function indicatorBundle(candles) {
     candles.length,
     candles.at(-1)?.start_ns,
   ].join(":");
-  if (chartFeat.indicatorCache?.key === flags) return chartFeat.indicatorCache.data;
-  const data = {
+  if (typeof indicatorBundleCached === "function") return indicatorBundleCached(candles, flags);
+  return {
     sma20: document.getElementById("ind-sma")?.checked ? computeSma(candles, 20) : null,
     ema50: document.getElementById("ind-ema")?.checked ? computeEma(candles, 50) : null,
     vwap: document.getElementById("ind-vwap")?.checked ? computeSessionVwap(candles) : null,
   };
-  chartFeat.indicatorCache = { key: flags, data };
-  return data;
 }
 
 function drawChart(snap) {
@@ -1231,7 +1227,11 @@ function drawChart(snap) {
   const { left, right, top, bottom, start, count, slot, xAt } = geom;
   const { lo, hi } = currentPriceRange(snap, candles, start, count);
   const y = (px) => top + (hi - px) / (hi - lo) * (bottom - top);
-  state.chartGeom = { ...geom, left, right, top, bottom, lo, hi, slot, start, count, candles, w, h, xAt, y };
+  const barNs = candleNs();
+  state.chartGeom = {
+    ...geom, left, right, top, bottom, lo, hi, slot, start, count, candles, w, h, xAt, y,
+    barNs, tickSize: snap.volume_profile?.tick_size || 0.25,
+  };
 
   ctx.strokeStyle = "#223044";
   ctx.fillStyle = "#8ea0b5";
@@ -1336,7 +1336,7 @@ function drawChart(snap) {
   if (layerOn("show-big") && layerOn("show-bubbles")) {
     const cacheKey = `${snap.big_trades?.length}:${visStartTs}`;
     if (!eventIndexCache || eventIndexCache.key !== cacheKey) {
-      eventIndexCache = { key: cacheKey, big: indexEventsByCandle(rawCandles, snap.big_trades, "ts_event") };
+      eventIndexCache = { key: cacheKey, big: indexEventsByCandle(rawCandles, snap.big_trades, "ts_event", barNs) };
     }
     for (let idx = Math.max(0, i0); idx <= i1; idx++) {
       const trades = eventIndexCache.big.get(idx);
@@ -1374,6 +1374,12 @@ function drawChart(snap) {
 
   if (layerOn("show-gex")) drawGexEdgeMarkers(ctx, snap, state.chartGeom);
   updateChartMeta(snap, candles, start, count);
+  const volPane = document.getElementById("vol-pane");
+  const volOn = document.getElementById("ind-volpane")?.checked;
+  if (volPane) volPane.classList.toggle("hidden", !volOn);
+  if (volPane && volOn) {
+    drawVolumePane(volPane, rawCandles, state.view.start, visibleCount(rawCandles));
+  }
   scheduleCrosshairDraw();
 }
 
@@ -2147,9 +2153,7 @@ function onChartWheel(ev) {
 
 function onPointerDown(ev) {
   if (!state.chartGeom || state.scrollLock) return;
-  if (typeof chartFeat !== "undefined" && chartFeat.tool !== "pan" && !state.scrollLock) {
-    if (handleDrawingPointer(ev, state.chartGeom, "down")) return;
-  }
+  if (typeof handleDrawingPointer === "function" && handleDrawingPointer(ev, state.chartGeom, "down")) return;
   const canvas = $("chart");
   canvas.setPointerCapture?.(ev.pointerId);
   state.view.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
@@ -2692,6 +2696,11 @@ $("symbol").onchange = async (e) => {
   releaseSnapshotMemory();
   state.symbol = e.target.value;
   if (typeof loadDrawings === "function") loadDrawings(state.symbol);
+  if (typeof loadAlerts === "function") loadAlerts(state.symbol);
+  if (typeof refreshOrderflowOnSymbolChange === "function") refreshOrderflowOnSymbolChange();
+  state.rangeTrim = null;
+  chartFeat.indicatorCache = null;
+  chartFeat.displayCandleCache = null;
   syncHeaderMini();
   state.liveSnap = null;
   state.liveStep = 0;

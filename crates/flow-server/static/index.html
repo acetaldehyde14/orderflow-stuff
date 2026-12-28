@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=17" />
+  <link rel="stylesheet" href="/styles.css?v=18" />
   <script>
     try {
       if (localStorage.getItem("flowline.headerCollapsed") === "1") {
@@ -125,10 +125,14 @@
       </details>
       <details class="more-menu">
         <summary>Workspace</summary>
-        <div class="more-body">
+        <div class="more-body workspace-body">
+          <label>Saved
+            <select id="ws-select"></select>
+          </label>
           <input id="ws-name" class="compact-input" type="text" placeholder="name" maxlength="24" />
           <button id="ws-save" type="button">Save</button>
           <button id="ws-load" type="button">Load</button>
+          <div id="alert-list" class="alert-list"></div>
           <label>Alert
             <select id="alert-type">
               <option value="price_above">Price above</option>
@@ -302,9 +306,9 @@
     </section>
   </main>
 
-  <script src="/chart-lib.js?v=17"></script>
-  <script src="/chart-features.js?v=17"></script>
-  <script src="/imprint.js?v=17"></script>
-  <script src="/app.js?v=17"></script>
+  <script src="/chart-lib.js?v=18"></script>
+  <script src="/chart-features.js?v=18"></script>
+  <script src="/imprint.js?v=18"></script>
+  <script src="/app.js?v=18"></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-/* UI features: drawings, alerts, orderflow panel, workspaces, notifications */
+/* UI features: drawings, alerts, orderflow panel, workspaces */
 "use strict";
 
 const chartFeat = {
@@ -7,22 +7,28 @@ const chartFeat = {
   selectedId: null,
   drag: null,
   alerts: [],
-  alertHistory: false,
   workspaces: {},
   orderflowOpen: false,
   orderflowTimer: null,
   orderflowInFlight: false,
-  indicatorCache: null,
+  orderflowToken: 0,
+  orderflowSymbol: null,
+  displayCandleCache: null,
   helpOpen: false,
 };
+
+function appState() {
+  return typeof state !== "undefined" ? state : null;
+}
 
 function drawingsStorageKey(symbol) {
   return `flowline.drawings.${symbol || "NQ"}`;
 }
 
 function loadDrawings(symbol) {
+  const sym = symbol || appState()?.symbol || "NQ";
   try {
-    const raw = JSON.parse(localStorage.getItem(drawingsStorageKey(symbol)) || "[]");
+    const raw = JSON.parse(localStorage.getItem(drawingsStorageKey(sym)) || "[]");
     chartFeat.drawings = Array.isArray(raw) ? raw.map(validateDrawing).filter(Boolean) : [];
   } catch {
     chartFeat.drawings = [];
@@ -30,28 +36,70 @@ function loadDrawings(symbol) {
 }
 
 function saveDrawings(symbol) {
+  const sym = symbol || appState()?.symbol || "NQ";
   try {
-    localStorage.setItem(drawingsStorageKey(symbol), JSON.stringify(chartFeat.drawings.slice(-120)));
+    localStorage.setItem(drawingsStorageKey(sym), JSON.stringify(chartFeat.drawings.slice(-120)));
   } catch {}
 }
 
 function alertsStorageKey() {
-  return "flowline.alerts";
+  return "flowline.alerts.v2";
 }
 
-function loadAlerts() {
+function loadAlerts(symbol) {
+  const sym = symbol || appState()?.symbol || "NQ";
   try {
     const raw = JSON.parse(localStorage.getItem(alertsStorageKey()) || "[]");
-    chartFeat.alerts = Array.isArray(raw) ? raw.slice(0, 40) : [];
+    const all = Array.isArray(raw) ? raw.map(validateAlert).filter(Boolean) : [];
+    chartFeat.alerts = all.filter((a) => a.symbol === sym);
   } catch {
     chartFeat.alerts = [];
   }
+  renderAlertsList();
 }
 
-function saveAlerts() {
+function persistAlerts(allAlerts) {
   try {
-    localStorage.setItem(alertsStorageKey(), JSON.stringify(chartFeat.alerts));
+    localStorage.setItem(alertsStorageKey(), JSON.stringify(allAlerts.slice(0, 200)));
   } catch {}
+}
+
+function loadAllAlertsFromStorage() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(alertsStorageKey()) || "[]");
+    return Array.isArray(raw) ? raw.map(validateAlert).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAlertsForSymbol(symbol, symbolAlerts) {
+  const sym = symbol || appState()?.symbol || "NQ";
+  const rest = loadAllAlertsFromStorage().filter((a) => a.symbol !== sym);
+  persistAlerts(rest.concat(symbolAlerts));
+}
+
+function renderAlertsList() {
+  const host = document.getElementById("alert-list");
+  if (!host) return;
+  host.replaceChildren();
+  chartFeat.alerts.forEach((a) => {
+    const row = document.createElement("div");
+    row.className = "alert-row";
+    const label = document.createElement("span");
+    label.textContent = `${a.fired ? "✓ " : ""}${a.type}${a.level != null ? ` @ ${a.level}` : ""}`;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "×";
+    del.title = "Remove alert";
+    del.onclick = () => {
+      chartFeat.alerts = chartFeat.alerts.filter((x) => x.id !== a.id);
+      saveAlertsForSymbol(a.symbol, chartFeat.alerts);
+      renderAlertsList();
+    };
+    row.append(label, del);
+    host.appendChild(row);
+  });
 }
 
 function workspacesStorageKey() {
@@ -64,12 +112,28 @@ function loadWorkspacesMap() {
   } catch {
     chartFeat.workspaces = {};
   }
+  refreshWorkspaceSelector();
 }
 
 function saveWorkspacesMap() {
   try {
     localStorage.setItem(workspacesStorageKey(), JSON.stringify(chartFeat.workspaces));
   } catch {}
+  refreshWorkspaceSelector();
+}
+
+function refreshWorkspaceSelector() {
+  const sel = document.getElementById("ws-select");
+  if (!sel) return;
+  const cur = sel.value;
+  sel.replaceChildren();
+  Object.keys(chartFeat.workspaces).sort().forEach((name) => {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  });
+  if (cur && chartFeat.workspaces[cur]) sel.value = cur;
 }
 
 function pushNotification(text) {
@@ -83,26 +147,61 @@ function pushNotification(text) {
 }
 
 function geomTsPrice(geom, mx, my) {
-  const { left, right, top, bottom, start, slot, lo, hi, candles } = geom;
-  const idx = Math.max(0, Math.min(candles.length - 1, Math.round(start + (mx - left) / slot - 0.5)));
-  const candle = candles[idx];
+  const { top, bottom, lo, hi, candles, barNs } = geom;
+  const ts = tsFromGeomX(geom, mx);
   const price = hi - (my - top) / (bottom - top) * (hi - lo);
-  const frac = (mx - left) / slot - (idx - start);
-  const bucketNs = (candles[1]?.start_ns - candles[0]?.start_ns) || 15e9;
-  const ts = candle.start_ns + Math.round(frac * bucketNs);
+  const idx = candleIndexForTs(candles, ts, barNs);
   return { ts, price, idx };
 }
 
-function drawUserDrawings(ctx, geom) {
-  const { left, right, top, bottom, xAt, y, candles, start } = geom;
-  const tsToX = (ts) => {
-    let idx = candles.findIndex((c) => c.start_ns >= ts);
-    if (idx < 0) idx = candles.length - 1;
-    const c = candles[idx];
-    const bucket = (candles[1]?.start_ns - candles[0]?.start_ns) || 15e9;
-    const frac = (ts - c.start_ns) / bucket;
-    return left + (idx - start + frac + 0.5) * geom.slot;
+function displayCandlesCached(rawCandles, chartType) {
+  const key = `${chartType}|${rawCandles?.length}|${rawCandles?.at(-1)?.start_ns}|${rawCandles?.at(-1)?.volume}`;
+  if (chartFeat.displayCandleCache?.key === key) return chartFeat.displayCandleCache.candles;
+  const candles = transformDisplayCandles(rawCandles, chartType);
+  chartFeat.displayCandleCache = { key, candles };
+  return candles;
+}
+
+function indicatorBundleCached(candles, flags) {
+  if (chartFeat.indicatorCache?.key === flags) return chartFeat.indicatorCache.data;
+  const data = {
+    sma20: document.getElementById("ind-sma")?.checked ? computeSma(candles, 20) : null,
+    ema50: document.getElementById("ind-ema")?.checked ? computeEma(candles, 50) : null,
+    vwap: document.getElementById("ind-vwap")?.checked ? computeSessionVwap(candles) : null,
   };
+  chartFeat.indicatorCache = { key: flags, data };
+  return data;
+}
+
+function hitTestDrawing(geom, mx, my) {
+  const tol = 6;
+  for (let i = chartFeat.drawings.length - 1; i >= 0; i--) {
+    const d = chartFeat.drawings[i];
+    if (d.type === "hline") {
+      const yy = geom.y(d.p0);
+      if (Math.abs(my - yy) <= tol && mx >= geom.left && mx <= geom.right) return d.id;
+    } else if (d.type === "trend" || d.type === "measure") {
+      const x0 = xFromGeomTs(geom, d.t0);
+      const y0 = geom.y(d.p0);
+      const x1 = xFromGeomTs(geom, d.t1);
+      const y1 = geom.y(d.p1);
+      const dist = pointSegDist(mx, my, x0, y0, x1, y1);
+      if (dist <= tol) return d.id;
+    }
+  }
+  return null;
+}
+
+function pointSegDist(px, py, x0, y0, x1, y1) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  if (dx === 0 && dy === 0) return Math.hypot(px - x0, py - y0);
+  const t = Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+}
+
+function drawUserDrawings(ctx, geom) {
+  const { left, right, y } = geom;
   const preview = chartFeat.drag
     ? [{
       id: "preview",
@@ -118,7 +217,7 @@ function drawUserDrawings(ctx, geom) {
     const sel = d.id === chartFeat.selectedId;
     ctx.save();
     ctx.strokeStyle = d.color;
-    ctx.lineWidth = sel ? 2 : 1.2;
+    ctx.lineWidth = sel ? 2.4 : 1.2;
     ctx.setLineDash(d.type === "hline" ? [6, 4] : []);
     if (d.type === "hline") {
       const yy = y(d.p0);
@@ -127,8 +226,8 @@ function drawUserDrawings(ctx, geom) {
       ctx.lineTo(right, yy);
       ctx.stroke();
     } else if (d.type === "trend" || d.type === "measure") {
-      const x0 = tsToX(d.t0);
-      const x1 = tsToX(d.t1);
+      const x0 = xFromGeomTs(geom, d.t0);
+      const x1 = xFromGeomTs(geom, d.t1);
       const y0 = y(d.p0);
       const y1 = y(d.p1);
       ctx.beginPath();
@@ -136,17 +235,15 @@ function drawUserDrawings(ctx, geom) {
       ctx.lineTo(x1, y1);
       ctx.stroke();
       if (d.type === "measure") {
-        const midX = (x0 + x1) / 2;
-        const midY = (y0 + y1) / 2;
-        const bars = Math.abs(d.t1 - d.t0) / ((candles[1]?.start_ns - candles[0]?.start_ns) || 15e9);
+        const bars = Math.abs(d.t1 - d.t0) / geom.barNs;
         const ticks = Math.abs(d.p1 - d.p0) / (geom.tickSize || 0.25);
         ctx.fillStyle = "#c5d4e6";
         ctx.font = "10px sans-serif";
-        ctx.fillText(`${bars.toFixed(1)} bars · ${ticks.toFixed(0)} ticks`, midX + 4, midY - 4);
+        ctx.fillText(`${bars.toFixed(1)} bars · ${ticks.toFixed(0)} ticks`, (x0 + x1) / 2 + 4, (y0 + y1) / 2 - 4);
       }
     } else if (d.type === "rect") {
-      const x0 = tsToX(Math.min(d.t0, d.t1));
-      const x1 = tsToX(Math.max(d.t0, d.t1));
+      const x0 = xFromGeomTs(geom, Math.min(d.t0, d.t1));
+      const x1 = xFromGeomTs(geom, Math.max(d.t0, d.t1));
       const y0 = y(Math.max(d.p0, d.p1));
       const y1 = y(Math.min(d.p0, d.p1));
       ctx.fillStyle = d.color + "22";
@@ -156,8 +253,8 @@ function drawUserDrawings(ctx, geom) {
       const hi = Math.max(d.p0, d.p1);
       const lo = Math.min(d.p0, d.p1);
       const levels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
-      const x0 = tsToX(d.t0);
-      const x1 = tsToX(d.t1);
+      const x0 = xFromGeomTs(geom, d.t0);
+      const x1 = xFromGeomTs(geom, d.t1);
       levels.forEach((lv) => {
         const px = hi - (hi - lo) * lv;
         const yy = y(px);
@@ -176,7 +273,7 @@ function drawUserDrawings(ctx, geom) {
 }
 
 function drawIndicatorLines(ctx, geom, series, color, dash = []) {
-  const { start, count, xAt, y, left, right } = geom;
+  const { start, count, xAt, y } = geom;
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = 1.2;
@@ -207,9 +304,10 @@ function drawVolumePane(canvas, candles, start, count) {
   const ctx = canvas.getContext("2d");
   const w = canvas.clientWidth || 900;
   const h = canvas.clientHeight || 100;
-  canvas.width = w * devicePixelRatio;
-  canvas.height = h * devicePixelRatio;
-  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  const dpr = Math.min(typeof devicePixelRatio === "number" ? devicePixelRatio : 1, 2);
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = "#0d141c";
   ctx.fillRect(0, 0, w, h);
@@ -236,47 +334,75 @@ function drawVolumePane(canvas, candles, start, count) {
   }
 }
 
-function evaluateAlerts(snap, liveOnly) {
-  if (!liveOnly || !snap) return;
-  const price = snap.last_price;
-  if (price == null) return;
-  chartFeat.alerts.forEach((a) => {
-    if (a.fired) return;
-    if (a.type === "price_above" && price >= a.level) {
-      a.fired = true;
-      pushNotification(`${snap.root} crossed above ${a.level}`);
-    } else if (a.type === "price_below" && price <= a.level) {
-      a.fired = true;
-      pushNotification(`${snap.root} crossed below ${a.level}`);
-    }
-  });
-  const sweeps = snap.sweeps || [];
-  const lastSweep = sweeps[sweeps.length - 1];
-  chartFeat.alerts.forEach((a) => {
-    if (a.fired || a.type !== "sweep") return;
-    if (lastSweep && lastSweep.ts_event > a.since) {
-      a.fired = true;
-      pushNotification(`${snap.root} new sweep ${lastSweep.direction}`);
-    }
-  });
-  const big = snap.big_trades || [];
-  const lastBig = big[big.length - 1];
-  chartFeat.alerts.forEach((a) => {
-    if (a.fired || a.type !== "big") return;
-    if (lastBig && lastBig.ts_event > a.since && lastBig.size >= (a.minSize || 40)) {
-      a.fired = true;
-      pushNotification(`${snap.root} big trade ${lastBig.size} @ ${lastBig.price}`);
-    }
-  });
-  saveAlerts();
+function fmtNyTapeTs(tsNs) {
+  if (typeof fmtNyTime === "function") return `${fmtNyTime(tsNs, true)} ET`;
+  return String(tsNs);
 }
 
-async function pollOrderflow(symbol, staticMode) {
+function evaluateAlerts(snap, activeSymbol) {
+  if (!snap || snap.root !== activeSymbol) return false;
+  let dirty = false;
+  const price = snap.last_price;
+  for (const a of chartFeat.alerts) {
+    if (a.fired || a.symbol !== activeSymbol) continue;
+    if (a.type === "price_above" && price != null && price >= a.level) {
+      a.fired = true;
+      dirty = true;
+      pushNotification(`${activeSymbol} crossed above ${a.level}`);
+    } else if (a.type === "price_below" && price != null && price <= a.level) {
+      a.fired = true;
+      dirty = true;
+      pushNotification(`${activeSymbol} crossed below ${a.level}`);
+    }
+  }
+  const sweeps = snap.sweeps || [];
+  const lastSweep = sweeps[sweeps.length - 1];
+  const big = snap.big_trades || [];
+  const lastBig = big[big.length - 1];
+  for (const a of chartFeat.alerts) {
+    if (a.fired || a.symbol !== activeSymbol) continue;
+    if (a.type === "sweep" && lastSweep && lastSweep.ts_event > a.since) {
+      a.fired = true;
+      dirty = true;
+      pushNotification(`${activeSymbol} new sweep ${lastSweep.direction}`);
+    } else if (a.type === "big" && lastBig && lastBig.ts_event > a.since && lastBig.size >= (a.minSize || 40)) {
+      a.fired = true;
+      dirty = true;
+      pushNotification(`${activeSymbol} big trade ${lastBig.size} @ ${lastBig.price}`);
+    }
+  }
+  if (dirty) {
+    saveAlertsForSymbol(activeSymbol, chartFeat.alerts);
+    renderAlertsList();
+  }
+  return dirty;
+}
+
+function renderStaticOrderflowFallback(host, snap) {
+  host.replaceChildren();
+  const note = document.createElement("p");
+  note.className = "note";
+  note.textContent = "Depth requires the Flowline server. Recent big trades:";
+  host.appendChild(note);
+  const tape = document.createElement("div");
+  tape.className = "of-tape";
+  (snap?.big_trades || []).slice(-40).reverse().forEach((t) => {
+    const row = document.createElement("div");
+    row.className = `of-row ${t.side === "buy" ? "buy" : t.side === "sell" ? "sell" : ""}`;
+    row.textContent = `${fmtNyTapeTs(t.ts_event)} ${Number(t.price).toFixed(2)} · ${t.size} ${t.side || ""}`;
+    tape.appendChild(row);
+  });
+  host.appendChild(tape);
+}
+
+async function pollOrderflow(symbol, staticMode, snap) {
   if (!chartFeat.orderflowOpen || document.hidden || chartFeat.orderflowInFlight) return;
   const host = document.getElementById("orderflow-body");
   if (!host) return;
+  const token = ++chartFeat.orderflowToken;
+  chartFeat.orderflowSymbol = symbol;
   if (staticMode) {
-    host.textContent = "Depth requires the Flowline server. Showing recent big trades as a fallback.";
+    renderStaticOrderflowFallback(host, snap || appState()?.snapshot);
     return;
   }
   chartFeat.orderflowInFlight = true;
@@ -284,9 +410,10 @@ async function pollOrderflow(symbol, staticMode) {
     const res = await fetch(`/api/orderflow?symbol=${encodeURIComponent(symbol)}&depth=10&trades=100`);
     if (!res.ok) throw new Error(String(res.status));
     const data = await res.json();
+    if (token !== chartFeat.orderflowToken || symbol !== chartFeat.orderflowSymbol) return;
     renderOrderflow(host, data);
   } catch {
-    host.textContent = "Order flow unavailable. Start Flowline serve for DOM depth.";
+    if (token === chartFeat.orderflowToken) host.textContent = "Order flow unavailable. Start Flowline serve for DOM depth.";
   } finally {
     chartFeat.orderflowInFlight = false;
   }
@@ -328,12 +455,17 @@ function renderOrderflow(host, data) {
   (data.trades || []).forEach((t) => {
     const row = document.createElement("div");
     row.className = `of-row ${t.side || "none"}`;
-    const ts = new Date(Number(t.ts) / 1e6).toISOString().slice(11, 23);
-    row.textContent = `${ts} ${Number(t.price).toFixed(2)} · ${t.size}`;
+    row.textContent = `${fmtNyTapeTs(Number(t.ts))} ${Number(t.price).toFixed(2)} · ${t.size}`;
     tape.appendChild(row);
   });
   grid.append(ladder, tape);
   host.appendChild(grid);
+}
+
+function refreshOrderflowOnSymbolChange() {
+  if (!chartFeat.orderflowOpen) return;
+  const st = appState();
+  pollOrderflow(st?.symbol || "NQ", st?.staticMode, st?.snapshot);
 }
 
 function toggleOrderflowPanel(open) {
@@ -343,53 +475,74 @@ function toggleOrderflowPanel(open) {
   if (chartFeat.orderflowTimer) clearInterval(chartFeat.orderflowTimer);
   chartFeat.orderflowTimer = null;
   if (open) {
-    pollOrderflow(window.state?.symbol || "NQ", window.state?.staticMode);
+    const st = appState();
+    pollOrderflow(st?.symbol || "NQ", st?.staticMode, st?.snapshot);
     chartFeat.orderflowTimer = setInterval(() => {
-      pollOrderflow(window.state?.symbol || "NQ", window.state?.staticMode);
+      const s = appState();
+      pollOrderflow(s?.symbol || "NQ", s?.staticMode, s?.snapshot);
     }, 500);
   }
 }
 
+function applyWorkspaceToUi(ws) {
+  const chartType = document.getElementById("chart-type");
+  if (chartType) chartType.value = ws.chartType;
+  try { localStorage.setItem("flowline.chartType", ws.chartType); } catch {}
+  ["ind-sma", "ind-ema", "ind-vwap", "ind-volpane"].forEach((id, i) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const on = [ws.indicators.sma20, ws.indicators.ema50, ws.indicators.vwap, ws.indicators.volPane][i];
+    el.checked = on;
+    try { localStorage.setItem(`flowline.${id}`, on ? "1" : "0"); } catch {}
+  });
+  for (const [id, on] of Object.entries(ws.layers || {})) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.checked = on;
+      try { localStorage.setItem(`flowline.${id}`, on ? "1" : "0"); } catch {}
+    }
+  }
+  if (typeof imprintState !== "undefined" && document.getElementById("imprint-type")) {
+    imprintState.type = ws.imprintType;
+    document.getElementById("imprint-type").value = ws.imprintType;
+  }
+  if (ws.drawings?.length) {
+    chartFeat.drawings = ws.drawings;
+    saveDrawings(appState()?.symbol);
+  }
+  chartFeat.indicatorCache = null;
+  chartFeat.displayCandleCache = null;
+}
+
 function bindFeatureControls() {
-  const toolSelect = document.getElementById("draw-tool");
-  if (toolSelect) {
-    toolSelect.onchange = () => {
-      chartFeat.tool = toolSelect.value || "pan";
-    };
-  }
-  const clearBtn = document.getElementById("draw-clear");
-  if (clearBtn) {
-    clearBtn.onclick = () => {
-      chartFeat.drawings = [];
-      saveDrawings(window.state?.symbol);
-      if (typeof scheduleDraw === "function") scheduleDraw();
-    };
-  }
-  const delBtn = document.getElementById("draw-delete");
-  if (delBtn) {
-    delBtn.onclick = () => {
-      if (!chartFeat.selectedId) return;
-      chartFeat.drawings = chartFeat.drawings.filter((d) => d.id !== chartFeat.selectedId);
-      chartFeat.selectedId = null;
-      saveDrawings(window.state?.symbol);
-      if (typeof scheduleDraw === "function") scheduleDraw();
-    };
-  }
-  const ofBtn = document.getElementById("toggle-orderflow");
-  if (ofBtn) {
-    ofBtn.onclick = () => toggleOrderflowPanel(!chartFeat.orderflowOpen);
-  }
+  document.getElementById("draw-tool")?.addEventListener("change", (ev) => {
+    chartFeat.tool = ev.target.value || "pan";
+  });
+  document.getElementById("draw-clear")?.addEventListener("click", () => {
+    chartFeat.drawings = [];
+    saveDrawings(appState()?.symbol);
+    if (typeof scheduleDraw === "function") scheduleDraw();
+  });
+  document.getElementById("draw-delete")?.addEventListener("click", () => {
+    if (!chartFeat.selectedId) return;
+    chartFeat.drawings = chartFeat.drawings.filter((d) => d.id !== chartFeat.selectedId);
+    chartFeat.selectedId = null;
+    saveDrawings(appState()?.symbol);
+    if (typeof scheduleDraw === "function") scheduleDraw();
+  });
+  document.getElementById("toggle-orderflow")?.addEventListener("click", () => toggleOrderflowPanel(!chartFeat.orderflowOpen));
   const chartType = document.getElementById("chart-type");
   if (chartType) {
     try {
       const stored = localStorage.getItem("flowline.chartType");
       if (stored) chartType.value = stored;
     } catch {}
-    chartType.onchange = () => {
+    chartType.addEventListener("change", () => {
       try { localStorage.setItem("flowline.chartType", chartType.value); } catch {}
       chartFeat.indicatorCache = null;
+      chartFeat.displayCandleCache = null;
       if (typeof scheduleDraw === "function") scheduleDraw();
-    };
+    });
   }
   ["ind-sma", "ind-ema", "ind-vwap", "ind-volpane"].forEach((id) => {
     const el = document.getElementById(id);
@@ -399,97 +552,108 @@ function bindFeatureControls() {
       if (stored === "0") el.checked = false;
       if (stored === "1") el.checked = true;
     } catch {}
-    el.onchange = () => {
+    el.addEventListener("change", () => {
       try { localStorage.setItem(`flowline.${id}`, el.checked ? "1" : "0"); } catch {}
       chartFeat.indicatorCache = null;
       const volPane = document.getElementById("vol-pane");
       if (id === "ind-volpane" && volPane) volPane.classList.toggle("hidden", !el.checked);
-      if (typeof redraw === "function") redraw();
-    };
+      if (typeof scheduleDraw === "function") scheduleDraw();
+    });
   });
-  const wsSave = document.getElementById("ws-save");
-  if (wsSave) {
-    wsSave.onclick = () => {
-      const nameEl = document.getElementById("ws-name");
-      const name = (nameEl?.value || "Default").trim();
-      const layers = {};
-      document.querySelectorAll(".layer-toggles input[type=checkbox]").forEach((el) => {
-        layers[el.id] = el.checked;
-      });
-      const ws = validateWorkspace({
-        name,
-        chartType: document.getElementById("chart-type")?.value,
-        indicators: {
-          sma20: document.getElementById("ind-sma")?.checked,
-          ema50: document.getElementById("ind-ema")?.checked,
-          vwap: document.getElementById("ind-vwap")?.checked,
-          volPane: document.getElementById("ind-volpane")?.checked,
-        },
-        layers,
-        barSecs: window.state?.barSecs,
-        range: window.state?.range,
-        imprintType: typeof imprintState !== "undefined" ? imprintState.type : "off",
-      });
-      if (!ws) return;
-      loadWorkspacesMap();
-      chartFeat.workspaces[name] = ws;
-      saveWorkspacesMap();
-      pushNotification(`Saved workspace “${name}”`);
-    };
-  }
-  const wsLoad = document.getElementById("ws-load");
-  if (wsLoad) {
-    wsLoad.onclick = () => {
-      const name = document.getElementById("ws-name")?.value?.trim();
-      loadWorkspacesMap();
-      const ws = validateWorkspace(chartFeat.workspaces[name]);
-      if (!ws) {
-        pushNotification("Workspace not found");
-        return;
-      }
-      if (document.getElementById("chart-type")) document.getElementById("chart-type").value = ws.chartType;
-      document.getElementById("ind-sma").checked = ws.indicators.sma20;
-      document.getElementById("ind-ema").checked = ws.indicators.ema50;
-      document.getElementById("ind-vwap").checked = ws.indicators.vwap;
-      document.getElementById("ind-volpane").checked = ws.indicators.volPane;
-      for (const [id, on] of Object.entries(ws.layers)) {
-        const el = document.getElementById(id);
-        if (el) el.checked = on;
-      }
-      if (typeof imprintState !== "undefined" && $("imprint-type")) {
-        imprintState.type = ws.imprintType;
-        $("imprint-type").value = ws.imprintType;
-      }
-      window.state.range = ws.range;
-      window.state.barSecs = ws.barSecs;
-      if (typeof loadHistory === "function") loadHistory(ws.range);
-      pushNotification(`Loaded workspace “${ws.name}”`);
-    };
-  }
-  const alertAdd = document.getElementById("alert-add");
-  if (alertAdd) {
-    alertAdd.onclick = () => {
-      const type = document.getElementById("alert-type")?.value || "price_above";
-      const level = Number(document.getElementById("alert-level")?.value);
-      const minSize = Number(document.getElementById("alert-minsize")?.value) || 40;
-      const since = window.state?.snapshot?.last_ts || Date.now() * 1e6;
-      if ((type === "price_above" || type === "price_below") && !Number.isFinite(level)) return;
-      chartFeat.alerts.push({ type, level, minSize, since, fired: false });
-      saveAlerts();
-      pushNotification("Alert added");
-    };
-  }
-  const helpBtn = document.getElementById("help-btn");
-  const helpPanel = document.getElementById("help-panel");
-  if (helpBtn && helpPanel) {
-    helpBtn.onclick = () => {
-      chartFeat.helpOpen = !chartFeat.helpOpen;
-      helpPanel.classList.toggle("hidden", !chartFeat.helpOpen);
-    };
-  }
+  document.getElementById("ws-save")?.addEventListener("click", () => {
+    const name = (document.getElementById("ws-name")?.value || "Default").trim();
+    const layers = {};
+    document.querySelectorAll(".layer-toggles input[type=checkbox]").forEach((el) => {
+      layers[el.id] = el.checked;
+    });
+    const st = appState();
+    const ws = validateWorkspace({
+      name,
+      chartType: document.getElementById("chart-type")?.value,
+      indicators: {
+        sma20: document.getElementById("ind-sma")?.checked,
+        ema50: document.getElementById("ind-ema")?.checked,
+        vwap: document.getElementById("ind-vwap")?.checked,
+        volPane: document.getElementById("ind-volpane")?.checked,
+      },
+      layers,
+      drawings: chartFeat.drawings,
+      barSecs: st?.barSecs,
+      range: st?.range,
+      imprintType: typeof imprintState !== "undefined" ? imprintState.type : "off",
+    });
+    if (!ws) return;
+    loadWorkspacesMap();
+    chartFeat.workspaces[name] = ws;
+    saveWorkspacesMap();
+    pushNotification(`Saved workspace “${name}”`);
+  });
+  document.getElementById("ws-load")?.addEventListener("click", () => {
+    const name = document.getElementById("ws-select")?.value
+      || document.getElementById("ws-name")?.value?.trim();
+    loadWorkspacesMap();
+    const ws = validateWorkspace(chartFeat.workspaces[name]);
+    if (!ws) {
+      pushNotification("Workspace not found");
+      return;
+    }
+    applyWorkspaceToUi(ws);
+    const st = appState();
+    if (st) {
+      st.range = ws.range;
+      st.barSecs = ws.barSecs;
+    }
+    if (typeof loadHistory === "function") loadHistory(ws.range);
+    pushNotification(`Loaded workspace “${ws.name}”`);
+  });
+  document.getElementById("ws-select")?.addEventListener("change", (ev) => {
+    const nameEl = document.getElementById("ws-name");
+    if (nameEl) nameEl.value = ev.target.value;
+  });
+  document.getElementById("alert-add")?.addEventListener("click", () => {
+    const st = appState();
+    const sym = st?.symbol || "NQ";
+    const type = document.getElementById("alert-type")?.value || "price_above";
+    const level = Number(document.getElementById("alert-level")?.value);
+    const minSize = Number(document.getElementById("alert-minsize")?.value) || 40;
+    const since = st?.snapshot?.last_ts || Date.now() * 1e6;
+    if ((type === "price_above" || type === "price_below") && !Number.isFinite(level)) return;
+    const alert = validateAlert({
+      id: `a${Date.now()}`,
+      symbol: sym,
+      type,
+      level,
+      minSize,
+      since,
+      fired: false,
+    });
+    if (!alert) return;
+    chartFeat.alerts.push(alert);
+    saveAlertsForSymbol(sym, chartFeat.alerts);
+    renderAlertsList();
+    pushNotification("Alert added");
+  });
+  document.getElementById("help-btn")?.addEventListener("click", () => {
+    const helpPanel = document.getElementById("help-panel");
+    if (!helpPanel) return;
+    chartFeat.helpOpen = !chartFeat.helpOpen;
+    helpPanel.classList.toggle("hidden", !chartFeat.helpOpen);
+  });
 }
 
 function handleDrawingPointer(ev, geom, phase) {
+  const st = appState();
+  if (chartFeat.tool === "pan" && phase === "down" && geom) {
+    const { mx, my } = typeof canvasPoint === "function" ? canvasPoint(ev) : { mx: 0, my: 0 };
+    const hit = hitTestDrawing(geom, mx, my);
+    if (hit) {
+      chartFeat.selectedId = hit;
+      if (typeof scheduleDraw === "function") scheduleDraw();
+      return true;
+    }
+    chartFeat.selectedId = null;
+    return false;
+  }
   if (chartFeat.tool === "pan" || !geom) return false;
   const { mx, my } = typeof canvasPoint === "function" ? canvasPoint(ev) : { mx: 0, my: 0 };
   const anchor = geomTsPrice(geom, mx, my);
@@ -523,7 +687,7 @@ function handleDrawingPointer(ev, geom, phase) {
     if (d) {
       chartFeat.drawings.push(d);
       chartFeat.selectedId = d.id;
-      saveDrawings(window.state?.symbol);
+      saveDrawings(st?.symbol);
     }
     if (typeof scheduleDraw === "function") scheduleDraw();
     return true;
@@ -561,11 +725,18 @@ function bindKeyboardShortcuts() {
       }
     }
   });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    if (typeof drawPendingWhileHidden !== "undefined" && drawPendingWhileHidden && typeof scheduleDraw === "function") {
+      drawPendingWhileHidden = false;
+      scheduleDraw();
+    } else if (typeof scheduleDraw === "function") scheduleDraw();
+  });
 }
 
 function initChartFeatures(symbol) {
   loadDrawings(symbol);
-  loadAlerts();
+  loadAlerts(symbol);
   loadWorkspacesMap();
   bindFeatureControls();
   bindKeyboardShortcuts();

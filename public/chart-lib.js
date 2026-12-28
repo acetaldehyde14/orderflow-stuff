@@ -1,6 +1,13 @@
 /* Pure chart helpers — no DOM. Used by app.js and Node tests. */
 "use strict";
 
+const NY_SESSION_FMT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
 function isTypingTarget(el) {
   if (!el || el === document.body) return false;
   const tag = (el.tagName || "").toLowerCase();
@@ -103,53 +110,40 @@ function computeEma(candles, period) {
 }
 
 function nySessionKey(startNs) {
-  const d = new Date(startNs / 1e6);
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  });
-  const parts = fmt.formatToParts(d);
+  const parts = NY_SESSION_FMT.formatToParts(new Date(startNs / 1e6));
   const get = (t) => parts.find((p) => p.type === t)?.value || "";
   return `${get("year")}-${get("month")}-${get("day")}`;
 }
 
 function computeSessionVwap(candles) {
-  const vwap = new Array((candles || []).length).fill(null);
-  const upper1 = vwap.slice();
-  const lower1 = vwap.slice();
-  const upper2 = vwap.slice();
-  const lower2 = vwap.slice();
+  const n = (candles || []).length;
+  const vwap = new Array(n).fill(null);
+  const upper1 = new Array(n).fill(null);
+  const lower1 = new Array(n).fill(null);
+  const upper2 = new Array(n).fill(null);
+  const lower2 = new Array(n).fill(null);
   let session = null;
   let sumPv = 0;
   let sumV = 0;
-  const pvList = [];
-  const vList = [];
-  for (let i = 0; i < (candles || []).length; i++) {
+  let sumTp2V = 0;
+  for (let i = 0; i < n; i++) {
     const c = candles[i];
     const key = nySessionKey(c.start_ns);
     if (key !== session) {
       session = key;
       sumPv = 0;
       sumV = 0;
-      pvList.length = 0;
-      vList.length = 0;
+      sumTp2V = 0;
     }
     const tp = (c.high + c.low + c.close) / 3;
     const vol = Math.max(0, c.volume || 0);
     sumPv += tp * vol;
+    sumTp2V += tp * tp * vol;
     sumV += vol;
-    pvList.push(tp * vol);
-    vList.push(vol);
     if (sumV > 0) {
       const mean = sumPv / sumV;
-      let varNum = 0;
-      for (let j = 0; j < pvList.length; j++) {
-        const diff = pvList[j] / Math.max(1, vList[j]) - mean;
-        varNum += vList[j] * diff * diff;
-      }
-      const stdev = Math.sqrt(varNum / sumV);
+      const variance = Math.max(0, sumTp2V / sumV - mean * mean);
+      const stdev = Math.sqrt(variance);
       vwap[i] = mean;
       upper1[i] = mean + stdev;
       lower1[i] = mean - stdev;
@@ -167,40 +161,108 @@ function rangeWindowMeta(candles, lastTs, hours, limit) {
   return { startNs, first };
 }
 
-function trimSnapshotIncremental(snap, range, hours, limit, prev) {
-  if (!snap) return snap;
+function filterEventsInRange(arr, startNs, key = "ts_event") {
+  const src = arr || [];
+  if (!src.length) return src;
+  return src.filter((e) => (e[key] ?? e.ts_event) >= startNs);
+}
+
+function buildRangedSnapshotView(snap, startNs, first) {
   const candles = snap.candles || [];
-  if (!candles.length) return snap;
-  const last = snap.last_ts || candles.at(-1).start_ns;
-  const meta = rangeWindowMeta(candles, last, hours, limit);
-  const keep = (ts) => ts >= meta.startNs;
-  let first = meta.first;
-  if (prev && prev.startNs === meta.startNs && prev.snap === snap && first >= prev.first && first <= prev.first + 3) {
-    first = prev.first;
-    while (first < candles.length && candles[first].start_ns < meta.startNs) first++;
-    if (first === prev.first) {
-      return prev.view;
-    }
-  }
   const next = { ...snap, candles: first ? candles.slice(first) : candles };
-  const filterTail = (arr, key) => {
-    const src = arr || [];
-    if (!src.length) return src;
-    const lo = src.length > 200 ? src.length - 200 : 0;
-    if (src[lo]?.[key] != null && keep(src[lo][key])) return src.slice(lo);
-    return src.filter((e) => keep(e[key]));
-  };
-  next.sweeps = filterTail(snap.sweeps, "ts_event");
-  next.absorptions = filterTail(snap.absorptions, "ts_event");
+  const keep = (ts) => ts >= startNs;
+  next.sweeps = filterEventsInRange(snap.sweeps, startNs);
+  next.absorptions = filterEventsInRange(snap.absorptions, startNs);
   next.sweep_absorptions = (snap.sweep_absorptions || []).filter(
     (e) => e.zone_end_ns == null || keep(e.zone_end_ns) || keep(e.ts_event),
   );
-  next.confluence = filterTail(snap.confluence, "ts_event");
-  next.big_trades = filterTail(snap.big_trades, "ts_event");
+  next.confluence = filterEventsInRange(snap.confluence, startNs);
+  next.big_trades = filterEventsInRange(snap.big_trades, startNs);
   const tape = snap.options_flow || [];
-  next.options_flow = tape.length && tape[0].ts_event < meta.startNs ? tape.filter((e) => keep(e.ts_event)) : tape;
-  const view = { snap, startNs: meta.startNs, first, view: next, hours, limit, candleLen: candles.length };
-  return view;
+  next.options_flow = tape.some((e) => !keep(e.ts_event)) ? tape.filter((e) => keep(e.ts_event)) : tape;
+  return next;
+}
+
+function trimSnapshotIncremental(snap, range, hours, limit, prev) {
+  if (!snap) return null;
+  const candles = snap.candles || [];
+  if (!candles.length) return { snap, startNs: 0, first: 0, view: snap, hours, limit, candleLen: 0, range };
+  const last = snap.last_ts || candles.at(-1).start_ns;
+  const meta = rangeWindowMeta(candles, last, hours, limit);
+  const candleLen = candles.length;
+  if (
+    prev && prev.snap === snap && prev.range === range && prev.startNs === meta.startNs
+    && prev.first === meta.first && prev.candleLen === candleLen
+  ) {
+    return prev;
+  }
+  if (
+    prev && prev.snap === snap && prev.range === range && prev.startNs === meta.startNs
+    && prev.first === meta.first && prev.candleLen < candleLen && prev.view
+  ) {
+    const view = buildRangedSnapshotView(snap, meta.startNs, meta.first);
+    return { snap, startNs: meta.startNs, first: meta.first, view, hours, limit, candleLen, range };
+  }
+  const view = buildRangedSnapshotView(snap, meta.startNs, meta.first);
+  return { snap, startNs: meta.startNs, first: meta.first, view, hours, limit, candleLen, range };
+}
+
+function trimArrHeadInPlace(arr, startNs, key = "ts_event") {
+  if (!arr?.length) return 0;
+  let i = 0;
+  while (i < arr.length && (arr[i][key] ?? 0) < startNs) i++;
+  if (i > 0) arr.splice(0, i);
+  return i;
+}
+
+function trimBaseSnapshotToRange(snap, hours, limit) {
+  if (!snap?.candles?.length) return null;
+  const candles = snap.candles;
+  const last = snap.last_ts || candles.at(-1).start_ns;
+  const { startNs, first } = rangeWindowMeta(candles, last, hours, limit);
+  if (first > 0) snap.candles = candles.slice(first);
+  trimArrHeadInPlace(snap.sweeps, startNs);
+  trimArrHeadInPlace(snap.absorptions, startNs);
+  trimArrHeadInPlace(snap.big_trades, startNs);
+  trimArrHeadInPlace(snap.confluence, startNs);
+  trimArrHeadInPlace(snap.options_flow, startNs);
+  if (snap.sweep_absorptions?.length) {
+    snap.sweep_absorptions = snap.sweep_absorptions.filter(
+      (e) => e.zone_end_ns == null || e.zone_end_ns >= startNs || e.ts_event >= startNs,
+    );
+  }
+  if (snap.candles.length > 45000) snap.candles.splice(0, snap.candles.length - 45000);
+  return { startNs, first: 0 };
+}
+
+function candleIndexForTs(candles, ts, barNs) {
+  if (!candles?.length) return 0;
+  let lo = 0;
+  let hi = candles.length - 1;
+  let idx = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].start_ns <= ts) {
+      idx = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return idx;
+}
+
+function tsFromGeomX(geom, mx) {
+  const { candles, start, slot, left, barNs } = geom;
+  const frac = (mx - left) / slot + start - 0.5;
+  const idx = Math.max(0, Math.min(candles.length - 1, Math.floor(frac)));
+  const local = frac - idx;
+  return candles[idx].start_ns + local * barNs;
+}
+
+function xFromGeomTs(geom, ts) {
+  const { candles, start, slot, left, barNs } = geom;
+  const idx = candleIndexForTs(candles, ts, barNs);
+  const frac = (ts - candles[idx].start_ns) / barNs;
+  return left + (idx - start + frac + 0.5) * slot;
 }
 
 function clusterBubblesHashed(items, tick) {
@@ -211,7 +273,7 @@ function clusterBubblesHashed(items, tick) {
     const bucket = Math.round(item.price / (tick * 2));
     const key = `${item.idx}|${item.kind}|${item.side}|${bucket}`;
     const hit = keyMap.get(key);
-    if (hit && Math.abs(hit.price - item.price) <= tick * 2) {
+    if (hit && Math.abs(hit.price - item.price) <= tick * 2 && hit.kind === item.kind) {
       const total = hit.size + item.size;
       hit.price = (hit.price * hit.size + item.price * item.size) / Math.max(1, total);
       hit.size = total;
@@ -237,26 +299,14 @@ function clusterBubblesHashed(items, tick) {
   return merged;
 }
 
-function indexEventsByCandle(candles, events, tsKey) {
+function indexEventsByCandle(candles, events, tsKey, barNs = 15e9) {
   const map = new Map();
   if (!candles?.length) return map;
-  const bucketNs = candles.length > 1
-    ? Math.max(1, candles[1].start_ns - candles[0].start_ns)
-    : 15e9;
+  const bucketNs = Math.max(1, barNs);
   for (const ev of events || []) {
     const ts = ev[tsKey];
     if (ts == null) continue;
-    let lo = 0;
-    let hi = candles.length - 1;
-    let idx = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (candles[mid].start_ns <= ts) {
-        idx = mid;
-        lo = mid + 1;
-      } else hi = mid - 1;
-    }
-    if (idx < 0) continue;
+    const idx = candleIndexForTs(candles, ts, bucketNs);
     const start = candles[idx].start_ns;
     if (ts > start + bucketNs * 2) continue;
     if (!map.has(idx)) map.set(idx, []);
@@ -278,11 +328,15 @@ function validateWorkspace(raw) {
   if (raw.layers && typeof raw.layers === "object") {
     for (const [k, v] of Object.entries(raw.layers)) layers[k] = !!v;
   }
+  const drawings = Array.isArray(raw.drawings)
+    ? raw.drawings.map(validateDrawing).filter(Boolean)
+    : undefined;
   return {
     name: String(raw.name || "Workspace").slice(0, 40),
     chartType,
     indicators,
     layers,
+    drawings,
     barSecs: Number(raw.barSecs) || 15,
     range: String(raw.range || "1d"),
     imprintType: String(raw.imprintType || "off"),
@@ -294,7 +348,7 @@ function validateDrawing(raw) {
   const types = ["hline", "trend", "rect", "fib", "measure"];
   if (!types.includes(raw.type)) return null;
   if (!Number.isFinite(raw.t0) || !Number.isFinite(raw.p0)) return null;
-  const d = {
+  return {
     id: String(raw.id || `d${Date.now()}`),
     type: raw.type,
     t0: raw.t0,
@@ -303,7 +357,21 @@ function validateDrawing(raw) {
     p1: Number.isFinite(raw.p1) ? raw.p1 : raw.p0,
     color: String(raw.color || "#5aa7ff").slice(0, 16),
   };
-  return d;
+}
+
+function validateAlert(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const types = ["price_above", "price_below", "big", "sweep"];
+  if (!types.includes(raw.type)) return null;
+  return {
+    id: String(raw.id || `a${Date.now()}`),
+    symbol: String(raw.symbol || "NQ").slice(0, 8),
+    type: raw.type,
+    level: Number.isFinite(raw.level) ? raw.level : null,
+    minSize: Number.isFinite(raw.minSize) ? raw.minSize : 40,
+    since: Number.isFinite(raw.since) ? raw.since : 0,
+    fired: !!raw.fired,
+  };
 }
 
 if (typeof module !== "undefined") {
@@ -317,11 +385,19 @@ if (typeof module !== "undefined") {
     computeSma,
     computeEma,
     computeSessionVwap,
+    nySessionKey,
     rangeWindowMeta,
+    filterEventsInRange,
+    buildRangedSnapshotView,
     trimSnapshotIncremental,
+    trimBaseSnapshotToRange,
+    candleIndexForTs,
+    tsFromGeomX,
+    xFromGeomTs,
     clusterBubblesHashed,
     indexEventsByCandle,
     validateWorkspace,
     validateDrawing,
+    validateAlert,
   };
 }

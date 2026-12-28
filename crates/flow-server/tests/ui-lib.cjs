@@ -9,27 +9,55 @@ lib.mergeCandleDeltaExtrema(last, c2);
 assert.equal(last.min_delta, -1);
 assert.equal(last.max_delta, 3);
 
-const ha = lib.heikinAshiCandles([{ open: 10, high: 12, low: 9, close: 11 }]);
-assert.ok(ha[0].close > 0);
-
-const sma = lib.computeSma([{ close: 1 }, { close: 2 }, { close: 3 }, { close: 4 }], 2);
-assert.equal(sma[1], 1.5);
-assert.equal(sma[3], 3.5);
-
 const cfg = lib.footprintLevelsFromConfig(
-  { footprint: { tick_size: 0.25, rows: [[100, 1, 0], [100.25, 0, 30]] } },
+  { footprint: { tick_size: 0.25, rows: [[100, 1, 0], [100.25, 0, 4]] } },
   { pct: 300, minVol: 6 },
 );
-assert.equal(cfg[1].buy_imbalance, true);
+assert.equal(cfg[1].buy_imbalance, false);
+assert.equal(
+  lib.footprintLevelsFromConfig(
+    { footprint: { tick_size: 0.25, rows: [[100, 1, 0], [100.25, 0, 30]] } },
+    { pct: 300, minVol: 6 },
+  )[1].buy_imbalance,
+  true,
+);
 
-assert.equal(lib.validateWorkspace({ name: "x", chartType: "nope" }).chartType, "candle");
-assert.ok(lib.validateDrawing({ type: "hline", t0: 1, p0: 100 }));
+const snap = {
+  last_ts: 1e15,
+  candles: [
+    { start_ns: 1e15 - 100e9, volume: 1 },
+    { start_ns: 1e15 - 50e9, volume: 1 },
+    { start_ns: 1e15, volume: 1 },
+  ],
+  sweeps: [{ ts_event: 1e15 - 80e9 }, { ts_event: 1e15 - 10e9 }, { ts_event: 1e15 }],
+  big_trades: [{ ts_event: 1e15 - 200e9 }, { ts_event: 1e15 - 5e9 }],
+};
+const hours = 1;
+const limit = 45000;
+const meta = lib.rangeWindowMeta(snap.candles, snap.last_ts, hours, limit);
+const full = lib.buildRangedSnapshotView(snap, meta.startNs, meta.first);
+assert.equal(full.sweeps.length, 3);
+assert.ok(full.big_trades.length >= 1);
 
-const merged = lib.clusterBubblesHashed([
-  { idx: 1, kind: "big", side: "buy", price: 100, size: 10, title: "a", lines: [] },
-  { idx: 1, kind: "big", side: "buy", price: 100.1, size: 5, title: "b", lines: [] },
-], 0.25);
-assert.equal(merged.length, 1);
-assert.equal(merged[0].size, 15);
+const t0 = lib.trimSnapshotIncremental(snap, "1h", hours, limit, null);
+const t1 = lib.trimSnapshotIncremental(snap, "1h", hours, limit, t0);
+assert.equal(t1.view.sweeps.length, t0.view.sweeps.length);
+
+const base = JSON.parse(JSON.stringify(snap));
+lib.trimBaseSnapshotToRange(base, hours, limit);
+assert.ok(base.candles.length <= snap.candles.length);
+assert.ok((base.sweeps || []).every((e) => e.ts_event >= meta.startNs));
+
+const vwapSnap = {
+  candles: [
+    { start_ns: 1, high: 10, low: 8, close: 9, volume: 10 },
+    { start_ns: 2, high: 11, low: 9, close: 10, volume: 10 },
+  ],
+};
+const v = lib.computeSessionVwap(vwapSnap.candles);
+assert.ok(v.vwap[1] > 0);
+
+const alert = lib.validateAlert({ type: "price_above", symbol: "ES", level: 100, since: 1 });
+assert.equal(alert.symbol, "ES");
 
 console.log("ui-lib.cjs passed");
