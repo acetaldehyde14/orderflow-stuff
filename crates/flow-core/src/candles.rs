@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +39,7 @@ pub struct CandleBuilder {
     tick_size: f64,
     footprint_cfg: FootprintConfig,
     current: Option<WorkingCandle>,
-    finished: VecDeque<Candle>,
+    finished: VecDeque<Arc<Candle>>,
     retained_volume: u64,
     cvd: i64,
     max_bars: usize,
@@ -181,7 +182,7 @@ impl CandleBuilder {
                 max_delta: cur.max_delta,
                 footprint,
             };
-            self.finished.push_back(candle);
+            self.finished.push_back(Arc::new(candle));
             while self.finished.len() > self.max_bars {
                 if let Some(old) = self.finished.pop_front() {
                     self.retained_volume -= old.volume;
@@ -211,9 +212,14 @@ impl CandleBuilder {
         let skip_finished = self.finished.len().saturating_sub(finished_take);
         let mut out = Vec::with_capacity(take);
         if extra == 1 && take > self.finished.len() {
-            out.extend(self.finished.iter().cloned());
+            out.extend(self.finished.iter().map(|c| (**c).clone()));
         } else {
-            out.extend(self.finished.iter().skip(skip_finished).cloned());
+            out.extend(
+                self.finished
+                    .iter()
+                    .skip(skip_finished)
+                    .map(|c| (**c).clone()),
+            );
         }
         if extra == 1 && out.len() < take {
             if let Some(cur) = &self.current {
@@ -251,13 +257,14 @@ impl CandleBuilder {
         // Late / out-of-order print: keep it on the matching finished bar when
         // that bar is still the latest closed bucket; otherwise ignore so the
         // active live candle is not rewritten backward.
-        let Some(last) = self.finished.back_mut() else {
+        let Some(last_arc) = self.finished.back_mut() else {
             return;
         };
-        if last.start_ns != start {
+        if last_arc.start_ns != start {
             return;
         }
         self.retained_volume += u64::from(trade.size);
+        let last = Arc::make_mut(last_arc);
         Self::apply_trade_to_finished(last, trade, side, self.tick_size);
         match side {
             Side::Buy => {
@@ -335,8 +342,8 @@ pub fn parse_bar_secs(value: &str) -> Option<u32> {
 }
 
 /// Re-bucket finished candles into `bar_secs` bars by summing OHLCV, delta,
-/// CVD, and footprint bid/ask cells. Sub-source intervals cannot be split, so
-/// the original series is returned when `bar_secs` is finer than the input.
+/// CVD, and footprint bid/ask cells. Sub-source intervals cannot be split;
+/// callers should only request widths that are multiples of the native bar.
 pub fn aggregate_candles(candles: &[Candle], bar_secs: u32) -> Vec<Candle> {
     if candles.is_empty() {
         return Vec::new();

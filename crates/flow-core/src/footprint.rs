@@ -68,6 +68,40 @@ pub struct FootprintBar {
     pub val: Option<f64>,
     cfg: FootprintConfig,
     raw: BTreeMap<i64, (u64, u64)>,
+    /// Stacked imbalance ranges match the last `rebuild_from_cells` (may be empty).
+    stacked_derived: bool,
+}
+
+fn merge_footprint_cells(
+    left: Vec<FootprintCell>,
+    right: Vec<FootprintCell>,
+) -> Vec<FootprintCell> {
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len() && j < right.len() {
+        match left[i].tick.cmp(&right[j].tick) {
+            std::cmp::Ordering::Less => {
+                out.push(left[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(right[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let mut cell = left[i];
+                cell.bid = cell.bid.saturating_add(right[j].bid);
+                cell.ask = cell.ask.saturating_add(right[j].ask);
+                out.push(cell);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&left[i..]);
+    out.extend_from_slice(&right[j..]);
+    out
 }
 
 impl FootprintBar {
@@ -84,6 +118,13 @@ impl FootprintBar {
             val: None,
             cfg,
             raw: BTreeMap::new(),
+            stacked_derived: false,
+        }
+    }
+
+    fn sort_cells(&mut self) {
+        if self.cells.len() > 1 {
+            self.cells.sort_unstable_by_key(|c| c.tick);
         }
     }
 
@@ -92,6 +133,9 @@ impl FootprintBar {
             return;
         }
         if self.raw.is_empty() {
+            if !self.cells.is_empty() {
+                self.stacked_derived = false;
+            }
             for cell in self.cells.drain(..) {
                 self.raw.insert(
                     i64::from(cell.tick),
@@ -138,20 +182,10 @@ impl FootprintBar {
             hydrated.hydrate_from_rows();
             other_cells = hydrated.cells;
         }
-        let mut map: BTreeMap<i32, (u32, u32)> = self
-            .cells
-            .iter()
-            .map(|cell| (cell.tick, (cell.bid, cell.ask)))
-            .collect();
-        for cell in other_cells {
-            let entry = map.entry(cell.tick).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(cell.bid);
-            entry.1 = entry.1.saturating_add(cell.ask);
+        if other_cells.is_empty() {
+            return;
         }
-        self.cells = map
-            .into_iter()
-            .map(|(tick, (bid, ask))| FootprintCell { tick, bid, ask })
-            .collect();
+        self.cells = merge_footprint_cells(std::mem::take(&mut self.cells), other_cells);
         self.raw.clear();
         self.rebuild_from_cells();
     }
@@ -161,6 +195,7 @@ impl FootprintBar {
         if self.cells.is_empty() {
             return;
         }
+        self.sort_cells();
         if self.poc.is_none() {
             self.rebuild_from_cells();
         }
@@ -194,6 +229,7 @@ impl FootprintBar {
         }
         self.stacked_buy = stacked_ranges(&levels, true, self.cfg.stack_len, self.tick_size);
         self.stacked_sell = stacked_ranges(&levels, false, self.cfg.stack_len, self.tick_size);
+        self.stacked_derived = true;
         self.apply_value_area(&levels);
     }
 
@@ -203,22 +239,28 @@ impl FootprintBar {
         }
         let total: u64 = self.cells.iter().map(|c| c.bid as u64 + c.ask as u64).sum();
         let avg = total as f64 / self.cells.len() as f64;
-        let by_tick: BTreeMap<i32, &FootprintCell> =
-            self.cells.iter().map(|c| (c.tick, c)).collect();
-        self.cells
+        let cells = &self.cells;
+        cells
             .iter()
-            .map(|cell| {
-                let below = cell
-                    .tick
-                    .checked_sub(1)
-                    .and_then(|idx| by_tick.get(&idx))
-                    .map(|c| c.bid as u64)
-                    .unwrap_or(0);
-                let above = cell
-                    .tick
-                    .checked_add(1)
-                    .and_then(|idx| by_tick.get(&idx))
-                    .map(|c| c.ask as u64)
+            .enumerate()
+            .map(|(i, cell)| {
+                let below = if i > 0 {
+                    let prev = &cells[i - 1];
+                    match cell.tick.checked_sub(1) {
+                        Some(want) if prev.tick == want => prev.bid as u64,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                let above = cells
+                    .get(i + 1)
+                    .and_then(|next| {
+                        cell.tick
+                            .checked_add(1)
+                            .filter(|&want| next.tick == want)
+                            .map(|_| next.ask as u64)
+                    })
                     .unwrap_or(0);
                 let ask = cell.ask as u64;
                 let bid = cell.bid as u64;
@@ -275,16 +317,14 @@ impl FootprintBar {
 impl Serialize for FootprintBar {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let rows = self.rows();
-        let levels = self.materialize_levels();
-        let stacked_buy = if self.stacked_buy.is_empty() {
-            stacked_ranges(&levels, true, self.cfg.stack_len, self.tick_size)
+        let (stacked_buy, stacked_sell) = if self.stacked_derived {
+            (self.stacked_buy.clone(), self.stacked_sell.clone())
         } else {
-            self.stacked_buy.clone()
-        };
-        let stacked_sell = if self.stacked_sell.is_empty() {
-            stacked_ranges(&levels, false, self.cfg.stack_len, self.tick_size)
-        } else {
-            self.stacked_sell.clone()
+            let levels = self.materialize_levels();
+            (
+                stacked_ranges(&levels, true, self.cfg.stack_len, self.tick_size),
+                stacked_ranges(&levels, false, self.cfg.stack_len, self.tick_size),
+            )
         };
         let mut state = serializer.serialize_struct("FootprintBar", 9)?;
         state.serialize_field("tick_size", &self.tick_size)?;
@@ -336,6 +376,7 @@ impl<'de> Deserialize<'de> for FootprintBar {
         };
         let mut bar = FootprintBar::new(raw.tick_size, FootprintConfig::default());
         bar.cells = FootprintBar::cells_from_rows(raw.tick_size, &rows);
+        bar.sort_cells();
         bar.unfinished_high = raw.unfinished_high;
         bar.unfinished_low = raw.unfinished_low;
         bar.stacked_buy = raw.stacked_buy;
@@ -343,6 +384,7 @@ impl<'de> Deserialize<'de> for FootprintBar {
         bar.poc = raw.poc;
         bar.vah = raw.vah;
         bar.val = raw.val;
+        bar.stacked_derived = raw.poc.is_some();
         if bar.poc.is_none() {
             bar.hydrate_from_rows();
         }

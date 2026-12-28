@@ -9,6 +9,7 @@ pub mod footprint;
 pub mod gex;
 pub mod greeks;
 pub mod options_flow;
+pub mod order_flow;
 pub mod profile;
 pub mod roots;
 pub mod sample;
@@ -20,6 +21,7 @@ pub mod volume_profile;
 
 pub use engine::{AnalyticsEngine, EngineConfig, LiveHead, LiveHeadParts, Snapshot};
 pub use footprint::FOOTPRINT_SCHEMA_VERSION;
+pub use order_flow::OrderFlowView;
 pub use types::*;
 
 /// DBN fixed-price scale: one integer unit equals 1e-9.
