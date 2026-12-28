@@ -3,18 +3,41 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const read = name => fs.readFileSync("public/" + name, "utf8");
-for (const name of ["app.js", "imprint.js", "index.html", "styles.css"]) {
+for (const name of ["app.js", "imprint.js", "index.html", "styles.css", "chart-lib.js", "chart-features.js"]) {
   assert.equal(read(name), fs.readFileSync("crates/flow-server/static/" + name, "utf8"));
 }
-const app = read("app.js").split('$("symbol").onchange =')[0];
+const prelude = read("chart-lib.js") + "\n" + read("chart-features.js") + "\n";
+const app = prelude + read("app.js").split('$("symbol").onchange =')[0];
 const ctx = new Proxy({ measureText: s => ({ width: String(s).length * 6 }) },
   { get: (obj, key) => obj[key] || (() => {}) });
 const elements = {};
+function makeEl(tag) {
+  const kids = [];
+  return {
+    tagName: String(tag).toUpperCase(),
+    className: "",
+    style: {},
+    checked: true,
+    clientWidth: tag === "canvas" ? 1300 : 0,
+    children: kids,
+    childNodes: kids,
+    textContent: "",
+    innerHTML: "",
+    classList: { toggle() {}, add() {}, remove() {} },
+    appendChild(c) { kids.push(c); return c; },
+    append(...nodes) { nodes.forEach((n) => kids.push(n)); },
+    replaceChildren(...nodes) { kids.length = 0; nodes.forEach((n) => kids.push(n)); },
+    getContext: () => ctx,
+    parentElement: { querySelector: () => ({ style: { display: "" } }) },
+  };
+}
 const document = {
-  getElementById: id => elements[id] ??= {
-    clientWidth: 1300, getContext: () => ctx, style: {}, checked: true,
-    classList: { toggle() {} },
-  },
+  getElementById: id => elements[id] ??= makeEl("div"),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (t) => ({ textContent: t, nodeType: 3 }),
+  body: makeEl("body"),
+  activeElement: null,
+  hidden: false,
 };
 for (const symbol of ["es", "nq"]) {
   const sample = JSON.parse(read("sample-" + symbol + ".json"));
@@ -48,9 +71,11 @@ for (const symbol of ["es", "nq"]) {
     assert.equal(prep(), false);
     assert.equal(mergeEvents([], [{side:"buy"},{side:"sell"}], 2).length, 2);
     renderFeeds(snap);
+    renderOptions({ ...snap, options_flow: [] });
+    assert.equal($("options-tape").children[0].textContent, "No option prints");
     const expected = Math.min(20, snap.sweep_absorptions.length)
       + Math.min(20, snap.absorptions.filter(a => !a.from_sweep).length);
-    assert.equal($("absorptions").innerHTML.match(/class="row"/g).length, expected);
+    assert.equal($("absorptions").children.length, expected);
     state.liveSnap = snap;
     releaseSnapshotMemory();
     const start = snap.candles.at(-1).start_ns;

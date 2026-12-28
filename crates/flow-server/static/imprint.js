@@ -182,7 +182,10 @@ function preparedBars(snap, candles, i0, i1, interval) {
     const candle = candles[i];
     let prepared = imprintPrepCache.get(candle);
     if (!prepared || prepared.stamp !== stamp || prepared.volume !== candle.volume || prepared.fp !== candle.footprint) {
-      const levels = markImbalances(bucketFootprint(footprintLevels(candle), tick, interval), interval, tick);
+      const bucketed = bucketFootprint(footprintLevels(candle), tick, interval);
+      const levels = imprintState.imbalances
+        ? markImbalances(bucketed, interval, tick)
+        : bucketed;
       const va = valueAreaRange(levels, imprintState.vaPct / 100);
       const maxAbs = levels.reduce((m, lvl) => Math.max(m, Math.abs(lvl.delta)), 1);
       const maxVol = levels.reduce((m, lvl) => Math.max(m, lvl.volume), 1);

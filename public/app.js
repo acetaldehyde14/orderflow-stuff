@@ -45,14 +45,21 @@ const state = {
   liveFeed: "idle",
   liveError: null,
   lastLiveAgeMs: null,
+  rangeTrim: null,
+  alertsPrimed: false,
 };
 
 const $ = (id) => document.getElementById(id);
 let staticLiveTimer = null;
 let snapshotSeq = 0;
 let drawQueued = false;
+let crosshairQueued = false;
 let lastPanelMs = 0;
 let liveSocket = null;
+let eventIndexCache = null;
+const raf = typeof requestAnimationFrame === "function"
+  ? requestAnimationFrame.bind(globalThis)
+  : (fn) => { fn(); };
 
 function candleNs() {
   return (state.barSecs || BASE_BAR_SECS) * 1e9;
@@ -124,26 +131,10 @@ function footprintRows(candle) {
 }
 
 function footprintLevelsFromRows(candle) {
-  const rows = footprintRows(candle);
-  const tick = candle?.footprint?.tick_size || 0.25;
-  const byTick = new Map(rows.map((row) => [Math.round(row[0] / tick), row]));
-  const mean = rows.reduce((sum, row) => sum + row[1] + row[2], 0) / rows.length;
-  return rows.map((row) => {
-    const t = Math.round(row[0] / tick);
-    const below = byTick.get(t - 1);
-    const above = byTick.get(t + 1);
-    const bid = row[1] || 0;
-    const ask = row[2] || 0;
-    return {
-      price: row[0],
-      bid_volume: bid,
-      ask_volume: ask,
-      delta: ask - bid,
-      buy_imbalance: ask >= 6 && !!below && below[1] > 0 && ask >= 3 * below[1],
-      sell_imbalance: bid >= 6 && !!above && above[2] > 0 && bid >= 3 * above[2],
-      high_volume_node: mean > 0 && bid + ask >= 2 * mean,
-    };
-  });
+  const pct = typeof imprintState !== "undefined" ? imprintState.imbalancePct : 300;
+  const minVol = typeof imprintState !== "undefined" ? imprintState.deltaFilter : 6;
+  const stub = { footprint: { tick_size: candle?.footprint?.tick_size || 0.25, rows: footprintRows(candle) } };
+  return footprintLevelsFromConfig(stub, { pct, minVol });
 }
 
 function openSnapshotDb() {
@@ -557,6 +548,27 @@ function filterSnapshotRange(snap, range = state.range) {
   return next;
 }
 
+function snapshotForView(base) {
+  if (!base) return null;
+  const hours = RANGE_HOURS[state.range] || parseLookbackHours(state.range) || 24;
+  const limit = rangeCandleLimit(state.range);
+  const len = base.candles?.length || 0;
+  const trimmed = trimSnapshotIncremental(base, state.range, hours, limit, state.rangeTrim);
+  if (trimmed?.view && trimmed.snap === base && trimmed.candleLen === len) {
+    state.rangeTrim = trimmed;
+    return trimmed.view;
+  }
+  const view = filterSnapshotRange(base);
+  state.rangeTrim = {
+    snap: base,
+    candleLen: len,
+    startNs: trimmed?.startNs,
+    first: trimmed?.first,
+    view,
+  };
+  return view;
+}
+
 function setLoading(on, message) {
   state.loading = on;
   const banner = $("banner");
@@ -596,6 +608,8 @@ function updateCacheUi(body) {
 
 function releaseSnapshotMemory() {
   aggregateCache = null;
+  state.rangeTrim = null;
+  eventIndexCache = null;
   state.streamReady = false;
   state.generation = 0;
   state.snapshot = null;
@@ -652,7 +666,7 @@ async function loadHistory(range, refresh = false, poll = false) {
       if (!current() || body.snapshot?.root !== symbol) return;
       state.source = "sample";
       const snap = state.mode === "live" ? (state.liveSnap ??= structuredClone(body.snapshot)) : body.snapshot;
-      applySnapshot(filterSnapshotRange(snap), staticNote(), { forcePanels: true });
+      applySnapshot(snap, staticNote(), { forcePanels: true });
       return;
     }
     const url = snapshotUrl(symbol, rangeCandleLimit(range), range);
@@ -691,10 +705,24 @@ function staticNote() {
 
 function scheduleDraw() {
   if (drawQueued) return;
+  if (document.hidden && state.mode === "live") return;
   drawQueued = true;
-  requestAnimationFrame(() => {
+  raf(() => {
     drawQueued = false;
     if (state.snapshot) drawChart(state.snapshot);
+  });
+}
+
+function scheduleCrosshairDraw() {
+  if (crosshairQueued) return;
+  crosshairQueued = true;
+  raf(() => {
+    crosshairQueued = false;
+  if (!state.snapshot || !state.chartGeom) return;
+  const overlay = $("chart-overlay");
+  if (!overlay) return;
+  const { ctx, w, h } = prepareCanvas(overlay, chartHeight());
+  drawCrosshairOverlay(ctx, state.snapshot, { ...state.chartGeom, w, h });
   });
 }
 
@@ -730,10 +758,12 @@ function applySnapshot(snap, note, opts = {}) {
   }
   state.nativeBarSecs = state.staticMode ? BASE_BAR_SECS : nativeBarSecs();
   state.baseSnapshot = snap;
-  const view = viewSnapshot(snap);
+  const ranged = snapshotForView(snap);
+  const view = viewSnapshot(ranged);
   const prev = state.snapshot?.candles || [];
   state.snapshot = view;
   snap = view;
+  eventIndexCache = null;
   reanchorView(prev, snap.candles || []);
   syncTimeframeUi();
   setText("last-price", fmt(snap.last_price));
@@ -765,11 +795,24 @@ function applySnapshot(snap, note, opts = {}) {
   if (liveTick && now - lastPanelMs < 1000) return;
   lastPanelMs = now;
   if (layerOn("show-vp")) drawProfile(snap);
-  if (layerOn("show-tpo")) drawTpo(snap);
-  renderFeeds(snap);
-  renderOptions(snap);
-  renderGex(snap);
-  renderFootprint(snap);
+  if (!document.hidden) {
+    if (layerOn("show-tpo")) drawTpo(snap);
+    renderFeeds(snap);
+    renderOptions(snap);
+    renderGex(snap);
+    renderFootprint(snap);
+  }
+  if (state.mode === "live" && state.alertsPrimed) evaluateAlerts(snap, true);
+  else if (state.mode === "live" && !opts.forcePanels) state.alertsPrimed = true;
+  const volPane = document.getElementById("vol-pane");
+  const volOn = document.getElementById("ind-volpane")?.checked;
+  if (volPane) volPane.classList.toggle("hidden", !volOn);
+  if (volPane && volOn) {
+    drawVolumePane(volPane, snap.candles, state.view.start, visibleCount(snap.candles || []));
+  } else if (volPane) {
+    const ctx = volPane.getContext("2d");
+    ctx?.clearRect(0, 0, volPane.width, volPane.height);
+  }
 }
 
 // A frame contains exactly the appended positions. Never key a print by
@@ -782,7 +825,7 @@ function mergeEvents(existing, incoming, retained) {
 }
 
 function mergeTailCandles(existing, tail) {
-  const out = existing ? existing.slice() : [];
+  const out = existing || [];
   for (const candle of tail || []) {
     let found = -1;
     for (let i = out.length - 1; i >= 0 && i >= out.length - 8; i--) {
@@ -823,7 +866,7 @@ function applyDelta(msg) {
                      "session", "hvn", "lvn", "old_hvn", "confluence"]) {
     if (Object.hasOwn(msg, key)) snap[key] = msg[key];
   }
-  Object.assign(snap, filterSnapshotRange(snap));
+  state.rangeTrim = null;
   updateCacheUi(msg);
   applyLiveMeta(msg);
   applySnapshot(snap, msg.note);
@@ -1086,28 +1129,12 @@ function snapTick(geom) {
 
 function clusterChartBubbles(items, slot) {
   const tick = state.snapshot?.volume_profile?.tick_size || 0.25;
-  const merged = [];
-  items
-    .slice()
-    .sort((a, b) => a.idx - b.idx || a.price - b.price)
-    .forEach((item) => {
-      const hit = merged.find((prev) => prev.idx === item.idx && prev.kind === item.kind && prev.side === item.side && Math.abs(prev.price - item.price) <= tick * 2);
-      if (hit) {
-        const total = hit.size + item.size;
-        hit.price = (hit.price * hit.size + item.price * item.size) / Math.max(1, total);
-        hit.size = total;
-        hit.ring = hit.ring || item.ring;
-        hit.lines = hit.lines.concat(item.lines || []);
-        hit.title = `${hit.title} + ${item.title}`;
-      } else {
-        merged.push({ ...item, lines: [...(item.lines || [])] });
-      }
-    });
-  merged.forEach((item, i) => {
-    const overlap = merged.find((prev, j) => j < i && prev.idx === item.idx && Math.abs(prev.price - item.price) <= tick * 3);
-    item.xOff = overlap ? (item.side === "buy" ? -Math.max(4, slot * 0.22) : Math.max(4, slot * 0.22)) : 0;
+  return clusterBubblesHashed(items, tick).map((item) => {
+    if (!item.xOff && slot) {
+      item.xOff = item.side === "buy" ? -Math.max(4, slot * 0.22) : Math.max(4, slot * 0.22);
+    }
+    return item;
   });
-  return merged;
 }
 
 function drawClusteredBubbles(ctx, bubbles, geom) {
@@ -1159,12 +1186,45 @@ function layoutChart(w, h, candles) {
   return { left, right, top, bottom, axisH, start, count, slot, xAt, n, summaryW, totalsH, axisX: w - 80 };
 }
 
+function chartTypeId() {
+  const el = document.getElementById("chart-type");
+  if (el?.value) return el.value;
+  try {
+    return localStorage.getItem("flowline.chartType") || "candle";
+  } catch {
+    return "candle";
+  }
+}
+
+function displayCandlesForChart(candles) {
+  return transformDisplayCandles(candles, chartTypeId());
+}
+
+function indicatorBundle(candles) {
+  const flags = [
+    document.getElementById("ind-sma")?.checked ? 1 : 0,
+    document.getElementById("ind-ema")?.checked ? 1 : 0,
+    document.getElementById("ind-vwap")?.checked ? 1 : 0,
+    candles.length,
+    candles.at(-1)?.start_ns,
+  ].join(":");
+  if (chartFeat.indicatorCache?.key === flags) return chartFeat.indicatorCache.data;
+  const data = {
+    sma20: document.getElementById("ind-sma")?.checked ? computeSma(candles, 20) : null,
+    ema50: document.getElementById("ind-ema")?.checked ? computeEma(candles, 50) : null,
+    vwap: document.getElementById("ind-vwap")?.checked ? computeSessionVwap(candles) : null,
+  };
+  chartFeat.indicatorCache = { key: flags, data };
+  return data;
+}
+
 function drawChart(snap) {
   const deltaLabels = [];
   const canvas = $("chart");
   canvas.classList.toggle("imprint-on", typeof imprintActive === "function" && imprintActive());
   const { ctx, w, h } = prepareCanvas(canvas, chartHeight());
-  const candles = snap.candles || [];
+  const rawCandles = snap.candles || [];
+  const candles = displayCandlesForChart(rawCandles);
   state.hits = [];
   if (!candles.length) return;
   const geom = layoutChart(w, h, candles);
@@ -1203,26 +1263,65 @@ function drawChart(snap) {
   const i0 = Math.max(0, Math.floor(start) - 1);
   const i1 = Math.min(candles.length - 1, Math.ceil(start + count) + 1);
   const imprintOn = typeof imprintActive === "function" && imprintActive();
+  const type = chartTypeId();
   if (imprintOn) {
-    const interval = drawImprintLayer(ctx, snap, candles, { ...geom, lo, hi, y, tickSize: imprintTickSize(snap) });
+    const interval = drawImprintLayer(ctx, snap, rawCandles, { ...geom, lo, hi, y, tickSize: imprintTickSize(snap) });
     state.chartGeom.tickInterval = interval;
+  } else if (type === "line") {
+    ctx.strokeStyle = "#5aa7ff";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    let started = false;
+    for (let i = i0; i <= i1; i++) {
+      const x = xAt(i);
+      const yy = y(candles[i].close);
+      if (!started) { ctx.moveTo(x, yy); started = true; } else ctx.lineTo(x, yy);
+    }
+    ctx.stroke();
   } else {
     for (let i = i0; i <= i1; i++) {
       const c = candles[i];
+      const raw = rawCandles[i] || c;
       const x = xAt(i);
       const up = c.close >= c.open;
       ctx.strokeStyle = up ? "#3dd68c" : "#ff6b7a";
       ctx.fillStyle = up ? "#1f8f5a" : "#a33b48";
-      ctx.beginPath();
-      ctx.moveTo(x, y(c.high));
-      ctx.lineTo(x, y(c.low));
-      ctx.stroke();
-      const topBody = y(Math.max(c.open, c.close));
-      const botBody = y(Math.min(c.open, c.close));
-      const bw = Math.max(2, slot * 0.55);
-      ctx.fillRect(x - bw / 2, topBody, bw, Math.max(1, botBody - topBody));
-      drawFootprintOnCandle(ctx, c, { x, y, slot, bottom, bw, deltaLabels });
+      if (type === "ohlc") {
+        const bw = Math.max(2, slot * 0.35);
+        ctx.beginPath();
+        ctx.moveTo(x, y(c.high));
+        ctx.lineTo(x, y(c.low));
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x - bw, y(c.open));
+        ctx.lineTo(x, y(c.open));
+        ctx.moveTo(x, y(c.close));
+        ctx.lineTo(x + bw, y(c.close));
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(x, y(c.high));
+        ctx.lineTo(x, y(c.low));
+        ctx.stroke();
+        const topBody = y(Math.max(c.open, c.close));
+        const botBody = y(Math.min(c.open, c.close));
+        const bw = Math.max(2, slot * 0.55);
+        ctx.fillRect(x - bw / 2, topBody, bw, Math.max(1, botBody - topBody));
+      }
+      drawFootprintOnCandle(ctx, raw, { x, y, slot, bottom, bw: Math.max(2, slot * 0.55), deltaLabels });
     }
+  }
+
+  const ind = indicatorBundle(rawCandles);
+  if (ind.sma20) drawIndicatorLines(ctx, state.chartGeom, ind.sma20, "#f5d76e");
+  if (ind.ema50) drawIndicatorLines(ctx, state.chartGeom, ind.ema50, "#d28cff");
+  if (ind.vwap) {
+    drawIndicatorLines(ctx, state.chartGeom, ind.vwap.vwap, "#5aa7ff");
+    drawIndicatorLines(ctx, state.chartGeom, ind.vwap.upper1, "rgba(90,167,255,.45)", [4, 4]);
+    drawIndicatorLines(ctx, state.chartGeom, ind.vwap.lower1, "rgba(90,167,255,.45)", [4, 4]);
+  }
+  if (typeof drawUserDrawings === "function") {
+    drawUserDrawings(ctx, { ...state.chartGeom, tickSize: snap.volume_profile?.tick_size || 0.25 });
   }
 
   const visStartTs = candles[Math.max(0, Math.floor(start))].start_ns;
@@ -1233,25 +1332,31 @@ function drawChart(snap) {
   if (layerOn("show-absorption")) {
     drawAbsorptionLayer(ctx, snap, { candles, start: visStartTs, end: visEndTs, xAt, y, right, left, bubbles, slot });
   }
-  if (layerOn("show-imb")) drawImbalanceTags(ctx, candles, { i0, i1, xAt, y, slot, left, right });
+  if (layerOn("show-imb")) drawImbalanceTags(ctx, rawCandles, { i0, i1, xAt, y, slot, left, right, tickSize: snap.volume_profile?.tick_size || 0.25 });
   if (layerOn("show-big") && layerOn("show-bubbles")) {
-    (snap.big_trades || []).forEach((trade) => {
-      if (trade.ts_event < visStartTs || trade.ts_event > visEndTs) return;
-      const idx = candleIndex(candles, trade.ts_event);
-      if (idx < 0) return;
-      bubbles.push({
-        idx,
-        price: trade.price,
-        size: trade.size,
-        side: trade.side === "buy" ? "buy" : "sell",
-        minSize: 40,
-        maxSize: 80,
-        ring: false,
-        kind: "big",
-        title: `Big trade · ${trade.side}`,
-        lines: [`${fmt(trade.price)} · ${trade.size} contracts`, fmtTs(trade.ts_event), trade.aggregated ? "Aggregated prints" : "Single print"],
-      });
-    });
+    const cacheKey = `${snap.big_trades?.length}:${visStartTs}`;
+    if (!eventIndexCache || eventIndexCache.key !== cacheKey) {
+      eventIndexCache = { key: cacheKey, big: indexEventsByCandle(rawCandles, snap.big_trades, "ts_event") };
+    }
+    for (let idx = Math.max(0, i0); idx <= i1; idx++) {
+      const trades = eventIndexCache.big.get(idx);
+      if (!trades) continue;
+      for (const trade of trades) {
+        if (trade.ts_event < visStartTs || trade.ts_event > visEndTs) continue;
+        bubbles.push({
+          idx,
+          price: trade.price,
+          size: trade.size,
+          side: trade.side === "buy" ? "buy" : "sell",
+          minSize: 40,
+          maxSize: 80,
+          ring: false,
+          kind: "big",
+          title: `Big trade · ${trade.side}`,
+          lines: [`${fmt(trade.price)} · ${trade.size} contracts`, fmtTs(trade.ts_event), trade.aggregated ? "Aggregated prints" : "Single print"],
+        });
+      }
+    }
   }
   if (layerOn("show-bubbles") && bubbles.length) drawClusteredBubbles(ctx, bubbles, { xAt, y, left, right, slot });
   if (layerOn("show-options")) {
@@ -1268,8 +1373,46 @@ function drawChart(snap) {
   }
 
   if (layerOn("show-gex")) drawGexEdgeMarkers(ctx, snap, state.chartGeom);
-  drawCrosshair(ctx, snap, { ...geom, lo, hi, y, h, timeTicks, candles });
   updateChartMeta(snap, candles, start, count);
+  scheduleCrosshairDraw();
+}
+
+function drawCrosshairOverlay(ctx, snap, geom) {
+  if (state.view.dragging || state.view.hoverX == null || state.view.hoverY == null) return;
+  const candles = geom.candles || snap.candles || [];
+  if (!candles.length) return;
+  const { left, right, top, bottom, start, slot } = geom;
+  const mx = state.view.hoverX;
+  const my = state.view.hoverY;
+  if (mx < left || mx > right || my < top || my > bottom) return;
+  const idx = clamp(Math.round(start + (mx - left) / slot - 0.5), 0, candles.length - 1);
+  const candle = candles[idx];
+  const x = geom.xAt(idx);
+  ctx.save();
+  ctx.strokeStyle = "rgba(197,212,230,.7)";
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(x, top);
+  ctx.lineTo(x, bottom);
+  ctx.moveTo(left, my);
+  ctx.lineTo(right, my);
+  ctx.stroke();
+  ctx.restore();
+  const price = geom.hi - (my - top) / (bottom - top) * (geom.hi - geom.lo);
+  drawAxisPill(ctx, fmt(price), (geom.axisX || right + 4), my, "#1f6feb", "#e7eef7", "left");
+  const timeLabel = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}`;
+  const axisY = (geom.h || bottom + 28) - 14;
+  drawAxisPill(ctx, timeLabel, x, axisY, "#1f6feb", "#e7eef7", "center");
+  const ohlc = $("chart-ohlc");
+  if (ohlc) {
+    ohlc.replaceChildren();
+    const head = document.createElement("b");
+    head.textContent = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}`;
+    ohlc.appendChild(head);
+    ohlc.appendChild(document.createTextNode(
+      ` · O ${fmt(candle.open)} H ${fmt(candle.high)} L ${fmt(candle.low)} C ${fmt(candle.close)} · Vol ${candle.volume} · Δ ${candle.delta}`,
+    ));
+  }
 }
 
 function drawFootprintOnCandle(ctx, candle, geom) {
@@ -1394,41 +1537,6 @@ function drawTimescale(ctx, geom, ticks, h) {
     const tx = clamp(tick.x - tw / 2, left, right - tw);
     ctx.fillText(tick.label, tx, h - 8);
   });
-}
-
-function drawCrosshair(ctx, snap, geom) {
-  if (state.view.dragging || state.view.hoverX == null || state.view.hoverY == null) return;
-  const candles = geom.candles || snap.candles || [];
-  if (!candles.length) return;
-  const { left, right, top, bottom, start, slot } = geom;
-  const mx = state.view.hoverX;
-  const my = state.view.hoverY;
-  if (mx < left || mx > right || my < top || my > bottom) return;
-  const idx = clamp(Math.round(start + (mx - left) / slot - 0.5), 0, candles.length - 1);
-  const candle = candles[idx];
-  const x = geom.xAt(idx);
-  ctx.save();
-  ctx.strokeStyle = "rgba(197,212,230,.7)";
-  ctx.setLineDash([4, 4]);
-  ctx.beginPath();
-  ctx.moveTo(x, top);
-  ctx.lineTo(x, bottom);
-  ctx.moveTo(left, my);
-  ctx.lineTo(right, my);
-  ctx.stroke();
-  ctx.restore();
-
-  const price = geom.hi - (my - top) / (bottom - top) * (geom.hi - geom.lo);
-  drawAxisPill(ctx, fmt(price), (geom.axisX || right + 4), my, "#1f6feb", "#e7eef7", "left");
-  const timeLabel = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}`;
-  const axisY = (geom.h || bottom + 28) - 14;
-  drawAxisPill(ctx, timeLabel, x, axisY, "#1f6feb", "#e7eef7", "center");
-
-  const ohlc = $("chart-ohlc");
-  if (ohlc) {
-    const deltaColor = candle.delta >= 0 ? "var(--green)" : "var(--red)";
-    ohlc.innerHTML = `<b>${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}</b> · O ${fmt(candle.open)} H ${fmt(candle.high)} L ${fmt(candle.low)} C ${fmt(candle.close)} · Vol ${candle.volume} · Δ <span style="color:${deltaColor}">${candle.delta}</span>`;
-  }
 }
 
 function drawAxisPill(ctx, text, x, y, bg, fg, align) {
@@ -1558,22 +1666,6 @@ function drawGexEdgeMarkers(ctx, snap, geom) {
   drawStack(below, bottom - 6 - Math.max(0, below.length - 1) * 16, 16);
 }
 
-function placeLeftLabels(items) {
-  const placed = [];
-  items
-    .slice()
-    .sort((a, b) => a.y - b.y)
-    .forEach((item) => {
-      let y = item.y;
-      for (const prev of placed) {
-        if (Math.abs(y - prev) < 12) y = prev + 12;
-      }
-      placed.push(y);
-      item.labelY = y;
-    });
-  return items;
-}
-
 function drawProfileRefs(ctx, snap, geom) {
   const vp = snap.volume_profile;
   if (!vp) return;
@@ -1686,18 +1778,25 @@ function drawVolumeNodes(ctx, snap, geom) {
 
 function drawImbalanceTags(ctx, candles, geom) {
   if (geom.slot < 18) return;
+  const tick = candles[0]?.footprint?.tick_size || geom.tickSize || 0.25;
   ctx.font = "9px sans-serif";
   for (let i = geom.i0; i <= geom.i1; i++) {
     const candle = candles[i];
     if (!candle) continue;
     const levels = footprintLevelsFromRows(candle);
+    const byPrice = new Map(levels.map((lvl) => [lvl.price, lvl]));
     let best = null;
     levels.forEach((lvl) => {
       if (!lvl.buy_imbalance && !lvl.sell_imbalance) return;
       const vol = (lvl.bid_volume || 0) + (lvl.ask_volume || 0);
-      const ratio = lvl.buy_imbalance
-        ? (lvl.ask_volume / Math.max(1, (levels.find((x) => Math.abs(x.price - (lvl.price - 0.25)) < 1e-9) || {}).bid_volume || 1))
-        : (lvl.bid_volume / Math.max(1, (levels.find((x) => Math.abs(x.price - (lvl.price + 0.25)) < 1e-9) || {}).ask_volume || 1));
+      const neighbor = lvl.buy_imbalance
+        ? byPrice.get(Number((lvl.price - tick).toFixed(4)))
+        : byPrice.get(Number((lvl.price + tick).toFixed(4)));
+      const denom = lvl.buy_imbalance
+        ? Math.max(1, neighbor?.bid_volume || 1)
+        : Math.max(1, neighbor?.ask_volume || 1);
+      const numer = lvl.buy_imbalance ? lvl.ask_volume : lvl.bid_volume;
+      const ratio = numer / denom;
       if (!best || ratio > best.ratio) best = { lvl, ratio, vol };
     });
     if (!best || best.ratio < 3) continue;
@@ -1912,8 +2011,10 @@ function onChartMove(ev) {
   }
   const hit = hitAt(mx, my);
   const nextStrike = hit?.kind === "option" ? hit.strike : null;
-  if (nextStrike !== state.hoverStrike) state.hoverStrike = nextStrike;
-  scheduleDraw();
+  const strikeChanged = nextStrike !== state.hoverStrike;
+  state.hoverStrike = nextStrike;
+  if (strikeChanged) scheduleDraw();
+  else scheduleCrosshairDraw();
   if (!hit) {
     tip.classList.add("hidden");
     return;
@@ -1972,6 +2073,12 @@ function panPriceByPixels(dy) {
   const autoY = $("zoom-autoy");
   if (autoY) autoY.classList.remove("active");
   scheduleDraw();
+}
+
+function panBars(bars) {
+  const geom = state.chartGeom;
+  if (!geom) return;
+  panTimeByPixels(bars * (geom.slot || 12));
 }
 
 function panTimeByPixels(dx) {
@@ -2040,6 +2147,9 @@ function onChartWheel(ev) {
 
 function onPointerDown(ev) {
   if (!state.chartGeom || state.scrollLock) return;
+  if (typeof chartFeat !== "undefined" && chartFeat.tool !== "pan" && !state.scrollLock) {
+    if (handleDrawingPointer(ev, state.chartGeom, "down")) return;
+  }
   const canvas = $("chart");
   canvas.setPointerCapture?.(ev.pointerId);
   state.view.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
@@ -2092,6 +2202,7 @@ function onPointerMove(ev) {
     }
     return;
   }
+  if (typeof chartFeat !== "undefined" && chartFeat.drag && handleDrawingPointer(ev, state.chartGeom, "move")) return;
   if (!state.view.dragging || !state.chartGeom || !state.snapshot) {
     onChartMove(ev);
     return;
@@ -2130,6 +2241,9 @@ function onPointerMove(ev) {
 }
 
 function onPointerUp(ev) {
+  if (typeof chartFeat !== "undefined" && chartFeat.drag && state.chartGeom) {
+    handleDrawingPointer(ev, state.chartGeom, "up");
+  }
   state.view.pointers.delete(ev.pointerId);
   if (state.view.pointers.size < 2 && state.view.dragMode === "pinch") {
     state.view.dragging = false;
@@ -2289,33 +2403,89 @@ function renderFootprint(snap) {
     (fp.unfinished_high ? " · unfinished high" : "") +
     (fp.unfinished_low ? " · unfinished low" : "");
   const levels = footprintLevelsFromRows(candle).sort((a, b) => b.price - a.price);
-  host.innerHTML = levels.map((lvl) => {
-    const cls = lvl.buy_imbalance ? "buy" : lvl.sell_imbalance ? "sell" : "";
+  replaceHostChildren(host);
+  if (!levels.length) {
+    const empty = document.createElement("div");
+    empty.className = "fp-cell";
+    const span = document.createElement("span");
+    span.textContent = "No trades in the latest candle";
+    empty.appendChild(span);
+    host.appendChild(empty);
+    return;
+  }
+  levels.forEach((lvl) => {
+    const cell = document.createElement("div");
+    cell.className = `fp-cell ${lvl.buy_imbalance ? "buy" : lvl.sell_imbalance ? "sell" : ""}`;
+    const b = document.createElement("b");
+    b.textContent = fmt(lvl.price);
+    const span = document.createElement("span");
     const tag = lvl.buy_imbalance ? "buy imb" : lvl.sell_imbalance ? "sell imb" : (lvl.high_volume_node ? "HVN" : "");
-    return `<div class="fp-cell ${cls}"><b>${fmt(lvl.price)}</b><span>${lvl.bid_volume} × ${lvl.ask_volume} · Δ ${lvl.delta}${tag ? " · " + tag : ""}</span></div>`;
-  }).join("") || `<div class="fp-cell"><span>No trades in the latest candle</span></div>`;
+    span.textContent = `${lvl.bid_volume} × ${lvl.ask_volume} · Δ ${lvl.delta}${tag ? " · " + tag : ""}`;
+    cell.append(b, span);
+    host.appendChild(cell);
+  });
 }
 
 function sideClass(side) {
   return side === "buy" ? "buy" : side === "sell" ? "sell" : "";
 }
 
+function replaceHostChildren(host, ...nodes) {
+  if (host.replaceChildren) host.replaceChildren(...nodes);
+  else {
+    host.innerHTML = "";
+    nodes.forEach((n) => host.appendChild(typeof n === "string" ? document.createTextNode(n) : n));
+  }
+}
+
+function renderFeedRows(host, rows, emptyText) {
+  replaceHostChildren(host);
+  if (!rows.length) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.append(document.createElement("span"), Object.assign(document.createElement("span"), { textContent: emptyText }), document.createElement("span"));
+    host.appendChild(row);
+    return;
+  }
+  rows.forEach((cells) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    cells.forEach((cell, i) => {
+      const span = document.createElement("span");
+      if (cell.cls) span.className = cell.cls;
+      span.textContent = cell.text;
+      row.appendChild(span);
+    });
+    host.appendChild(row);
+  });
+}
+
 function renderFeeds(snap) {
-  $("sweeps").innerHTML = (snap.sweeps || []).slice(-40).reverse().map((s) =>
-    `<div class="row"><span>${fmtTs(s.ts_event)}</span><span class="${sideClass(s.direction)}">${s.direction} ${fmt(s.start_price)} → ${fmt(s.end_price)} · ${s.levels_swept} lvls</span><span>${s.total_size}</span></div>`
-  ).join("") || `<div class="row"><span></span><span>No sweeps yet</span><span></span></div>`;
+  const sweeps = (snap.sweeps || []).slice(-40).reverse().map((s) => ([
+    { text: fmtTs(s.ts_event) },
+    { text: `${s.direction} ${fmt(s.start_price)} → ${fmt(s.end_price)} · ${s.levels_swept} lvls`, cls: sideClass(s.direction) },
+    { text: String(s.total_size) },
+  ]));
+  renderFeedRows($("sweeps"), sweeps, "No sweeps yet");
 
-  const linked = (snap.sweep_absorptions || []).slice(-20).reverse().map((s) =>
-    `<div class="row"><span>${fmtTs(s.ts_event)}</span><span class="${s.absorbed_side === "buyer" ? "buy" : "sell"}">sweep absorbed @ ${fmt(s.price)} · ${s.levels_swept} lvls · ${s.absorbed_contracts}${s.mitigated ? " · mitigated" : ""}</span><span>${s.absorbed_side}</span></div>`
-  );
-  const clusters = (snap.absorptions || []).filter(s => !s.from_sweep).slice(-20).reverse().map((s) =>
-    `<div class="row"><span>${fmtTs(s.ts_event)}</span><span class="${sideClass(s.aggressor)}">${s.mode} @ ${fmt(s.price)} · ${s.aggressive_volume}${s.iceberg ? " · iceberg" : ""}${s.reloaded ? " · reload" : ""}</span><span>${s.aggressor}</span></div>`
-  );
-  $("absorptions").innerHTML = [...linked, ...clusters].join("") || `<div class="row"><span></span><span>No absorption yet</span><span></span></div>`;
+  const linked = (snap.sweep_absorptions || []).slice(-20).reverse().map((s) => ([
+    { text: fmtTs(s.ts_event) },
+    { text: `sweep absorbed @ ${fmt(s.price)} · ${s.levels_swept} lvls · ${s.absorbed_contracts}${s.mitigated ? " · mitigated" : ""}`, cls: s.absorbed_side === "buyer" ? "buy" : "sell" },
+    { text: s.absorbed_side },
+  ]));
+  const clusters = (snap.absorptions || []).filter((s) => !s.from_sweep).slice(-20).reverse().map((s) => ([
+    { text: fmtTs(s.ts_event) },
+    { text: `${s.mode} @ ${fmt(s.price)} · ${s.aggressive_volume}${s.iceberg ? " · iceberg" : ""}${s.reloaded ? " · reload" : ""}`, cls: sideClass(s.aggressor) },
+    { text: s.aggressor },
+  ]));
+  renderFeedRows($("absorptions"), [...linked, ...clusters], "No absorption yet");
 
-  $("big-trades").innerHTML = (snap.big_trades || []).slice(-40).reverse().map((s) =>
-    `<div class="row"><span>${fmtTs(s.ts_event)}</span><span class="${sideClass(s.side)}">${s.side} ${fmt(s.price)}${s.aggregated ? " · agg" : ""}</span><span>${s.size}</span></div>`
-  ).join("") || `<div class="row"><span></span><span>No big trades yet</span><span></span></div>`;
+  const big = (snap.big_trades || []).slice(-40).reverse().map((s) => ([
+    { text: fmtTs(s.ts_event) },
+    { text: `${s.side} ${fmt(s.price)}${s.aggregated ? " · agg" : ""}`, cls: sideClass(s.side) },
+    { text: String(s.size) },
+  ]));
+  renderFeedRows($("big-trades"), big, "No big trades yet");
 }
 
 function renderOptions(snap) {
@@ -2331,7 +2501,12 @@ function renderOptions(snap) {
     });
     return row;
   });
-  $("options-tape").replaceChildren(...(rows.length ? rows : ["No option prints"]));
+  const tape = $("options-tape");
+  if (!rows.length) {
+    replaceHostChildren(tape, document.createTextNode("No option prints"));
+    return;
+  }
+  replaceHostChildren(tape, ...rows);
 }
 
 function renderGex(snap) {
@@ -2426,9 +2601,7 @@ function startStaticLive() {
     if (!state.staticMode || state.mode !== "live") return;
     if (state.historyLoadInFlight || state.liveSnap?.root !== state.symbol) return;
     const snap = advanceSample(state.liveSnap, ++state.liveStep);
-    const view = filterSnapshotRange(snap);
-    if (state.baseSnapshot?.root === snap.root) Object.assign(state.baseSnapshot, view);
-    applySnapshot(state.baseSnapshot || view, staticNote());
+    applySnapshot(snap, staticNote());
   }, 400);
 }
 
@@ -2518,6 +2691,7 @@ $("symbol").onchange = async (e) => {
   snapshotSeq += 1;
   releaseSnapshotMemory();
   state.symbol = e.target.value;
+  if (typeof loadDrawings === "function") loadDrawings(state.symbol);
   syncHeaderMini();
   state.liveSnap = null;
   state.liveStep = 0;
@@ -2691,6 +2865,13 @@ $("chart").addEventListener("mouseleave", () => {
   state.view.hoverX = null;
   state.view.hoverY = null;
   if (state.hoverStrike != null) state.hoverStrike = null;
+  const overlay = $("chart-overlay");
+  if (overlay) {
+    const ctx = overlay.getContext("2d");
+    ctx?.clearRect(0, 0, overlay.width, overlay.height);
+  }
+  const ohlc = $("chart-ohlc");
+  if (ohlc) ohlc.textContent = state.view.autoFollow ? "Hover a candle for OHLCV" : "Panned history · Follow jumps to latest";
   if (state.snapshot) scheduleDraw();
 });
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -2739,4 +2920,7 @@ detectBackend()
     else if (!state.staticMode) connectWs();
   })
   .catch((err) => { $("banner").textContent = String(err); });
-window.state = state;
+if (typeof initChartFeatures === "function") initChartFeatures(state.symbol);
+try {
+  if (localStorage.getItem("flowline.debugState") === "1") window.state = state;
+} catch {}
