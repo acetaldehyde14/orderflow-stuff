@@ -275,7 +275,12 @@ function syncTimeframeUi() {
     custom.classList.remove("hidden");
   }
   const title = $("candle-title");
-  if (title) title.textContent = `${barLabel()} candles`;
+  if (title) {
+    const type = document.getElementById("chart-type")?.value || "candle";
+    const names = { candle: "candles", ohlc: "OHLC bars", line: "line", heikin: "Heikin Ashi" };
+    const text = `${barLabel()} ${names[type] || "candles"}`;
+    if (title.textContent !== text) title.textContent = text;
+  }
   const fp = $("fp-title");
   if (fp) fp.textContent = `Volume imprint · latest ${barLabel()} candle`;
 }
@@ -2198,6 +2203,7 @@ function onPointerDown(ev) {
   state.view.dragMode = mx >= (geom.axisX ? geom.axisX - 8 : geom.right) ? "y" : "pan";
   canvas.style.cursor = state.view.dragMode === "y" ? "ns-resize" : "grabbing";
   $("chart-tooltip").classList.add("hidden");
+  scheduleCrosshairDraw();
 }
 
 function onPointerMove(ev) {
@@ -2277,6 +2283,7 @@ function onPointerUp(ev) {
     state.view.dragging = false;
     state.view.dragMode = null;
     $("chart").style.cursor = "crosshair";
+    scheduleCrosshairDraw();
   }
 }
 
@@ -2653,6 +2660,7 @@ async function setMode(mode) {
       else stopStaticLive();
     }
     state.mode = mode;
+    if (typeof refreshOrderflowOnSymbolChange === "function") refreshOrderflowOnSymbolChange();
     await loadHistory(state.range);
   } catch (err) {
     if (seq === snapshotSeq) {
@@ -2736,6 +2744,8 @@ $("symbol").onchange = async (e) => {
   releaseSnapshotMemory();
   state.symbol = e.target.value;
   if (typeof loadDrawings === "function") loadDrawings(state.symbol);
+  chartFeat.drag = null;
+  chartFeat.selectedId = null;
   if (typeof loadAlerts === "function") loadAlerts(state.symbol);
   if (typeof refreshOrderflowOnSymbolChange === "function") refreshOrderflowOnSymbolChange();
   bumpDataRevision();

@@ -196,6 +196,21 @@ canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
   box-shadow: 0 12px 28px rgba(0,0,0,.45);
 }
+.more-body button {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 10px; cursor: pointer;
+}
+.more-body button:hover { border-color: #5aa7ff; }
+.more-body .alert-row button { background: transparent; padding: 0 6px; }
+.more-body #ws-name { width: 120px; }
+.more-body #alert-level { width: 100px; }
+@media (max-width: 640px) {
+  .more-menu[open] { flex-basis: 100%; width: 100%; max-width: 100%; }
+  .more-body, .workspace-body {
+    position: static; min-width: 0; width: 100%;
+    max-height: 70vh; overflow-y: auto; box-sizing: border-box;
+  }
+}
 .chart-overlay {
   position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none;
   background: transparent;
@@ -222,7 +237,7 @@ canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
 }
 .orderflow-body { font-size: 12px; color: var(--muted); }
 .of-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.of-ladder, .of-tape { max-height: 280px; overflow: auto; background: var(--panel-2); border-radius: 8px; padding: 6px; }
+.of-ladder, .of-tape { position: relative; max-height: 280px; overflow: auto; background: var(--panel-2); border-radius: 8px; padding: 6px; }
 .of-row { padding: 3px 6px; font-variant-numeric: tabular-nums; border-bottom: 1px solid #223044; }
 .of-row.bid { color: var(--green); }
 .of-row.ask { color: var(--red); }

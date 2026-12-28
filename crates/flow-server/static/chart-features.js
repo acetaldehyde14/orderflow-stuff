@@ -35,11 +35,44 @@ function loadDrawings(symbol) {
   }
 }
 
-function saveDrawings(symbol) {
+function saveDrawings(symbol, remember = true) {
   const sym = symbol || appState()?.symbol || "NQ";
   try {
+    if (remember) {
+      const previous = localStorage.getItem(drawingsStorageKey(sym)) || "[]";
+      const next = JSON.stringify(chartFeat.drawings.slice(-120));
+      if (previous !== next) {
+        chartFeat.drawingUndo ||= [];
+        chartFeat.drawingUndo.push({ symbol: sym, previous });
+        if (chartFeat.drawingUndo.length > 30) chartFeat.drawingUndo.shift();
+      }
+    }
     localStorage.setItem(drawingsStorageKey(sym), JSON.stringify(chartFeat.drawings.slice(-120)));
   } catch {}
+}
+
+function undoDrawingChange() {
+  const sym = appState()?.symbol || "NQ";
+  const stack = chartFeat.drawingUndo || [];
+  let index = -1;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    if (stack[i].symbol === sym) {
+      index = i;
+      break;
+    }
+  }
+  if (index < 0) return;
+  const [entry] = stack.splice(index, 1);
+  try {
+    const previous = JSON.parse(entry.previous);
+    chartFeat.drawings = Array.isArray(previous) ? previous.map(validateDrawing).filter(Boolean) : [];
+  } catch {
+    chartFeat.drawings = [];
+  }
+  chartFeat.selectedId = null;
+  chartFeat.drag = null;
+  saveDrawings(sym, false);
+  if (typeof scheduleDraw === "function") scheduleDraw();
 }
 
 function alertsStorageKey() {
@@ -131,8 +164,8 @@ function applyLayerState(layers) {
     if (!el) return;
     el.checked = !!layers[id];
     try { localStorage.setItem(`flowline.${id}`, el.checked ? "1" : "0"); } catch {}
-    el.dispatchEvent(new Event("change", { bubbles: true }));
   });
+  if (typeof redraw === "function") redraw();
 }
 
 function invalidateChartCaches(changedFrom = null) {
@@ -545,8 +578,13 @@ async function pollOrderflow(symbol, staticMode, snap) {
     return;
   }
   chartFeat.orderflowInFlight = true;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 5000) : null;
   try {
-    const res = await fetch(`/api/orderflow?symbol=${encodeURIComponent(symbol)}&depth=10&trades=100`);
+    const res = await fetch(
+      `/api/orderflow?symbol=${encodeURIComponent(symbol)}&depth=10&trades=100`,
+      controller ? { signal: controller.signal } : undefined,
+    );
     if (!res.ok) throw new Error(String(res.status));
     const data = await res.json();
     if (token !== chartFeat.orderflowToken || symbol !== chartFeat.orderflowSymbol) return;
@@ -559,12 +597,30 @@ async function pollOrderflow(symbol, staticMode, snap) {
       host.textContent = "Order flow unavailable. Start Flowline serve for DOM depth.";
     }
   } finally {
+    if (timeout != null) clearTimeout(timeout);
     if (token === chartFeat.orderflowToken) chartFeat.orderflowInFlight = false;
+  }
+}
+
+function updateOrderflowRows(container, rows) {
+  for (let i = 0; i < rows.length; i++) {
+    let row = container.children[i];
+    if (!row) {
+      row = document.createElement("div");
+      container.appendChild(row);
+    }
+    const [cls, text] = rows[i];
+    if (row.className !== cls) row.className = cls;
+    if (row.textContent !== text) row.textContent = text;
+  }
+  while (container.children.length > rows.length) {
+    container.removeChild(container.children[container.children.length - 1]);
   }
 }
 
 function renderOrderflow(host, data) {
   const digest = JSON.stringify({
+    root: data.root,
     last: data.last_price,
     asks: data.asks,
     bids: data.bids,
@@ -572,49 +628,44 @@ function renderOrderflow(host, data) {
   });
   if (chartFeat.orderflowDigest === digest && host.childElementCount > 0) return;
   chartFeat.orderflowDigest = digest;
-  const prevScroll = host.querySelector(".of-tape")?.scrollTop ?? 0;
-  host.replaceChildren();
-  const grid = document.createElement("div");
-  grid.className = "of-grid";
-  const ladder = document.createElement("div");
-  ladder.className = "of-ladder";
-  const askTitle = document.createElement("h4");
-  askTitle.textContent = "Asks";
-  ladder.appendChild(askTitle);
-  (data.asks || []).slice().reverse().forEach(([price, size]) => {
-    const row = document.createElement("div");
-    row.className = "of-row ask";
-    row.textContent = `${Number(price).toFixed(2)} · ${size}`;
-    ladder.appendChild(row);
-  });
-  const mid = document.createElement("div");
-  mid.className = "of-mid";
-  mid.textContent = data.last_price != null ? `Last ${Number(data.last_price).toFixed(2)}` : "Last —";
-  ladder.appendChild(mid);
-  const bidTitle = document.createElement("h4");
-  bidTitle.textContent = "Bids";
-  ladder.appendChild(bidTitle);
-  (data.bids || []).forEach(([price, size]) => {
-    const row = document.createElement("div");
-    row.className = "of-row bid";
-    row.textContent = `${Number(price).toFixed(2)} · ${size}`;
-    ladder.appendChild(row);
-  });
-  const tape = document.createElement("div");
-  tape.className = "of-tape";
-  const tapeTitle = document.createElement("h4");
-  tapeTitle.textContent = "Time & Sales";
-  tape.appendChild(tapeTitle);
-  (data.trades || []).forEach((t) => {
-    const row = document.createElement("div");
-    row.className = `of-row ${t.side || "none"}`;
-    row.textContent = `${fmtNyTapeTs(Number(t.ts))} ${Number(t.price).toFixed(2)} · ${t.size}`;
-    tape.appendChild(row);
-  });
-  grid.append(ladder, tape);
-  host.appendChild(grid);
-  const tapeEl = host.querySelector(".of-tape");
-  if (tapeEl) tapeEl.scrollTop = prevScroll;
+  let grid = host.querySelector(".of-grid");
+  const initial = !grid;
+  if (initial) {
+    host.replaceChildren();
+    grid = document.createElement("div");
+    grid.className = "of-grid";
+    const ladder = document.createElement("div");
+    ladder.className = "of-ladder";
+    const tape = document.createElement("div");
+    tape.className = "of-tape";
+    const heading = (text) => {
+      const el = document.createElement("h4");
+      el.textContent = text;
+      return el;
+    };
+    const section = (cls) => {
+      const el = document.createElement("div");
+      el.className = cls;
+      return el;
+    };
+    ladder.append(heading("Asks"), section("of-asks"), section("of-mid"), heading("Bids"), section("of-bids"));
+    tape.append(heading("Time & Sales"), section("of-trades"));
+    grid.append(ladder, tape);
+    host.appendChild(grid);
+  }
+  updateOrderflowRows(grid.querySelector(".of-asks"), (data.asks || []).slice().reverse()
+    .map(([price, size]) => ["of-row ask", `${Number(price).toFixed(2)} · ${size}`]));
+  const mid = grid.querySelector(".of-mid");
+  const last = data.last_price != null ? `Last ${Number(data.last_price).toFixed(2)}` : "Last —";
+  if (mid.textContent !== last) mid.textContent = last;
+  updateOrderflowRows(grid.querySelector(".of-bids"), (data.bids || [])
+    .map(([price, size]) => ["of-row bid", `${Number(price).toFixed(2)} · ${size}`]));
+  updateOrderflowRows(grid.querySelector(".of-trades"), (data.trades || [])
+    .map((t) => [`of-row ${t.side || "none"}`, `${fmtNyTapeTs(Number(t.ts))} ${Number(t.price).toFixed(2)} · ${t.size}`]));
+  if (initial) {
+    const ladder = grid.querySelector(".of-ladder");
+    ladder.scrollTop = Math.max(0, mid.offsetTop - ladder.offsetTop - ladder.clientHeight / 2 + mid.clientHeight / 2);
+  }
 }
 
 function refreshOrderflowOnSymbolChange() {
@@ -645,8 +696,12 @@ function toggleOrderflowPanel(open) {
   if (open) {
     const st = appState();
     pollOrderflow(st?.symbol || "NQ", st?.staticMode, st?.snapshot);
+    let ticks = 0;
     chartFeat.orderflowTimer = setInterval(() => {
       const s = appState();
+      ticks += 1;
+      // Historical data changes infrequently; refresh it every two seconds.
+      if (s?.mode === "historical" && ticks % 4 !== 0) return;
       pollOrderflow(s?.symbol || "NQ", s?.staticMode, s?.snapshot);
     }, 500);
   }
@@ -728,6 +783,7 @@ function bindFeatureControls() {
     saveDrawings(appState()?.symbol);
     if (typeof scheduleDraw === "function") scheduleDraw();
   });
+  document.getElementById("draw-undo")?.addEventListener("click", undoDrawingChange);
   document.getElementById("draw-delete")?.addEventListener("click", () => {
     if (!chartFeat.selectedId) return;
     chartFeat.drawings = chartFeat.drawings.filter((d) => d.id !== chartFeat.selectedId);
@@ -746,6 +802,7 @@ function bindFeatureControls() {
       try { localStorage.setItem("flowline.chartType", chartType.value); } catch {}
       chartFeat.indicatorCache = null;
       chartFeat.displayCandleCache = null;
+      if (typeof syncTimeframeUi === "function") syncTimeframeUi();
       if (typeof scheduleDraw === "function") scheduleDraw();
     });
   }
@@ -788,17 +845,21 @@ function bindFeatureControls() {
     loadWorkspacesMap();
     chartFeat.workspaces[name] = ws;
     saveWorkspacesMap();
+    const sel = document.getElementById("ws-select");
+    if (sel) sel.value = name;
     pushNotification(`Saved workspace “${name}”`);
   });
   document.getElementById("ws-load")?.addEventListener("click", () => {
-    const name = document.getElementById("ws-select")?.value
-      || document.getElementById("ws-name")?.value?.trim();
+    const typed = document.getElementById("ws-name")?.value?.trim();
+    const name = typed || document.getElementById("ws-select")?.value;
     loadWorkspacesMap();
     const ws = validateWorkspace(chartFeat.workspaces[name]);
     if (!ws) {
       pushNotification("Workspace not found");
       return;
     }
+    const sel = document.getElementById("ws-select");
+    if (sel) sel.value = name;
     const switched = applyWorkspaceToUi(ws);
     if (!switched && typeof loadHistory === "function") loadHistory(ws.range);
     pushNotification(`Loaded workspace “${ws.name}”`);
@@ -853,6 +914,8 @@ function handleDrawingPointer(ev, geom, phase) {
   const { mx, my } = typeof canvasPoint === "function" ? canvasPoint(ev) : { mx: 0, my: 0 };
   const anchor = geomTsPrice(geom, mx, my);
   if (phase === "down") {
+    if (ev.button != null && ev.button !== 0) return true;
+    if (mx < geom.left || mx > geom.right || my < geom.top || my > geom.bottom) return false;
     try { ev.target?.setPointerCapture?.(ev.pointerId); } catch {}
     chartFeat.drag = {
       type: chartFeat.tool,
@@ -871,6 +934,11 @@ function handleDrawingPointer(ev, geom, phase) {
     return true;
   }
   if (phase === "up" && chartFeat.drag) {
+    if (ev.type === "pointercancel") {
+      chartFeat.drag = null;
+      if (typeof scheduleDraw === "function") scheduleDraw();
+      return true;
+    }
     const d = validateDrawing({
       id: chartFeat.drag.id,
       type: chartFeat.drag.type,
@@ -894,9 +962,15 @@ function handleDrawingPointer(ev, geom, phase) {
 function bindKeyboardShortcuts() {
   window.addEventListener("keydown", (ev) => {
     if (isTypingTarget(document.activeElement)) return;
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") {
+      ev.preventDefault();
+      undoDrawingChange();
+      return;
+    }
     if (ev.key === "Escape") {
       chartFeat.tool = "pan";
       chartFeat.drag = null;
+      if (typeof scheduleDraw === "function") scheduleDraw();
       const sel = document.getElementById("draw-tool");
       if (sel) sel.value = "pan";
       return;
