@@ -25,6 +25,19 @@ impl Journal {
         }
     }
 
+    /// Drop events fully covered by a freshly loaded history tape. Definitions
+    /// stay so replays after partial eviction can still resolve instruments.
+    pub fn compact_through(&mut self, boundary: u64) {
+        while let Some(front) = self.events.front() {
+            if front.ts_event() < boundary {
+                let ts = self.events.pop_front().unwrap().ts_event();
+                self.evicted_through = Some(self.evicted_through.unwrap_or(0).max(ts));
+            } else {
+                break;
+            }
+        }
+    }
+
     // History is requested for all roots over the same half-open window.
     // Its exclusive end, never a different instrument's last tick, is the boundary.
     pub fn replay(&self, engine: &mut AnalyticsEngine, end: u64) -> anyhow::Result<()> {
@@ -41,6 +54,13 @@ impl Journal {
             }
         }
         Ok(())
+    }
+
+    /// Replay when possible; otherwise return a user-facing warning string.
+    pub fn try_replay(&self, engine: &mut AnalyticsEngine, end: u64) -> Option<String> {
+        self.replay(engine, end)
+            .err()
+            .map(|e| e.to_string())
     }
 }
 
@@ -81,5 +101,17 @@ mod tests {
         let mut e = AnalyticsEngine::new(EngineConfig::default());
         assert!(journal.replay(&mut e, 100).is_err());
         assert!(journal.replay(&mut e, 101).is_ok());
+    }
+
+    #[test]
+    fn compact_through_drops_history_covered_events() {
+        let mut j = Journal::default();
+        let batch = live_tick(1, 5_000_000, 6100., 22000.);
+        j.record(&batch);
+        assert!(!j.events.is_empty());
+        j.compact_through(10_000_000);
+        assert!(j.events.is_empty());
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        assert!(j.replay(&mut engine, 5_000_001).is_err());
     }
 }
