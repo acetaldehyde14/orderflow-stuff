@@ -166,31 +166,43 @@ impl LiveCursor {
             || head.last_ts != self.last_ts
             || self.offsets != head.offsets
             || zones;
+        let heavy = head.analytics.is_some().then(|| heavy_sections(&head));
+        let heavy_changed = heavy.as_ref().is_some_and(|heavy| {
+            heavy
+                .as_object()
+                .unwrap()
+                .iter()
+                .any(|(k, v)| self.heavy.get(k) != Some(v))
+        });
+        if !changed && !heavy_changed {
+            if let Some(heavy) = heavy {
+                self.heavy = heavy;
+                self.heavy_at = now;
+            }
+            return None;
+        }
         let mut body = json!(meta);
-        let mut heavy_changed = false;
-        if head.analytics.is_some() {
-            let heavy = heavy_sections(&head);
+        if let Some(heavy) = heavy {
             for (k, v) in heavy.as_object().unwrap() {
                 if self.heavy.get(k) != Some(v) {
                     body[k] = v.clone();
-                    heavy_changed = true;
                 }
             }
             self.heavy = heavy;
             self.heavy_at = now;
         }
-        if !changed && !heavy_changed {
-            return None;
-        }
         self.seq += 1;
-        body.as_object_mut().unwrap().extend(json!({
+        let fields = json!({
             "type":"delta","seq":self.seq,"symbol":head.root,"schema_version":head.schema_version,
             "last_price":head.last_price,"last_ts":head.last_ts,"cvd":head.cvd,
             "candle_count":head.candle_count,"candles":head.candles,"symbols":head.symbols,
             "offsets":head.offsets,
             "sweeps_len":head.sweeps_len,"absorptions_len":head.absorptions_len,
             "big_trades_len":head.big_trades_len,"options_flow_len":head.options_flow_len
-        }).as_object_mut().unwrap().clone());
+        });
+        if let Value::Object(fields) = fields {
+            body.as_object_mut().unwrap().extend(fields);
+        }
         let count = |i: usize| (head.offsets[i] - self.offsets[i]) as usize;
         body["sweeps"] = json!(&head.sweeps[head.sweeps.len() - count(0)..]);
         body["absorptions"] = json!(&head.absorptions[head.absorptions.len() - count(1)..]);
