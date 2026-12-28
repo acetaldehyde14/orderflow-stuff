@@ -123,7 +123,7 @@ impl FootprintBar {
     }
 
     fn sort_cells(&mut self) {
-        if self.cells.len() > 1 {
+        if !self.cells.windows(2).all(|w| w[0].tick <= w[1].tick) {
             self.cells.sort_unstable_by_key(|c| c.tick);
         }
     }
