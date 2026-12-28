@@ -16,12 +16,13 @@ const { chromium } = require("playwright");
   if (!title.includes("Flowline")) throw new Error("unexpected title: " + title);
   if (!lastNQ || lastNQ.trim() === "—") throw new Error("last price not loaded: " + lastNQ);
 
-  await page.evaluate(() => {
-    for (const d of document.querySelectorAll("details.more-menu")) {
-      if (d.querySelector("#chart-type")) d.open = true;
-      if (d.querySelector("#ws-save")) d.open = true;
-    }
-  });
+  const openMenu = async (id) => {
+    await page.evaluate((id) => {
+      document.getElementById(id).closest("details").open = true;
+    }, id);
+    await page.waitForTimeout(100);
+  };
+  await openMenu("chart-type");
   await page.selectOption("#chart-type", "heikin");
   await page.check("#ind-sma");
   await page.waitForTimeout(400);
@@ -37,12 +38,15 @@ const { chromium } = require("playwright");
   await page.waitForTimeout(200);
 
   await page.selectOption("#draw-tool", "pan");
+  await openMenu("ws-save");
   await page.fill("#ws-name", "ui-smoke");
   await page.click("#ws-save");
   await page.waitForTimeout(300);
 
+  await openMenu("chart-type");
   await page.selectOption("#chart-type", "candle");
   await page.uncheck("#ind-sma");
+  await openMenu("ws-load");
   await page.click("#ws-load");
   await page.waitForTimeout(600);
   const chartAfterWs = await page.inputValue("#chart-type");

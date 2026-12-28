@@ -775,6 +775,15 @@ function applyWorkspaceToUi(ws) {
 }
 
 function bindFeatureControls() {
+  const menus = [...document.querySelectorAll("details.more-menu")];
+  menus.forEach((menu) => {
+    menu.addEventListener("toggle", () => {
+      if (!menu.open) return;
+      menus.forEach((other) => {
+        if (other !== menu) other.open = false;
+      });
+    });
+  });
   document.getElementById("draw-tool")?.addEventListener("change", (ev) => {
     chartFeat.tool = ev.target.value || "pan";
   });

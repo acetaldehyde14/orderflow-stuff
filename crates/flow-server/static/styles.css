@@ -251,8 +251,14 @@ canvas { width: 100%; display: block; background: #0d141c; border-radius: 8px; }
 .alert-row button { background: transparent; border: 1px solid var(--line); color: var(--muted); border-radius: 4px; cursor: pointer; }
 
 @media (max-width: 980px) {
-  .layout { grid-template-columns: 1fr; }
-  .split { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .layout > .panel { min-width: 0; }
+  .split { grid-template-columns: minmax(0, 1fr); }
+  .split > * { min-width: 0; }
+  .chart-tools { flex-wrap: wrap; }
+  .panel-head > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .topbar > .controls { max-width: 100%; min-width: 0; }
+  .range-switch { flex-wrap: wrap; max-width: 100%; }
   .topbar { flex-direction: column; align-items: flex-start; }
   #header-collapse { position: absolute; top: 8px; right: 10px; }
   .topbar { padding-right: 48px; }
