@@ -168,6 +168,7 @@ pub async fn fetch_historical(
 /// Databento definition snapshots are published at UTC midnight Monday–Friday.
 /// A historical window that starts later in the day misses those records, and
 /// trades for unknown instruments are dropped.
+#[cfg(test)]
 fn day_chunks(start: OffsetDateTime, end: OffsetDateTime) -> Vec<(OffsetDateTime, OffsetDateTime)> {
     aligned_chunks(start, end, false)
 }
@@ -456,12 +457,7 @@ async fn schema_chunk(
 
 #[cfg(test)]
 pub fn history_chunk_count(start: OffsetDateTime, end: OffsetDateTime) -> u32 {
-    let hourly = (end - start).whole_hours() <= 2;
-    let chunks = if hourly {
-        hour_chunks(start, end)
-    } else {
-        day_chunks(start, end)
-    };
+    let chunks = hour_chunks(start, end);
     (chunks.len() as u32).saturating_add(1)
 }
 
@@ -482,11 +478,8 @@ where
     anyhow::ensure!(start < end, "history start must precede end");
     let futures: Vec<_> = roots.iter().map(|r| format!("{r}.FUT")).collect();
     let options: Vec<_> = roots.iter().map(|r| format!("{r}.OPT")).collect();
-    let days = if (end - start).whole_hours() <= 2 {
-        hour_chunks(start, end)
-    } else {
-        day_chunks(start, end)
-    };
+    // Hour chunks keep a day of MBP-10 from being decoded into one giant buffer.
+    let days = hour_chunks(start, end);
     let total = days.len() as u32 + 1;
     let mut coverage = Coverage {
         cache_hit: cache.is_some_and(|c| c.enabled()),
@@ -918,7 +911,7 @@ mod tests {
         assert!(history_chunk_count(start, end) >= 2);
         let day_start = datetime!(2026-12-17 15:30:00 UTC);
         let day_end = datetime!(2026-12-18 15:30:00 UTC);
-        assert!(history_chunk_count(day_start, day_end) >= 2);
+        assert!(history_chunk_count(day_start, day_end) >= 24);
     }
 
     #[test]
