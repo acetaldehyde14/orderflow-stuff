@@ -84,6 +84,9 @@ struct Runtime {
     live_error: Option<String>,
     last_live_recv: Option<Instant>,
     live_watermark: LiveWatermark,
+    live_mbp1: bool,
+    live_resubscribe: bool,
+    live_catchup_from: Option<u64>,
     es_px: f64,
     nq_px: f64,
     note: String,
@@ -224,6 +227,9 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
         live_error: None,
         last_live_recv: None,
         live_watermark: LiveWatermark::default(),
+        live_mbp1: live_depth_from_env(),
+        live_resubscribe: false,
+        live_catchup_from: None,
         es_px: 6125.,
         nq_px: 22140.,
         note: "Starting Flowline…".into(),
@@ -348,7 +354,9 @@ fn wants_databento_live(rt: &Runtime) -> bool {
 }
 
 fn live_replay_start(rt: &Runtime) -> Option<OffsetDateTime> {
-    let ts = if let Some(start) = rt.live_watermark.replay_start() {
+    let ts = if let Some(start) = rt.live_catchup_from {
+        start
+    } else if let Some(start) = rt.live_watermark.replay_start() {
         start
     } else {
         rt.ranges.values().map(|view| view.end).max()?
@@ -428,6 +436,15 @@ fn spawn_live_loop(state: AppState) {
                 continue;
             }
             if use_databento {
+                let resubscribe = {
+                    let mut rt = state.inner.write().await;
+                    let flag = rt.live_resubscribe;
+                    rt.live_resubscribe = false;
+                    flag
+                };
+                if resubscribe {
+                    databento = None;
+                }
                 if databento.is_none() {
                     {
                         let mut rt = state.inner.write().await;
@@ -458,7 +475,9 @@ fn spawn_live_loop(state: AppState) {
                             databento = Some(feed);
                             let mut rt = state.inner.write().await;
                             rt.live_watermark.begin_replay();
+                            rt.live_catchup_from = None;
                             if use_mbp1 {
+                                rt.live_mbp1 = true;
                                 collapse_live_books(&mut rt);
                             }
                             rt.live_feed = "streaming".into();
@@ -473,6 +492,8 @@ fn spawn_live_loop(state: AppState) {
                                     "Databento live mbp-10 unauthorized ({message}); falling back to mbp-1 for the rest of this run"
                                 );
                                 use_mbp1 = true;
+                                let mut rt = state.inner.write().await;
+                                rt.live_mbp1 = true;
                                 continue;
                             }
                             let mut rt = state.inner.write().await;
@@ -550,6 +571,8 @@ fn spawn_live_loop(state: AppState) {
                             "Databento live mbp-10 unauthorized ({message}); falling back to mbp-1 for the rest of this run"
                         );
                         use_mbp1 = true;
+                        let mut rt = state.inner.write().await;
+                        rt.live_mbp1 = true;
                     } else {
                         let mut rt = state.inner.write().await;
                         rt.live_feed = "error".into();
@@ -1116,12 +1139,27 @@ async fn load_range(
         rt.live_seq = 0;
         rt.live_watermark.reset();
     }
-    if let Some(engine) = live.as_mut() {
+    let catch_up = live.is_some() && matches!(source, "databento" | "cache");
+    if catch_up {
+        // The live session may have started before this history end was known.
+        // Rebuild from history and replay from that end so the gap is filled once.
+        live = Some(history.clone());
+        rt.journal = Journal::default();
+        rt.live_watermark.reset();
+        rt.live_catchup_from = Some(end);
+        rt.live_resubscribe = true;
+    } else if let Some(engine) = live.as_mut() {
         rt.journal.replay(engine, end)?;
         let replayed: Vec<_> = rt.journal.events_since(end).cloned().collect();
         for event in &replayed {
             rt.live_watermark.observe(event);
         }
+    }
+    if rt.live_mbp1 {
+        if let Some(engine) = live.as_mut() {
+            engine.collapse_books_to_l1();
+        }
+        history.collapse_books_to_l1();
     }
     rt.generation += 1;
     let generation = rt.generation;
