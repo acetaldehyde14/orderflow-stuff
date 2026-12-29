@@ -42,6 +42,96 @@ impl Journal {
         }
         Ok(())
     }
+
+    pub fn events_since(&self, end: u64) -> impl Iterator<Item = &MarketEvent> {
+        self.events.iter().filter(move |event| event.ts_event() >= end)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AppliedMark {
+    ts: u64,
+    count: u32,
+    skip_remaining: u32,
+}
+
+/// Remembers the last applied live record per instrument and record type.
+/// The watermark is consulted only while a reconnect replay overlaps records
+/// that were already applied. Definitions never move it.
+#[derive(Default)]
+pub struct LiveWatermark {
+    marks: HashMap<(u32, u8), AppliedMark>,
+    replaying: bool,
+    replay_from: u64,
+}
+
+impl LiveWatermark {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn replay_start(&self) -> Option<u64> {
+        self.marks.values().map(|mark| mark.ts).min()
+    }
+
+    pub fn begin_replay(&mut self) {
+        if self.marks.is_empty() {
+            return;
+        }
+        self.replaying = true;
+        self.replay_from = self.replay_start().unwrap_or(0);
+        for mark in self.marks.values_mut() {
+            mark.skip_remaining = mark.count;
+        }
+    }
+
+    pub fn should_skip(&mut self, event: &MarketEvent) -> bool {
+        if !self.replaying {
+            return false;
+        }
+        let Some(key) = record_key(event) else {
+            return false;
+        };
+        let Some(mark) = self.marks.get_mut(&key) else {
+            return false;
+        };
+        let ts = event.ts_event();
+        if ts < mark.ts {
+            return true;
+        }
+        if ts == mark.ts && mark.skip_remaining > 0 {
+            mark.skip_remaining -= 1;
+            return true;
+        }
+        false
+    }
+
+    pub fn observe(&mut self, event: &MarketEvent) {
+        let Some(key) = record_key(event) else {
+            return;
+        };
+        let ts = event.ts_event();
+        let mark = self.marks.entry(key).or_default();
+        if ts > mark.ts {
+            mark.ts = ts;
+            mark.count = 1;
+        } else if ts == mark.ts {
+            mark.count = mark.count.saturating_add(1);
+        }
+        if self.replaying && ts > self.replay_from {
+            self.replaying = false;
+        }
+    }
+}
+
+fn record_key(event: &MarketEvent) -> Option<(u32, u8)> {
+    match event {
+        MarketEvent::Definition(_) => None,
+        MarketEvent::Trade(trade) => Some((trade.instrument_id, 1)),
+        MarketEvent::Book(book) => Some((book.instrument_id, 2)),
+        MarketEvent::Quote { instrument_id, .. } => Some((*instrument_id, 3)),
+        MarketEvent::OpenInterest(oi) => Some((oi.instrument_id, 4)),
+    }
 }
 
 #[cfg(test)]

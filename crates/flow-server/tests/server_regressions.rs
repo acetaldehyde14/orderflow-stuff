@@ -131,6 +131,29 @@ fn historical_mode_discards_live_ticks_after_toggle() {
         hist_ts < live_ts,
         "historical mode should discard live-only ticks (hist {hist_ts}, live peak {live_ts})"
     );
+
+    http_request(
+        port,
+        "POST",
+        "/api/mode",
+        Some("{\"mode\":\"live\",\"symbol\":\"NQ\"}"),
+    );
+    let mut resumed = hist_ts;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(8) {
+        thread::sleep(Duration::from_millis(400));
+        let snap = http_request(port, "GET", "/api/snapshot?symbol=NQ&candles=40", None);
+        if let Some(ts) = parse_last_ts(json_after_headers(&snap)) {
+            if ts > resumed {
+                resumed = ts;
+                break;
+            }
+        }
+    }
+    assert!(
+        resumed > hist_ts,
+        "sample live ticks should resume after switching back from historical"
+    );
 }
 
 #[test]
