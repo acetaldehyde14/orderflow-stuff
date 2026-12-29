@@ -159,6 +159,24 @@ impl RestingBook {
         self.bids.len() > 1 || self.asks.len() > 1
     }
 
+    /// Drop levels below the best bid and ask. Used when live depth falls back
+    /// to MBP-1 so a historical MBP-10 book cannot stay frozen on screen.
+    pub fn collapse_to_l1(&mut self) {
+        self.orders.clear();
+        if let Some((px, sz)) = self.best_bid() {
+            self.bids.clear();
+            self.bids.insert(px, sz);
+        } else {
+            self.bids.clear();
+        }
+        if let Some((px, sz)) = self.best_ask() {
+            self.asks.clear();
+            self.asks.insert(px, sz);
+        } else {
+            self.asks.clear();
+        }
+    }
+
     /// Apply an L1 quote as top-of-book depth. Leaves a multi-level book unchanged
     /// so MBP-10 snapshots keep levels 2–10.
     pub fn apply_quote(&mut self, quote: &Quote) {
@@ -211,6 +229,22 @@ mod tests {
         assert_eq!(book.best_ask(), Some((f64_to_price(100.25), 6)));
         assert_eq!(book.bids.len(), 1);
         assert_eq!(book.asks.len(), 1);
+    }
+
+    #[test]
+    fn collapse_to_l1_keeps_only_the_best_level() {
+        let mut book = RestingBook::default();
+        book.bids.insert(f64_to_price(100.25), 7);
+        book.bids.insert(f64_to_price(100.00), 10);
+        book.asks.insert(f64_to_price(100.50), 4);
+        book.asks.insert(f64_to_price(100.75), 9);
+        book.collapse_to_l1();
+        assert_eq!(book.bids.len(), 1);
+        assert_eq!(book.asks.len(), 1);
+        assert!(!book.has_l2_depth());
+        book.apply_quote(&quote(100.00, 100.25, 3, 5));
+        assert_eq!(book.best_bid(), Some((f64_to_price(100.00), 3)));
+        assert_eq!(book.best_ask(), Some((f64_to_price(100.25), 5)));
     }
 
     #[test]

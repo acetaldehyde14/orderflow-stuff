@@ -548,7 +548,12 @@ pub struct LiveFeed {
 }
 
 impl LiveFeed {
-    pub async fn connect(dataset: &str, symbols: &[String], schemas: &[Schema]) -> Result<Self> {
+    pub async fn connect(
+        dataset: &str,
+        symbols: &[String],
+        schemas: &[Schema],
+        replay_start: Option<OffsetDateTime>,
+    ) -> Result<Self> {
         let mut client = LiveClient::builder()
             .key_from_env()
             .context("DATABENTO_API_KEY is required for Live API access")?
@@ -563,6 +568,10 @@ impl LiveFeed {
                 .build();
             if *schema == Schema::Definition {
                 subscription.start = Some(OffsetDateTime::UNIX_EPOCH);
+            } else if let Some(start) = replay_start {
+                // Inclusive replay from the historical coverage boundary. The
+                // engine drops records already covered by history.
+                subscription.start = Some(start);
             }
             client.subscribe(subscription).await?;
         }

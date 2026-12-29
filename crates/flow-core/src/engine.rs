@@ -11,6 +11,7 @@ use crate::candles::{Candle, CandleBuilder};
 use crate::footprint::{FootprintConfig, FOOTPRINT_SCHEMA_VERSION};
 use crate::gex::{DealerConvention, GexEngine, GexProfile};
 use crate::options_flow::{OptionsFlowConfig, OptionsFlowEngine, OptionsPrint};
+use crate::order_flow::{book_depth, FuturesTape, OrderFlowView};
 use crate::price_to_f64;
 use crate::roots::parent_future_root;
 use crate::sweeps::{SweepConfig, SweepDetector, SweepEvent};
@@ -104,6 +105,9 @@ pub struct Snapshot {
     pub old_hvn: Vec<crate::session::VolumeNode>,
     #[serde(default)]
     pub confluence: Vec<crate::session::ConfluenceHit>,
+    /// Append counters: sweeps, absorptions, big trades, options prints.
+    #[serde(default)]
+    pub offsets: [u64; 4],
 }
 
 /// Cheap live-update view: tail candles and recent events, with optional heavy sections.
@@ -163,6 +167,7 @@ struct FutureState {
     last_price: Option<i64>,
     last_side_px: Option<i64>,
     last_ts: u64,
+    tape: Option<FuturesTape>,
 }
 
 impl FutureState {
@@ -190,6 +195,7 @@ impl FutureState {
             last_price: None,
             last_side_px: None,
             last_ts: 0,
+            tape: None,
             def,
         }
     }
@@ -332,29 +338,36 @@ impl AnalyticsEngine {
         }
         self.last_trade.insert(trade.instrument_id, trade.ts_event);
         self.last_ts = self.last_ts.max(trade.ts_event);
-        let Some(def) = self.instruments.get(&trade.instrument_id).cloned() else {
-            return;
-        };
-        if def.kind.is_option() {
-            let quote = trade_quote(trade)
-                .or_else(|| self.option_quotes.get(&trade.instrument_id).cloned());
+        let instrument_id = trade.instrument_id;
+        let kind = self
+            .instruments
+            .get(&instrument_id)
+            .map(|def| def.kind)
+            .unwrap_or(InstrumentKind::Other);
+        if kind.is_option() {
+            let quote =
+                trade_quote(trade).or_else(|| self.option_quotes.get(&instrument_id).cloned());
             if let Some(q) = &quote {
-                self.gex.set_quote(trade.instrument_id, q.clone());
+                self.gex.set_quote(instrument_id, q.clone());
             }
-            self.gex.set_last(trade.instrument_id, trade.price_f64());
-            let underlying_price = self.resolve_underlying_price(&def);
+            self.gex.set_last(instrument_id, trade.price_f64());
+            let underlying_price = self
+                .instruments
+                .get(&instrument_id)
+                .and_then(|def| self.resolve_underlying_price(def));
             if let Some(spot) = underlying_price {
-                self.gex
-                    .update_iv(trade.instrument_id, spot, trade.ts_event);
+                self.gex.update_iv(instrument_id, spot, trade.ts_event);
             }
-            self.options
-                .on_trade(trade, &def, quote.as_ref(), underlying_price);
+            if let Some(def) = self.instruments.get(&instrument_id) {
+                self.options
+                    .on_trade(trade, def, quote.as_ref(), underlying_price);
+            }
             return;
         }
-        if def.kind != InstrumentKind::Future {
+        if kind != InstrumentKind::Future {
             return;
         }
-        let Some(fut) = self.futures.get_mut(&trade.instrument_id) else {
+        let Some(fut) = self.futures.get_mut(&instrument_id) else {
             return;
         };
         if let Some(q) = trade_quote(trade) {
@@ -369,6 +382,12 @@ impl AnalyticsEngine {
         fut.last_ts = fut.last_ts.max(trade.ts_event);
         fut.session.on_trade(trade, fut.def.tick_size);
         fut.candles.on_trade(trade, side);
+        if fut.tape.is_none() {
+            fut.tape = Some(FuturesTape::default());
+        }
+        if let Some(tape) = fut.tape.as_mut() {
+            tape.record(trade.ts_event, trade.price, trade.size, side);
+        }
         fut.volume.on_trade(trade, side);
         fut.tpo.on_trade(trade);
         fut.big_trades.on_trade(trade, side);
@@ -377,6 +396,35 @@ impl AnalyticsEngine {
             fut.absorption.on_sweep(&sweep, &fut.book);
         }
         fut.absorption.evaluate(trade, &fut.book);
+    }
+
+    pub fn order_flow(&self, root: &str, depth: usize, trades: usize) -> Option<OrderFlowView> {
+        let fut_id = self.front_month_id(root)?;
+        let fut = self.futures.get(&fut_id)?;
+        let (bids, asks) = book_depth(&fut.book, depth);
+        let trade_list = fut
+            .tape
+            .as_ref()
+            .map(|tape| tape.newest_first(trades))
+            .unwrap_or_default();
+        Some(OrderFlowView {
+            root: fut.def.root.clone(),
+            symbol: fut.def.symbol.clone(),
+            tick_size: fut.def.tick_size,
+            last_price: fut.last_price.map(price_to_f64),
+            last_ts: fut.last_ts,
+            bids,
+            asks,
+            trades: trade_list,
+            l1_only: !fut.book.has_l2_depth(),
+        })
+    }
+
+    /// Collapse every futures book to top-of-book after live depth falls back to MBP-1.
+    pub fn collapse_books_to_l1(&mut self) {
+        for fut in self.futures.values_mut() {
+            fut.book.collapse_to_l1();
+        }
     }
 
     pub fn snapshot(&self, root: &str, candle_limit: usize) -> Option<Snapshot> {
@@ -422,6 +470,12 @@ impl AnalyticsEngine {
             lvn,
             old_hvn,
             confluence,
+            offsets: [
+                fut.sweeps.emitted,
+                fut.absorption.emitted,
+                fut.big_trades.emitted,
+                self.options.count(root),
+            ],
         })
     }
 
@@ -974,5 +1028,36 @@ mod tests {
                 vec![3 * size]
             );
         }
+    }
+
+    #[test]
+    fn order_flow_matches_front_month_and_serializes_tape() {
+        use crate::types::Quote;
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        engine.on_event(&MarketEvent::Definition(future(2, "NQZ6", 1_000)));
+        engine.on_event(&MarketEvent::Trade(trade(2, 100, 22_140.0, 3)));
+        let mut sell = trade(2, 110, 22_139.75, 2);
+        sell.side = Side::Sell;
+        engine.on_event(&MarketEvent::Trade(sell));
+        engine.on_event(&MarketEvent::Quote {
+            ts_event: 110,
+            instrument_id: 2,
+            quote: Quote {
+                bid_px: f64_to_price(22_139.75),
+                ask_px: f64_to_price(22_140.25),
+                bid_sz: 8,
+                ask_sz: 4,
+            },
+        });
+        let flow = engine.order_flow("NQ", 5, 10).expect("order flow");
+        assert_eq!(flow.root, "NQ");
+        assert_eq!(flow.symbol, "NQZ6");
+        assert_eq!(flow.last_price, Some(22_139.75));
+        assert_eq!(flow.trades.len(), 2);
+        assert_eq!(flow.trades[0].side, crate::order_flow::TapeSide::Sell);
+        assert!(!flow.bids.is_empty() && !flow.asks.is_empty());
+        let json = serde_json::to_value(&flow).unwrap();
+        assert_eq!(json["trades"][0]["side"], "sell");
+        assert!(engine.order_flow("XX", 5, 10).is_none());
     }
 }

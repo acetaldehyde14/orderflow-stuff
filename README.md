@@ -80,6 +80,7 @@ cargo run -p flow-server -- historical --symbol ES --dataset GLBX.MDP3 \
 - `GET /api/status`
 - `GET /api/snapshot?symbol=ES&candles=8000&range=1d`
 - `GET /api/history?symbol=ES&range=7d` (`refresh=true` or `cache=false` bypasses disk cache)
+- `GET /api/orderflow?symbol=NQ&depth=10&trades=100` returns the front-month order book (best bids and asks first) and recent trades (newest first). `depth` is limited to 1–50 and `trades` to 0–200.
 - `GET /api/cache` and `POST /api/cache` with `{"enabled":true}` or `{"clear":true}`
 - `POST /api/mode` with `{"mode":"historical"}` or `{"mode":"live"}`
 - `GET /api/ws` sends snapshots and sequenced updates. A subscription such as `{"symbol":"ES","range":"6h","bar_secs":"15"}` selects the native interval. Load it through HTTP first. Mode is shared across clients.

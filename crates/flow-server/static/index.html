@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Flowline — Futures Order Flow & Options Analytics</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6feb'/><text x='16' y='21' text-anchor='middle' font-size='12' fill='white'>FL</text></svg>" />
-  <link rel="stylesheet" href="/styles.css?v=15" />
+  <link rel="stylesheet" href="/styles.css?v=18" />
   <script>
     try {
       if (localStorage.getItem("flowline.headerCollapsed") === "1") {
@@ -92,6 +92,61 @@
         <label class="toggle"><input id="imprint-oc" type="checkbox" checked /> O/C Bar</label>
         <button id="imprint-settings-btn" type="button">Imprint Settings</button>
       </div>
+      <details class="more-menu">
+        <summary>Chart+</summary>
+        <div class="more-body">
+          <label>Chart
+            <select id="chart-type">
+              <option value="candle" selected>Candles</option>
+              <option value="ohlc">OHLC</option>
+              <option value="line">Line</option>
+              <option value="heikin">Heikin Ashi</option>
+            </select>
+          </label>
+          <label>Draw
+            <select id="draw-tool">
+              <option value="pan" selected>Pan</option>
+              <option value="hline">H-Line</option>
+              <option value="trend">Trend</option>
+              <option value="rect">Rect</option>
+              <option value="fib">Fib</option>
+              <option value="measure">Ruler</option>
+            </select>
+          </label>
+          <button id="draw-delete" type="button">Del</button>
+          <button id="draw-clear" type="button">Clear</button>
+          <button id="draw-undo" type="button" title="Undo drawing change (Ctrl+Z)">Undo</button>
+          <label class="toggle"><input id="ind-sma" type="checkbox" /> SMA 20</label>
+          <label class="toggle"><input id="ind-ema" type="checkbox" /> EMA 50</label>
+          <label class="toggle"><input id="ind-vwap" type="checkbox" /> VWAP±σ</label>
+          <label class="toggle"><input id="ind-volpane" type="checkbox" /> Vol pane</label>
+          <button id="toggle-orderflow" type="button">DOM / T&amp;S</button>
+          <button id="help-btn" type="button" title="Shortcuts">?</button>
+        </div>
+      </details>
+      <details class="more-menu">
+        <summary>Workspace</summary>
+        <div class="more-body workspace-body">
+          <label>Saved
+            <select id="ws-select"></select>
+          </label>
+          <input id="ws-name" class="compact-input" type="text" placeholder="name" maxlength="24" />
+          <button id="ws-save" type="button">Save</button>
+          <button id="ws-load" type="button">Load</button>
+          <div id="alert-list" class="alert-list"></div>
+          <label>Alert
+            <select id="alert-type">
+              <option value="price_above">Price above</option>
+              <option value="price_below">Price below</option>
+              <option value="big">Big trade</option>
+              <option value="sweep">New sweep</option>
+            </select>
+          </label>
+          <input id="alert-level" class="compact-input" type="number" step="0.25" placeholder="lvl" />
+          <input id="alert-minsize" class="compact-input" type="number" value="40" title="Min size for big trade alerts" />
+          <button id="alert-add" type="button">Add alert</button>
+        </div>
+      </details>
     </div>
     <div class="stats">
       <div><span>Last</span><b id="last-price">—</b></div>
@@ -140,6 +195,15 @@
   </div>
 
   <p id="banner" class="banner">Loading sample analytics…</p>
+  <div id="flow-notify" class="flow-notify" aria-live="polite"></div>
+  <div id="help-panel" class="help-panel hidden" aria-label="Keyboard shortcuts">
+    <h3>Shortcuts</h3>
+    <ul>
+      <li><kbd>↑</kbd>/<kbd>↓</kbd> nudge price · <kbd>←</kbd>/<kbd>→</kbd> pan time</li>
+      <li><kbd>Esc</kbd> cancel drawing · <kbd>?</kbd> toggle this panel</li>
+      <li>Wheel zoom · drag pan · axis drag scales Y</li>
+    </ul>
+  </div>
 
   <main class="layout">
     <section class="panel chart-panel">
@@ -161,8 +225,16 @@
       <div id="chart-ohlc" class="chart-ohlc">Hover a candle for OHLCV</div>
       <div class="chart-wrap">
         <canvas id="chart" width="1100" height="500"></canvas>
+        <canvas id="chart-overlay" class="chart-overlay" width="1100" height="500"></canvas>
         <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip"></div>
       </div>
+      <canvas id="vol-pane" class="vol-pane hidden" width="1100" height="100"></canvas>
+      <section class="panel hidden-panel" id="orderflow-panel">
+        <div class="panel-head">
+          <h2>DOM · Time &amp; Sales</h2>
+        </div>
+        <div id="orderflow-body" class="orderflow-body">Collapsed — open via DOM / T&amp;S in Chart+.</div>
+      </section>
       <div class="legend" id="chart-legend">
         <span><i class="swatch absorb-buy"></i> Buyer absorption</span>
         <span><i class="swatch absorb-sell"></i> Seller absorption</span>
@@ -235,7 +307,9 @@
     </section>
   </main>
 
-  <script src="/imprint.js?v=16"></script>
-  <script src="/app.js?v=16"></script>
+  <script src="/chart-lib.js?v=18"></script>
+  <script src="/chart-features.js?v=18"></script>
+  <script src="/imprint.js?v=18"></script>
+  <script src="/app.js?v=18"></script>
 </body>
 </html>

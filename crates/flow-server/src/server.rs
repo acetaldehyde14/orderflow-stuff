@@ -31,7 +31,7 @@ use crate::ingest::{
     stream_historical_bundle, LiveFeed,
 };
 use crate::live_delta::{init_cursor, snapshot_message, EnvelopeMeta, LiveCursor};
-use crate::live_merge::Journal;
+use crate::live_merge::{Journal, LiveWatermark};
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
 
 const RANGE_LRU_CAP: usize = 2;
@@ -83,6 +83,7 @@ struct Runtime {
     live_feed: String,
     live_error: Option<String>,
     last_live_recv: Option<Instant>,
+    live_watermark: LiveWatermark,
     es_px: f64,
     nq_px: f64,
     note: String,
@@ -164,6 +165,13 @@ struct CacheBody {
     clear: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct OrderFlowQuery {
+    symbol: Option<String>,
+    depth: Option<usize>,
+    trades: Option<usize>,
+}
+
 pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
     let runtime = empty_runtime(&opts);
     let (tx, _) = broadcast::channel(64);
@@ -185,6 +193,7 @@ pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
         .route("/api/history", get(history))
         .route("/api/mode", post(set_mode))
         .route("/api/cache", get(cache_status).post(cache_control))
+        .route("/api/orderflow", get(order_flow))
         .route("/api/ws", get(ws_handler))
         .route_service("/", ServeFile::new(index))
         .fallback_service(ServeDir::new(static_dir))
@@ -214,6 +223,7 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
         live_feed: "connecting".into(),
         live_error: None,
         last_live_recv: None,
+        live_watermark: LiveWatermark::default(),
         es_px: 6125.,
         nq_px: 22140.,
         note: "Starting Flowline…".into(),
@@ -331,10 +341,28 @@ fn native_bar_secs(requested: u32) -> u32 {
 
 fn wants_databento_live(rt: &Runtime) -> bool {
     rt.mode == "live"
-        && matches!(rt.source.as_str(), "databento" | "cache")
+        && matches!(rt.source.as_str(), "databento" | "cache" | "loading")
         && api_key_present()
         && !rt.force_sample
         && rt.dbn.is_empty()
+}
+
+fn live_replay_start(rt: &Runtime) -> Option<OffsetDateTime> {
+    let ts = if let Some(start) = rt.live_watermark.replay_start() {
+        start
+    } else {
+        rt.ranges.values().map(|view| view.end).max()?
+    };
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ts)).ok()
+}
+
+fn collapse_live_books(rt: &mut Runtime) {
+    for view in rt.ranges.values_mut() {
+        if let Some(engine) = view.live.as_mut() {
+            engine.collapse_books_to_l1();
+        }
+        view.history.collapse_books_to_l1();
+    }
 }
 
 fn live_age_ms(rt: &Runtime) -> Option<u64> {
@@ -419,12 +447,20 @@ fn spawn_live_loop(state: AppState) {
                             "NQ.OPT".into(),
                         ],
                         &live_schemas(depth),
+                        {
+                            let rt = state.inner.read().await;
+                            live_replay_start(&rt)
+                        },
                     )
                     .await
                     {
                         Ok(feed) => {
                             databento = Some(feed);
                             let mut rt = state.inner.write().await;
+                            rt.live_watermark.begin_replay();
+                            if use_mbp1 {
+                                collapse_live_books(&mut rt);
+                            }
                             rt.live_feed = "streaming".into();
                             rt.live_error = None;
                             refresh_live_note(&mut rt);
@@ -570,10 +606,30 @@ async fn apply_events(state: &AppState, events: &[MarketEvent]) {
 
 fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
     rt.journal.record(events);
+    let min_end = rt
+        .ranges
+        .values()
+        .filter(|view| view.live.is_some())
+        .map(|view| view.end)
+        .min()
+        .unwrap_or(0);
+    let mut accepted = vec![false; events.len()];
+    for (index, event) in events.iter().enumerate() {
+        if matches!(event, MarketEvent::Definition(_)) {
+            accepted[index] = true;
+            continue;
+        }
+        if event.ts_event() < min_end || rt.live_watermark.should_skip(event) {
+            continue;
+        }
+        accepted[index] = true;
+        rt.live_watermark.observe(event);
+    }
     for view in rt.ranges.values_mut() {
         if let Some(engine) = &mut view.live {
-            for event in events {
-                if matches!(event, MarketEvent::Definition(_)) || event.ts_event() >= view.end {
+            for (event, keep) in events.iter().zip(accepted.iter()) {
+                if *keep && (matches!(event, MarketEvent::Definition(_)) || event.ts_event() >= view.end)
+                {
                     engine.on_event(event);
                 }
             }
@@ -715,6 +771,7 @@ async fn set_mode(State(state): State<AppState>, Json(body): Json<ModeBody>) -> 
         if rt.mode != body.mode {
             rt.mode = body.mode;
             rt.journal = Journal::default();
+            rt.live_watermark.reset();
             rt.live_seq = 0;
             rt.generation += 1;
             let generation = rt.generation;
@@ -795,6 +852,44 @@ async fn cache_status(State(state): State<AppState>) -> impl IntoResponse {
         "dir": rt.cache.dir().display().to_string(),
         "ttl_secs": rt.cache.config().ttl_secs,
     }))
+}
+
+async fn order_flow(
+    State(state): State<AppState>,
+    Query(q): Query<OrderFlowQuery>,
+) -> impl IntoResponse {
+    let symbol = q
+        .symbol
+        .unwrap_or_else(|| DEFAULT_SYMBOL.into())
+        .to_uppercase();
+    let depth = q.depth.unwrap_or(10).clamp(1, 50);
+    let trades = q.trades.unwrap_or(100).clamp(0, 200);
+    let body = {
+        let rt = state.inner.read().await;
+        if rt.loading && rt.current().is_none() {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"loading"})),
+            )
+                .into_response();
+        }
+        let Some(view) = rt.current() else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error":format!("unknown symbol {symbol}")})),
+            )
+                .into_response();
+        };
+        view.view().order_flow(&symbol, depth, trades)
+    };
+    match body {
+        Some(body) => Json(body).into_response(),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":format!("unknown symbol {symbol}")})),
+        )
+            .into_response(),
+    }
 }
 
 async fn cache_control(
@@ -990,6 +1085,7 @@ async fn load_range(
                     "Databento history failed ({e}). Using sample data."
                 ));
                 history = AnalyticsEngine::new(engine_config(native));
+                source = "sample";
             }
         }
     }
@@ -1008,16 +1104,24 @@ async fn load_range(
     let source_changed = rt.source != source
         && !matches!(
             (rt.source.as_str(), source),
-            ("databento", "cache") | ("cache", "databento")
+            ("databento", "cache")
+                | ("cache", "databento")
+                | ("loading", "databento")
+                | ("loading", "cache")
         );
     if source_changed {
         rt.journal = Journal::default();
         rt.ranges = RangeLru::new(RANGE_LRU_CAP);
         rt.sim_clock = end;
         rt.live_seq = 0;
+        rt.live_watermark.reset();
     }
     if let Some(engine) = live.as_mut() {
         rt.journal.replay(engine, end)?;
+        let replayed: Vec<_> = rt.journal.events_since(end).cloned().collect();
+        for event in &replayed {
+            rt.live_watermark.observe(event);
+        }
     }
     rt.generation += 1;
     let generation = rt.generation;
@@ -1215,6 +1319,7 @@ pub async fn run_live(symbol: String, dataset: String, sample: bool, limit: usiz
                 databento::dbn::Schema::Definition,
                 databento::dbn::Schema::Tbbo,
             ],
+            None,
         )
         .await?;
         let mut accepted = 0;
@@ -1297,4 +1402,122 @@ fn static_dir() -> PathBuf {
         .into_iter()
         .find(|p| p.join("index.html").exists())
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static"))
+}
+
+#[cfg(test)]
+mod live_watermark_tests {
+    use super::*;
+    use flow_core::types::{Instrument, Side, Trade};
+    use flow_core::{f64_to_price, F_LAST};
+
+    fn runtime_with_live() -> Runtime {
+        let mut rt = empty_runtime(&ServeOptions {
+            dbn: Vec::new(),
+            force_sample: true,
+            lookback: Lookback::days(1),
+            cache: crate::cache::CacheConfig {
+                enabled: false,
+                dir: std::env::temp_dir().join("flowline-watermark-test"),
+                ttl_secs: 1,
+            },
+        });
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        let mut def = Instrument::future(1002, "NQZ6", "NQ", 0.25, 20.0);
+        def.expiration_ns = Some(1_800_000_000_000_000_000);
+        engine.on_event(&MarketEvent::Definition(def));
+        rt.source = "sample".into();
+        rt.mode = "live".into();
+        rt.ranges.insert(
+            15,
+            LoadedRange {
+                history: engine.clone(),
+                live: Some(engine),
+                lookback: Lookback::days(1),
+                source: "sample".into(),
+                note: String::new(),
+                warning: None,
+                cache_hit: false,
+                generation: 1,
+                end: 1_000,
+            },
+        );
+        rt
+    }
+
+    fn trade(ts: u64, sequence: u32) -> MarketEvent {
+        MarketEvent::Trade(Trade {
+            ts_event: ts,
+            ts_recv: ts,
+            instrument_id: 1002,
+            price: f64_to_price(22_140.0),
+            size: 1,
+            side: Side::Buy,
+            flags: F_LAST,
+            sequence,
+            bid_px: None,
+            ask_px: None,
+            bid_sz: None,
+            ask_sz: None,
+        })
+    }
+
+    fn applied_trades(rt: &Runtime) -> u64 {
+        rt.current()
+            .and_then(|view| view.live.as_ref())
+            .and_then(|engine| engine.snapshot("NQ", 20))
+            .map(|snap| snap.candles.iter().map(|candle| u64::from(candle.trade_count)).sum())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn definition_expiry_does_not_drop_later_trades() {
+        let mut rt = runtime_with_live();
+        let mut def = Instrument::future(1002, "NQZ6", "NQ", 0.25, 20.0);
+        def.expiration_ns = Some(1_900_000_000_000_000_000);
+        apply_live_batch(&mut rt, &[MarketEvent::Definition(def)]);
+        let trades: Vec<_> = (0..30).map(|i| trade(2_000 + i, i as u32)).collect();
+        apply_live_batch(&mut rt, &trades);
+        assert_eq!(applied_trades(&rt), 30);
+    }
+
+    #[test]
+    fn shared_timestamps_across_batches_are_kept() {
+        let mut rt = runtime_with_live();
+        let first: Vec<_> = (0..10).map(|i| trade(5_000, i)).collect();
+        apply_live_batch(&mut rt, &first);
+        let second: Vec<_> = (10..30).map(|i| trade(5_000, i)).collect();
+        apply_live_batch(&mut rt, &second);
+        assert_eq!(applied_trades(&rt), 30);
+        // A slightly older trade must not raise a watermark that drops the next print.
+        apply_live_batch(&mut rt, &[trade(4_990, 30), trade(5_000, 31)]);
+        assert_eq!(applied_trades(&rt), 31);
+    }
+
+    #[test]
+    fn switching_back_to_live_keeps_accepting_trades() {
+        let mut rt = runtime_with_live();
+        apply_live_batch(&mut rt, &[trade(8_000, 1)]);
+        assert_eq!(applied_trades(&rt), 1);
+        rt.mode = "historical".into();
+        rt.live_watermark.reset();
+        if let Some(view) = rt.ranges.values_mut().next() {
+            view.live = Some(view.history.clone());
+        }
+        rt.mode = "live".into();
+        apply_live_batch(&mut rt, &[trade(8_100, 2), trade(8_100, 3)]);
+        assert_eq!(applied_trades(&rt), 2);
+    }
+
+    #[test]
+    fn reconnect_replay_skips_only_the_already_applied_overlap() {
+        let mut rt = runtime_with_live();
+        apply_live_batch(&mut rt, &[trade(9_000, 1), trade(9_000, 2)]);
+        assert_eq!(applied_trades(&rt), 2);
+        rt.live_watermark.begin_replay();
+        apply_live_batch(
+            &mut rt,
+            &[trade(9_000, 1), trade(9_000, 2), trade(9_100, 3)],
+        );
+        assert_eq!(applied_trades(&rt), 3);
+    }
 }

@@ -3,18 +3,41 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const read = name => fs.readFileSync("public/" + name, "utf8");
-for (const name of ["app.js", "imprint.js", "index.html", "styles.css"]) {
+for (const name of ["app.js", "imprint.js", "index.html", "styles.css", "chart-lib.js", "chart-features.js"]) {
   assert.equal(read(name), fs.readFileSync("crates/flow-server/static/" + name, "utf8"));
 }
-const app = read("app.js").split('$("symbol").onchange =')[0];
+const prelude = read("chart-lib.js") + "\n" + read("chart-features.js") + "\n";
+const app = prelude + read("app.js").split('$("symbol").onchange =')[0];
 const ctx = new Proxy({ measureText: s => ({ width: String(s).length * 6 }) },
   { get: (obj, key) => obj[key] || (() => {}) });
 const elements = {};
+function makeEl(tag) {
+  const kids = [];
+  return {
+    tagName: String(tag).toUpperCase(),
+    className: "",
+    style: {},
+    checked: true,
+    clientWidth: tag === "canvas" ? 1300 : 0,
+    children: kids,
+    childNodes: kids,
+    textContent: "",
+    innerHTML: "",
+    classList: { toggle() {}, add() {}, remove() {} },
+    appendChild(c) { kids.push(c); return c; },
+    append(...nodes) { nodes.forEach((n) => kids.push(n)); },
+    replaceChildren(...nodes) { kids.length = 0; nodes.forEach((n) => kids.push(n)); },
+    getContext: () => ctx,
+    parentElement: { querySelector: () => ({ style: { display: "" } }) },
+  };
+}
 const document = {
-  getElementById: id => elements[id] ??= {
-    clientWidth: 1300, getContext: () => ctx, style: {}, checked: true,
-    classList: { toggle() {} },
-  },
+  getElementById: id => elements[id] ??= makeEl("div"),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (t) => ({ textContent: t, nodeType: 3 }),
+  body: makeEl("body"),
+  activeElement: null,
+  hidden: false,
 };
 for (const symbol of ["es", "nq"]) {
   const sample = JSON.parse(read("sample-" + symbol + ".json"));
@@ -47,10 +70,65 @@ for (const symbol of ["es", "nq"]) {
     imprintState.deltaFilter = 100;
     assert.equal(prep(), false);
     assert.equal(mergeEvents([], [{side:"buy"},{side:"sell"}], 2).length, 2);
+    const evBase = [{side:"buy"}];
+    const mergedEvents = mergeEvents(evBase, [{side:"sell"}], 5);
+    assert.equal(mergedEvents, evBase, "live event updates reuse the retained array");
+    assert.equal(evBase.length, 2);
+    assert.equal(mergeEvents(evBase, [], 5), evBase);
+    state.dataRevision = 5;
+    bumpDataRevision();
+    assert.equal(state.dataRevision, 6);
     renderFeeds(snap);
+    renderOptions({ ...snap, options_flow: [] });
+    assert.equal($("options-tape").children[0].textContent, "No option prints");
     const expected = Math.min(20, snap.sweep_absorptions.length)
       + Math.min(20, snap.absorptions.filter(a => !a.from_sweep).length);
-    assert.equal($("absorptions").innerHTML.match(/class="row"/g).length, expected);
+    assert.equal($("absorptions").children.length, expected);
+    const live = JSON.parse(JSON.stringify(snap));
+    state.staticMode = false;
+    state.range = "7d";
+    state.barSecs = 60;
+    state.nativeBarSecs = 15;
+    state.baseSnapshot = live;
+    const initial = viewSnapshot();
+    const firstAggregated = initial.candles[0];
+    const tail = JSON.parse(JSON.stringify(live.candles.at(-1)));
+    tail.close += 0.25;
+    tail.high = Math.max(tail.high, tail.close);
+    state.wsSeq = 0;
+    applySnapshot = () => {};
+    applyDelta({ seq: 1, symbol: live.root, generation: state.generation, mode: "live",
+      last_ts: live.last_ts, last_price: tail.close, candles: [tail] });
+    bumpDataRevision();
+    const updated = viewSnapshot();
+    assert.equal(updated.candles[0], firstAggregated, "live updates reuse completed aggregated candles");
+    assert.equal(updated.candles.at(-1).close, tail.close);
+    assert.equal(mergeEvents([{ side: "buy" }], [], 0).length, 0);
+    $("ind-sma").checked = $("ind-ema").checked = $("ind-vwap").checked = true;
+    bumpDataRevision();
+    const beforeIndicators = indicatorBundle(updated.candles);
+    const beforeHa = displayCandlesCached(updated.candles, "heikin");
+    const nextTail = JSON.parse(JSON.stringify(tail));
+    nextTail.close -= 0.5;
+    nextTail.low = Math.min(nextTail.low, nextTail.close);
+    nextTail.volume += 3;
+    let captured;
+    applySnapshot = (s, note, opts) => { captured = opts; };
+    applyDelta({ seq: 2, symbol: live.root, generation: state.generation, mode: "live",
+      last_ts: live.last_ts, last_price: nextTail.close, candles: [nextTail] });
+    bumpDataRevision(captured.changedFrom);
+    const nextView = viewSnapshot();
+    const afterIndicators = indicatorBundle(nextView.candles);
+    assert.equal(afterIndicators.vwap, beforeIndicators.vwap, "live indicators reuse previous series");
+    const plain = v => JSON.parse(JSON.stringify(v));
+    assert.deepEqual(plain(afterIndicators.sma20), plain(computeSma(nextView.candles, 20)));
+    assert.deepEqual(plain(afterIndicators.ema50), plain(computeEma(nextView.candles, 50)));
+    assert.deepEqual(plain(afterIndicators.vwap), plain(computeSessionVwap(nextView.candles)));
+    const afterHa = displayCandlesCached(nextView.candles, "heikin");
+    assert.equal(afterHa, beforeHa);
+    assert.deepEqual(plain(afterHa), plain(heikinAshiCandles(nextView.candles)));
+    $("ind-sma").checked = $("ind-ema").checked = $("ind-vwap").checked = false;
+    state.barSecs = 15;
     state.liveSnap = snap;
     releaseSnapshotMemory();
     const start = snap.candles.at(-1).start_ns;
@@ -61,6 +139,35 @@ for (const symbol of ["es", "nq"]) {
       assert.equal(last.footprint.rows.reduce((n, row) => n + row[1] + row[2], 0), last.volume);
     }
     assert.ok(snap.candles.at(-1).start_ns > start);
+    const full = JSON.parse(JSON.stringify(sample.snapshot));
+    const kept = full.candles.length;
+    state.range = "1h";
+    const narrowed = filterSnapshotRange(full, "1h").candles.length;
+    state.range = "7d";
+    const expanded = filterSnapshotRange(full, "7d").candles.length;
+    assert.ok(narrowed < expanded, "expanding the range recovers candles from the retained tape");
+    assert.equal(full.candles.length, kept);
+    const notes = [];
+    pushNotification = (text) => notes.push(text);
+    chartFeat.alerts = [{
+      id: "same-ts", symbol: snap.root, type: "big", minSize: 40, fired: false,
+      sweepOffset: 0, bigOffset: 1, since: 5,
+    }];
+    chartFeat.otherAlerts = [];
+    state.mode = "live";
+    state.baseSnapshot = {
+      root: snap.root,
+      offsets: [0, 0, 3, 0],
+      sweeps: [],
+      big_trades: [
+        { ts_event: 5, price: 1, size: 10 },
+        { ts_event: 5, price: 1, size: 50 },
+        { ts_event: 5, price: 1, size: 12 },
+      ],
+    };
+    evaluateAlerts(state.baseSnapshot, snap.root);
+    assert.equal(chartFeat.alerts[0].fired, true, "same-timestamp big trade fires");
+    assert.match(notes.join(" "), /big trade 50/);
   `, { document, window: { innerWidth: 1400 }, sample, assert });
   console.log(symbol, "passed");
 }

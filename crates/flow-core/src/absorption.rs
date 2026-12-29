@@ -92,7 +92,7 @@ pub struct SweepAbsorptionEvent {
     pub mitigated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Cluster {
     ts_event: u64,
     instrument_id: u32,
@@ -120,6 +120,7 @@ pub struct AbsorptionDetector {
     pub zone_revision: u64,
     pub sweep_absorptions: Vec<SweepAbsorptionEvent>,
     max_events: usize,
+    cluster_keys_scratch: Vec<(u32, i64, Side)>,
 }
 
 impl AbsorptionDetector {
@@ -134,6 +135,7 @@ impl AbsorptionDetector {
             zone_revision: 0,
             sweep_absorptions: Vec::new(),
             max_events,
+            cluster_keys_scratch: Vec::new(),
         }
     }
 
@@ -187,17 +189,22 @@ impl AbsorptionDetector {
     }
 
     pub fn evaluate(&mut self, trade: &Trade, book: &RestingBook) {
-        let keys: Vec<_> = self.clusters.keys().copied().collect();
-        for key in keys {
-            let Some(cluster) = self.clusters.get(&key).cloned() else {
+        self.cluster_keys_scratch.clear();
+        self.cluster_keys_scratch
+            .extend(self.clusters.keys().copied());
+        let key_count = self.cluster_keys_scratch.len();
+        for idx in 0..key_count {
+            let key = self.cluster_keys_scratch[idx];
+            let Some(cluster) = self.clusters.get(&key).copied() else {
                 continue;
             };
             if cluster.instrument_id != trade.instrument_id {
                 continue;
             }
             if trade.ts_event.saturating_sub(cluster.ts_event) > self.cfg.window_ns {
-                self.try_emit(&cluster, trade, book, false);
-                self.clusters.remove(&key);
+                if let Some(cluster) = self.clusters.remove(&key) {
+                    self.try_emit(&cluster, trade, book, false);
+                }
                 continue;
             }
 
@@ -218,8 +225,9 @@ impl AbsorptionDetector {
                 continue;
             }
             if rejected {
-                self.try_emit(&cluster, trade, book, true);
-                self.clusters.remove(&key);
+                if let Some(cluster) = self.clusters.remove(&key) {
+                    self.try_emit(&cluster, trade, book, true);
+                }
             }
         }
         self.evaluate_sweeps(trade, book);

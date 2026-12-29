@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -90,13 +91,42 @@ pub struct OptionState {
     pub iv: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct IvCacheKey {
+    mark_bits: u64,
+    spot_bits: u64,
+    now_ns: u64,
+    strike_bits: u64,
+    expiration_ns: u64,
+    open_interest: i64,
+    model: u8,
+    rate_bits: u64,
+    dividend_bits: u64,
+    is_call: bool,
+    iv_seed_bits: u64,
+}
+
+#[derive(Debug)]
 pub struct GexEngine {
     pub model: PricingModel,
     pub convention: DealerConvention,
     pub rate: f64,
     pub dividend: f64,
     pub options: BTreeMap<u32, OptionState>,
+    iv_cache: Mutex<HashMap<u32, (IvCacheKey, f64)>>,
+}
+
+impl Clone for GexEngine {
+    fn clone(&self) -> Self {
+        Self {
+            model: self.model,
+            convention: self.convention,
+            rate: self.rate,
+            dividend: self.dividend,
+            options: self.options.clone(),
+            iv_cache: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl GexEngine {
@@ -107,6 +137,13 @@ impl GexEngine {
             rate: 0.04,
             dividend: 0.015,
             options: BTreeMap::new(),
+            iv_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn drop_iv_cache(&mut self, instrument_id: u32) {
+        if let Ok(mut guard) = self.iv_cache.lock() {
+            guard.remove(&instrument_id);
         }
     }
 
@@ -114,8 +151,9 @@ impl GexEngine {
         if !def.kind.is_option() {
             return;
         }
+        let instrument_id = def.instrument_id;
         self.options
-            .entry(def.instrument_id)
+            .entry(instrument_id)
             .and_modify(|s| s.def = def.clone())
             .or_insert(OptionState {
                 def,
@@ -124,6 +162,7 @@ impl GexEngine {
                 open_interest: 0,
                 iv: None,
             });
+        self.drop_iv_cache(instrument_id);
     }
 
     pub fn set_quote(&mut self, instrument_id: u32, quote: Quote) {
@@ -144,7 +183,7 @@ impl GexEngine {
         }
     }
 
-    pub fn profile(&mut self, spot: f64, now_ns: u64) -> GexProfile {
+    pub fn profile(&self, spot: f64, now_ns: u64) -> GexProfile {
         self.profile_for(None, spot, now_ns)
     }
 
@@ -182,6 +221,68 @@ impl GexEngine {
     }
 
     pub fn profile_for(&self, root: Option<&str>, spot: f64, now_ns: u64) -> GexProfile {
+        self.build_profile_for(root, spot, now_ns)
+    }
+
+    fn iv_cache_key(
+        &self,
+        state: &OptionState,
+        spot: f64,
+        now_ns: u64,
+        mark: f64,
+    ) -> Option<IvCacheKey> {
+        let strike = state.def.strike?;
+        let expiration_ns = state.def.expiration_ns?;
+        let model = match self.model {
+            PricingModel::Black76 => 0,
+            PricingModel::BlackScholes => 1,
+        };
+        Some(IvCacheKey {
+            mark_bits: mark.to_bits(),
+            spot_bits: spot.to_bits(),
+            // One-second buckets keep live IV reusable while time-to-expiry stays accurate.
+            now_ns: now_ns / 1_000_000_000,
+            strike_bits: strike.to_bits(),
+            expiration_ns,
+            open_interest: state.open_interest,
+            model,
+            rate_bits: self.rate.to_bits(),
+            dividend_bits: self.dividend.to_bits(),
+            is_call: state.def.kind == InstrumentKind::Call,
+            iv_seed_bits: state.iv.unwrap_or(0.20).to_bits(),
+        })
+    }
+
+    fn contract_iv(&self, state: &OptionState, spot: f64, now_ns: u64) -> f64 {
+        let Some(mark) = mark_price(state) else {
+            return self
+                .solved_iv(state, spot, now_ns)
+                .or(state.iv)
+                .unwrap_or(0.20);
+        };
+        if let Some(key) = self.iv_cache_key(state, spot, now_ns, mark) {
+            if let Ok(guard) = self.iv_cache.lock() {
+                if let Some((cached_key, iv)) = guard.get(&state.def.instrument_id) {
+                    if *cached_key == key {
+                        return *iv;
+                    }
+                }
+            }
+            let iv = self
+                .solved_iv(state, spot, now_ns)
+                .or(state.iv)
+                .unwrap_or(0.20);
+            if let Ok(mut guard) = self.iv_cache.lock() {
+                guard.insert(state.def.instrument_id, (key, iv));
+            }
+            return iv;
+        }
+        self.solved_iv(state, spot, now_ns)
+            .or(state.iv)
+            .unwrap_or(0.20)
+    }
+
+    fn build_profile_for(&self, root: Option<&str>, spot: f64, now_ns: u64) -> GexProfile {
         let mut by_strike: BTreeMap<i64, StrikeGex> = BTreeMap::new();
         let mut chain = Vec::new();
         for state in self.options.values() {
@@ -217,10 +318,7 @@ impl GexEngine {
             {
                 continue;
             }
-            let iv = self
-                .solved_iv(state, spot, now_ns)
-                .or(state.iv)
-                .unwrap_or(0.20);
+            let iv = self.contract_iv(state, spot, now_ns);
             let g = gamma(PriceInputs {
                 spot_or_future: spot,
                 strike,
