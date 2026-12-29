@@ -45,6 +45,7 @@ const v = lib.computeSessionVwap(vwapSnap.candles);
 assert.ok(v.vwap[1] > 0);
 
 assert.equal(lib.validateAlert({ type: "price_above", symbol: "ES", level: 100, since: 1 }).symbol, "ES");
+assert.equal(lib.validateAlert({ type: "big", symbol: "NQ", bigOffset: 4, sweepOffset: 2 }).bigOffset, 4);
 assert.equal(lib.validateAlert({ type: "price_above", symbol: "ES", level: null, since: 1 }), null);
 assert.equal(lib.validateWorkspace(null), null);
 assert.equal(lib.validateWorkspace([]), null);

@@ -105,6 +105,9 @@ pub struct Snapshot {
     pub old_hvn: Vec<crate::session::VolumeNode>,
     #[serde(default)]
     pub confluence: Vec<crate::session::ConfluenceHit>,
+    /// Append counters: sweeps, absorptions, big trades, options prints.
+    #[serde(default)]
+    pub offsets: [u64; 4],
 }
 
 /// Cheap live-update view: tail candles and recent events, with optional heavy sections.
@@ -413,7 +416,15 @@ impl AnalyticsEngine {
             bids,
             asks,
             trades: trade_list,
+            l1_only: !fut.book.has_l2_depth(),
         })
+    }
+
+    /// Collapse every futures book to top-of-book after live depth falls back to MBP-1.
+    pub fn collapse_books_to_l1(&mut self) {
+        for fut in self.futures.values_mut() {
+            fut.book.collapse_to_l1();
+        }
     }
 
     pub fn snapshot(&self, root: &str, candle_limit: usize) -> Option<Snapshot> {
@@ -459,6 +470,12 @@ impl AnalyticsEngine {
             lvn,
             old_hvn,
             confluence,
+            offsets: [
+                fut.sweeps.emitted,
+                fut.absorption.emitted,
+                fut.big_trades.emitted,
+                self.options.count(root),
+            ],
         })
     }
 

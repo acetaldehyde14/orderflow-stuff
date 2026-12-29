@@ -46,7 +46,6 @@ const state = {
   liveError: null,
   lastLiveAgeMs: null,
   dataRevision: 0,
-  alertsPrimed: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -56,7 +55,6 @@ let drawQueued = false;
 let crosshairQueued = false;
 let lastPanelMs = 0;
 let liveSocket = null;
-let eventIndexCache = null;
 let drawPendingWhileHidden = false;
 const raf = typeof requestAnimationFrame === "function"
   ? requestAnimationFrame.bind(globalThis)
@@ -550,21 +548,29 @@ function filterSnapshotRange(snap, range = state.range) {
   while (first < candles.length && candles[first].start_ns < startNs) first++;
   const next = { ...snap, candles: first ? candles.slice(first) : candles };
   const keep = (ts) => ts >= startNs;
-  next.sweeps = (snap.sweeps || []).filter((e) => keep(e.ts_event));
-  next.absorptions = (snap.absorptions || []).filter((e) => keep(e.ts_event));
+  const fromTime = (events) => {
+    const list = events || [];
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if ((list[mid].ts_event || 0) < startNs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo ? list.slice(lo) : list;
+  };
+  next.sweeps = fromTime(snap.sweeps);
+  next.absorptions = fromTime(snap.absorptions);
   next.sweep_absorptions = (snap.sweep_absorptions || []).filter(e => e.zone_end_ns == null || keep(e.zone_end_ns) || keep(e.ts_event));
-  next.confluence = (snap.confluence || []).filter(e => keep(e.ts_event));
-  next.big_trades = (snap.big_trades || []).filter((e) => keep(e.ts_event));
-  // Avoid allocating a full options tape on each unchanged tick.
-  const tape = snap.options_flow || [];
-  next.options_flow = tape.some(e => !keep(e.ts_event)) ? tape.filter(e => keep(e.ts_event)) : tape;
+  next.confluence = fromTime(snap.confluence);
+  next.big_trades = fromTime(snap.big_trades);
+  next.options_flow = fromTime(snap.options_flow);
   return next;
 }
 
 function bumpDataRevision(changedFrom = null) {
   state.dataRevision += 1;
   if (typeof invalidateChartCaches === "function") invalidateChartCaches(changedFrom);
-  eventIndexCache = null;
 }
 
 function setLoading(on, message) {
@@ -606,7 +612,6 @@ function updateCacheUi(body) {
 
 function releaseSnapshotMemory() {
   aggregateCache = null;
-  eventIndexCache = null;
   if (typeof releaseChartCaches === "function") releaseChartCaches();
   state.streamReady = false;
   state.generation = 0;
@@ -745,21 +750,13 @@ function resetPriceScale() {
   if (autoY) autoY.classList.add("active");
 }
 
-function priceScaleMissesSnapshot(snap) {
-  if (state.view.yAuto || state.view.yLo == null || state.view.yHi == null) return false;
-  const candles = snap?.candles || [];
-  if (!candles.length) return false;
-  const last = candles[candles.length - 1];
-  return last.high < state.view.yLo || last.low > state.view.yHi;
-}
-
 function applySnapshot(snap, note, opts = {}) {
   if (!snap || snap.root !== state.symbol) return;
   if (state.baseSnapshot && snap === state.snapshot && snap !== state.baseSnapshot) {
     snap = state.baseSnapshot;
   }
   const prevRoot = state.snapshot?.root;
-  if ((prevRoot && snap.root && prevRoot !== snap.root) || priceScaleMissesSnapshot(snap)) {
+  if (prevRoot && snap.root && prevRoot !== snap.root) {
     resetPriceScale();
   }
   state.nativeBarSecs = state.staticMode ? BASE_BAR_SECS : nativeBarSecs();
@@ -795,8 +792,7 @@ function applySnapshot(snap, note, opts = {}) {
   $("vp-panel").classList.toggle("hidden-panel", !layerOn("show-vp"));
   $("tpo-panel").classList.toggle("hidden-panel", !layerOn("show-tpo"));
   if (state.mode === "live" && !opts.forcePanels && typeof evaluateAlerts === "function") {
-    state.alertsPrimed = true;
-    evaluateAlerts(snap, state.symbol);
+    evaluateAlerts(state.baseSnapshot || snap, state.symbol);
   }
   scheduleDraw();
   const liveTick = state.mode === "live" && !opts.forcePanels;
@@ -865,7 +861,7 @@ function applyDelta(msg) {
     if (msg[key]) snap[key] = mergeEvents(snap[key], msg[key], msg[key + "_len"]);
   }
   for (const key of ["sweep_absorptions", "volume_profile", "tpo", "gex", "symbols",
-                     "session", "hvn", "lvn", "old_hvn", "confluence"]) {
+                     "session", "hvn", "lvn", "old_hvn", "confluence", "offsets"]) {
     if (Object.hasOwn(msg, key)) snap[key] = msg[key];
   }
   let changedFrom = Infinity;
@@ -2633,10 +2629,9 @@ function startStaticLive() {
     if (state.historyLoadInFlight || state.liveSnap?.root !== state.symbol) return;
     const previousStart = state.liveSnap.candles.at(-1)?.start_ns ?? 0;
     const snap = advanceSample(state.liveSnap, ++state.liveStep);
-    Object.assign(snap, filterSnapshotRange(snap));
     const width = (state.barSecs || BASE_BAR_SECS) * 1e9;
     const changedFrom = Math.floor(previousStart / width) * width;
-    applySnapshot(snap, staticNote(), { ranged: { ...snap }, changedFrom });
+    applySnapshot(snap, staticNote(), { changedFrom });
   }, 400);
 }
 

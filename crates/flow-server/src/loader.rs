@@ -142,6 +142,9 @@ impl<T> RangeLru<T> {
     pub fn peek(&self, key: u32) -> Option<&T> {
         self.items.get(&key)
     }
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.items.values()
+    }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.items.values_mut()
     }

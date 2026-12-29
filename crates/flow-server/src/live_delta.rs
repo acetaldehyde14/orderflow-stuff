@@ -17,6 +17,7 @@ pub struct LiveCursor {
     candle_start: Option<u64>,
     candle_volume: u64,
     last_ts: u64,
+    symbol_prices: Vec<(String, Option<u64>)>,
     offsets: [u64; 4],
     zone_revision: u64,
     heavy_at: Instant,
@@ -81,6 +82,13 @@ pub fn snapshot_message(meta: &EnvelopeMeta, snap: &Snapshot, seq: u64) -> Strin
     .unwrap()
 }
 
+fn symbol_price_bits(symbols: &[flow_core::engine::SymbolInfo]) -> Vec<(String, Option<u64>)> {
+    symbols
+        .iter()
+        .map(|symbol| (symbol.root.clone(), symbol.last_price.map(f64::to_bits)))
+        .collect()
+}
+
 fn heavy_sections(head: &LiveHead) -> Value {
     let mut heavy = json!(head.analytics);
     if heavy.is_object() {
@@ -114,6 +122,7 @@ pub fn init_cursor(
         candle_start: last.map(|c| c.start_ns),
         candle_volume: last.map_or(0, |c| c.volume),
         last_ts: head.last_ts,
+        symbol_prices: symbol_price_bits(&head.symbols),
         offsets: head.offsets,
         zone_revision: head.zone_revision,
         heavy_at: now,
@@ -164,6 +173,7 @@ impl LiveCursor {
             || start != self.candle_start
             || volume != self.candle_volume
             || head.last_ts != self.last_ts
+            || symbol_price_bits(&head.symbols) != self.symbol_prices
             || self.offsets != head.offsets
             || zones;
         let heavy = head.analytics.is_some().then(|| heavy_sections(&head));
@@ -217,6 +227,7 @@ impl LiveCursor {
         self.candle_start = start;
         self.candle_volume = volume;
         self.last_ts = head.last_ts;
+        self.symbol_prices = symbol_price_bits(&head.symbols);
         Some(body.to_string())
     }
 }

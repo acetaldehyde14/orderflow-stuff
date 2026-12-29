@@ -50,6 +50,8 @@ pub struct OrderFlowView {
     pub asks: Vec<[f64; 2]>,
     /// Newest trade first.
     pub trades: Vec<TapePrint>,
+    /// True when the book has only top-of-book depth.
+    pub l1_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]

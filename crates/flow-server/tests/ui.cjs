@@ -139,6 +139,35 @@ for (const symbol of ["es", "nq"]) {
       assert.equal(last.footprint.rows.reduce((n, row) => n + row[1] + row[2], 0), last.volume);
     }
     assert.ok(snap.candles.at(-1).start_ns > start);
+    const full = JSON.parse(JSON.stringify(sample.snapshot));
+    const kept = full.candles.length;
+    state.range = "1h";
+    const narrowed = filterSnapshotRange(full, "1h").candles.length;
+    state.range = "7d";
+    const expanded = filterSnapshotRange(full, "7d").candles.length;
+    assert.ok(narrowed < expanded, "expanding the range recovers candles from the retained tape");
+    assert.equal(full.candles.length, kept);
+    const notes = [];
+    pushNotification = (text) => notes.push(text);
+    chartFeat.alerts = [{
+      id: "same-ts", symbol: snap.root, type: "big", minSize: 40, fired: false,
+      sweepOffset: 0, bigOffset: 1, since: 5,
+    }];
+    chartFeat.otherAlerts = [];
+    state.mode = "live";
+    state.baseSnapshot = {
+      root: snap.root,
+      offsets: [0, 0, 3, 0],
+      sweeps: [],
+      big_trades: [
+        { ts_event: 5, price: 1, size: 10 },
+        { ts_event: 5, price: 1, size: 50 },
+        { ts_event: 5, price: 1, size: 12 },
+      ],
+    };
+    evaluateAlerts(state.baseSnapshot, snap.root);
+    assert.equal(chartFeat.alerts[0].fired, true, "same-timestamp big trade fires");
+    assert.match(notes.join(" "), /big trade 50/);
   `, { document, window: { innerWidth: 1400 }, sample, assert });
   console.log(symbol, "passed");
 }

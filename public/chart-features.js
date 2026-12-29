@@ -93,9 +93,11 @@ function loadAlerts(symbol) {
   renderAlertsList();
 }
 
+const ALERT_LIMIT = 200;
+
 function persistAlerts(allAlerts) {
   try {
-    localStorage.setItem(alertsStorageKey(), JSON.stringify(allAlerts.slice(0, 200)));
+    localStorage.setItem(alertsStorageKey(), JSON.stringify(allAlerts.slice(0, ALERT_LIMIT)));
   } catch {}
 }
 
@@ -479,41 +481,46 @@ function fmtNyTapeTs(tsNs) {
   return String(tsNs);
 }
 
+function snapshotOffsets(snap) {
+  if (Array.isArray(snap?.offsets) && snap.offsets.length >= 4) return snap.offsets;
+  return [
+    (snap?.sweeps || []).length,
+    (snap?.absorptions || []).length,
+    (snap?.big_trades || []).length,
+    (snap?.options_flow || []).length,
+  ];
+}
+
+function eventsAfterOffset(events, currentOffset, alertOffset) {
+  if (!Number.isFinite(alertOffset) || !Number.isFinite(currentOffset)) return [];
+  const added = Math.max(0, currentOffset - alertOffset);
+  if (!added) return [];
+  return events.slice(Math.max(0, events.length - added));
+}
+
 function evaluateAlerts(snap, activeSymbol) {
   if (!snap || snap.root !== activeSymbol) return false;
+  const base = appState()?.baseSnapshot?.root === activeSymbol ? appState().baseSnapshot : snap;
   let dirty = false;
   const price = snap.last_price;
-  const sweeps = snap.sweeps || [];
-  const big = snap.big_trades || [];
-  const findNew = (events, since, matches) => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.ts_event <= since) break;
-      if (matches(e)) return e;
-    }
-    return null;
-  };
+  const sweeps = base.sweeps || [];
+  const big = base.big_trades || [];
+  const offsets = snapshotOffsets(base);
   for (const a of chartFeat.alerts) {
     if (a.fired || a.symbol !== activeSymbol) continue;
+    if (a.sweepOffset == null) a.sweepOffset = offsets[0];
+    if (a.bigOffset == null) a.bigOffset = offsets[2];
     let message = null;
     if (a.type === "price_above" && price != null && a.level != null && price >= a.level) {
       message = `${activeSymbol} crossed above ${a.level}`;
     } else if (a.type === "price_below" && price != null && a.level != null && price <= a.level) {
       message = `${activeSymbol} crossed below ${a.level}`;
     } else if (a.type === "sweep") {
-      const sweep = findNew(sweeps, a.since, () => true);
+      const sweep = eventsAfterOffset(sweeps, offsets[0], a.sweepOffset).at(-1);
       if (sweep) message = `${activeSymbol} new sweep ${sweep.direction}`;
     } else if (a.type === "big") {
-      let trade = null;
-      for (let i = big.length - 1; i >= 0; i--) {
-        const t = big[i];
-        if (t === a.checkedEvent || t.ts_event <= a.since) break;
-        if (t.size >= (a.minSize || 40)) {
-          trade = t;
-          break;
-        }
-      }
-      a.checkedEvent = big[big.length - 1];
+      const trade = eventsAfterOffset(big, offsets[2], a.bigOffset)
+        .find((t) => t.size >= (a.minSize || 40));
       if (trade) message = `${activeSymbol} big trade ${trade.size} @ ${trade.price}`;
     }
     if (message) {
@@ -619,12 +626,13 @@ function updateOrderflowRows(container, rows) {
 }
 
 function renderOrderflow(host, data) {
-  const digest = JSON.stringify({
+    const digest = JSON.stringify({
     root: data.root,
     last: data.last_price,
     asks: data.asks,
     bids: data.bids,
     trades: data.trades,
+    l1: !!data.l1_only,
   });
   if (chartFeat.orderflowDigest === digest && host.childElementCount > 0) return;
   chartFeat.orderflowDigest = digest;
@@ -656,7 +664,8 @@ function renderOrderflow(host, data) {
   updateOrderflowRows(grid.querySelector(".of-asks"), (data.asks || []).slice().reverse()
     .map(([price, size]) => ["of-row ask", `${Number(price).toFixed(2)} · ${size}`]));
   const mid = grid.querySelector(".of-mid");
-  const last = data.last_price != null ? `Last ${Number(data.last_price).toFixed(2)}` : "Last —";
+  const depth = data.l1_only ? " · L1" : "";
+  const last = data.last_price != null ? `Last ${Number(data.last_price).toFixed(2)}${depth}` : `Last —${depth}`;
   if (mid.textContent !== last) mid.textContent = last;
   updateOrderflowRows(grid.querySelector(".of-bids"), (data.bids || [])
     .map(([price, size]) => ["of-row bid", `${Number(price).toFixed(2)} · ${size}`]));
@@ -887,6 +896,12 @@ function bindFeatureControls() {
     if ((type === "price_above" || type === "price_below") && (levelRaw == null || String(levelRaw).trim() === "")) return;
     const level = Number(levelRaw);
     if ((type === "price_above" || type === "price_below") && !Number.isFinite(level)) return;
+    const stored = loadAllAlertsFromStorage();
+    if (stored.length >= ALERT_LIMIT) {
+      pushNotification(`Alert limit is ${ALERT_LIMIT}. Remove an alert before adding another.`);
+      return;
+    }
+    const offsets = snapshotOffsets(st?.baseSnapshot || st?.snapshot);
     const alert = validateAlert({
       id: `a${Date.now()}`,
       symbol: sym,
@@ -894,6 +909,8 @@ function bindFeatureControls() {
       level,
       minSize,
       since,
+      sweepOffset: offsets[0],
+      bigOffset: offsets[2],
       fired: false,
     });
     if (!alert) return;

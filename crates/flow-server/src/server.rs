@@ -83,6 +83,7 @@ struct Runtime {
     live_feed: String,
     live_error: Option<String>,
     last_live_recv: Option<Instant>,
+    live_applied_through: u64,
     es_px: f64,
     nq_px: f64,
     note: String,
@@ -222,6 +223,7 @@ fn empty_runtime(opts: &ServeOptions) -> Runtime {
         live_feed: "connecting".into(),
         live_error: None,
         last_live_recv: None,
+        live_applied_through: 0,
         es_px: 6125.,
         nq_px: 22140.,
         note: "Starting Flowline…".into(),
@@ -339,10 +341,28 @@ fn native_bar_secs(requested: u32) -> u32 {
 
 fn wants_databento_live(rt: &Runtime) -> bool {
     rt.mode == "live"
-        && matches!(rt.source.as_str(), "databento" | "cache")
+        && matches!(rt.source.as_str(), "databento" | "cache" | "loading")
         && api_key_present()
         && !rt.force_sample
         && rt.dbn.is_empty()
+}
+
+fn live_replay_start(rt: &Runtime) -> Option<OffsetDateTime> {
+    let ts = if rt.live_applied_through > 0 {
+        rt.live_applied_through
+    } else {
+        rt.ranges.values().map(|view| view.end).max()?
+    };
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ts)).ok()
+}
+
+fn collapse_live_books(rt: &mut Runtime) {
+    for view in rt.ranges.values_mut() {
+        if let Some(engine) = view.live.as_mut() {
+            engine.collapse_books_to_l1();
+        }
+        view.history.collapse_books_to_l1();
+    }
 }
 
 fn live_age_ms(rt: &Runtime) -> Option<u64> {
@@ -427,12 +447,19 @@ fn spawn_live_loop(state: AppState) {
                             "NQ.OPT".into(),
                         ],
                         &live_schemas(depth),
+                        {
+                            let rt = state.inner.read().await;
+                            live_replay_start(&rt)
+                        },
                     )
                     .await
                     {
                         Ok(feed) => {
                             databento = Some(feed);
                             let mut rt = state.inner.write().await;
+                            if use_mbp1 {
+                                collapse_live_books(&mut rt);
+                            }
                             rt.live_feed = "streaming".into();
                             rt.live_error = None;
                             refresh_live_note(&mut rt);
@@ -578,15 +605,22 @@ async fn apply_events(state: &AppState, events: &[MarketEvent]) {
 
 fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
     rt.journal.record(events);
+    let applied_through = rt.live_applied_through;
+    let mut newest = applied_through;
     for view in rt.ranges.values_mut() {
         if let Some(engine) = &mut view.live {
             for event in events {
-                if matches!(event, MarketEvent::Definition(_)) || event.ts_event() >= view.end {
+                let ts = event.ts_event();
+                if matches!(event, MarketEvent::Definition(_))
+                    || (ts >= view.end && (applied_through == 0 || ts > applied_through))
+                {
                     engine.on_event(event);
+                    newest = newest.max(ts);
                 }
             }
         }
     }
+    rt.live_applied_through = newest;
 }
 
 fn refresh_prices(rt: &mut Runtime) {
@@ -1055,16 +1089,21 @@ async fn load_range(
     let source_changed = rt.source != source
         && !matches!(
             (rt.source.as_str(), source),
-            ("databento", "cache") | ("cache", "databento")
+            ("databento", "cache")
+                | ("cache", "databento")
+                | ("loading", "databento")
+                | ("loading", "cache")
         );
     if source_changed {
         rt.journal = Journal::default();
         rt.ranges = RangeLru::new(RANGE_LRU_CAP);
         rt.sim_clock = end;
         rt.live_seq = 0;
+        rt.live_applied_through = 0;
     }
     if let Some(engine) = live.as_mut() {
         rt.journal.replay(engine, end)?;
+        rt.live_applied_through = rt.live_applied_through.max(engine.last_ts());
     }
     rt.generation += 1;
     let generation = rt.generation;
@@ -1262,6 +1301,7 @@ pub async fn run_live(symbol: String, dataset: String, sample: bool, limit: usiz
                 databento::dbn::Schema::Definition,
                 databento::dbn::Schema::Tbbo,
             ],
+            None,
         )
         .await?;
         let mut accepted = 0;

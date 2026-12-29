@@ -240,7 +240,8 @@ impl GexEngine {
         Some(IvCacheKey {
             mark_bits: mark.to_bits(),
             spot_bits: spot.to_bits(),
-            now_ns,
+            // One-second buckets keep live IV reusable while time-to-expiry stays accurate.
+            now_ns: now_ns / 1_000_000_000,
             strike_bits: strike.to_bits(),
             expiration_ns,
             open_interest: state.open_interest,

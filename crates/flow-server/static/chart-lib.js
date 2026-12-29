@@ -271,6 +271,8 @@ function validateAlert(raw) {
     level: Number.isFinite(raw.level) ? raw.level : null,
     minSize: Number.isFinite(raw.minSize) ? raw.minSize : 40,
     since: Number.isFinite(raw.since) ? raw.since : 0,
+    sweepOffset: Number.isFinite(raw.sweepOffset) ? raw.sweepOffset : null,
+    bigOffset: Number.isFinite(raw.bigOffset) ? raw.bigOffset : null,
     fired: !!raw.fired,
   };
 }
