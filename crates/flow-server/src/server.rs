@@ -65,6 +65,7 @@ struct LoadedRange {
     cache_hit: bool,
     generation: u64,
     end: u64,
+    complete: bool,
 }
 impl LoadedRange {
     fn view(&self) -> &AnalyticsEngine {
@@ -106,7 +107,7 @@ impl Runtime {
     fn ready(&self, native: u32, range: Lookback) -> Option<&LoadedRange> {
         self.ranges
             .peek(native)
-            .filter(|v| v.lookback.hours >= range.hours)
+            .filter(|v| v.complete && v.lookback.hours >= range.hours)
     }
     fn update_feed(&mut self) {
         self.live_error = None;
@@ -846,6 +847,11 @@ async fn snapshot_response(
         let rt = state.inner.read().await;
         let snapshot = rt
             .ready(native, range)
+            .or_else(|| {
+                rt.current().filter(|view| {
+                    rt.loading && !view.complete && view.lookback.hours >= range.hours
+                })
+            })
             .and_then(|v| snapshot_for(v.view(), symbol, range, width, limit));
         (envelope_meta(&rt, native, range), snapshot)
     };
@@ -1059,6 +1065,34 @@ async fn load_range(
                     LoadProgress::loading(symbol, &range.label(), "databento", done, total);
                 if let Ok(mut rt) = state.inner.try_write() {
                     rt.progress = progress.clone();
+                    // Show candles from the chunks already ingested instead of
+                    // waiting for the rest of the lookback.
+                    if history.last_price_for(&symbol).is_some()
+                        && rt.ready(native, range).is_none()
+                    {
+                        let end = history.last_ts();
+                        let generation = rt.generation;
+                        rt.ranges.insert(
+                            native,
+                            LoadedRange {
+                                history: history.clone(),
+                                live: None,
+                                lookback: range,
+                                source: "databento".into(),
+                                note: format!(
+                                    "Loading {} history ({done}/{total} chunks)…",
+                                    range.label()
+                                ),
+                                warning: None,
+                                cache_hit: false,
+                                generation,
+                                end,
+                                complete: false,
+                            },
+                        );
+                        rt.bar_secs = native;
+                        rt.lookback = range;
+                    }
                 }
                 let loads = state.loads.clone();
                 let (symbol, key) = (symbol.to_owned(), key.to_owned());
@@ -1175,8 +1209,9 @@ async fn load_range(
             cache_hit: hit,
             generation,
             end,
+            complete: true,
         },
-    );
+        );
     rt.bar_secs = native;
     rt.lookback = range;
     rt.source = source.into();
@@ -1477,6 +1512,7 @@ mod live_watermark_tests {
                 cache_hit: false,
                 generation: 1,
                 end: 1_000,
+                complete: true,
             },
         );
         rt

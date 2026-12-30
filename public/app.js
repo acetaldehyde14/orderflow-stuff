@@ -677,7 +677,20 @@ async function loadHistory(range, refresh = false, poll = false) {
     if (!current()) return;
     if (body.loading) {
       setLoading(true, progressMessage(body));
-      body = await readJson(url.replace("/snapshot?", "/history?"));
+      // Paint whatever chunks have arrived instead of waiting for the full lookback.
+      while (current() && body.loading) {
+        if (body.snapshot?.root === symbol) {
+          state.mode = body.mode;
+          state.source = body.source;
+          state.nativeBarSecs = body.native_bar_secs;
+          applyLiveMeta(body);
+          applySnapshot(body.snapshot, progressMessage(body), { forcePanels: true });
+          setLoading(true, progressMessage(body));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (!current()) return;
+        body = await readJson(url);
+      }
       if (!current()) return;
     }
     if (acceptEnvelope(body, body.snapshot)) {
