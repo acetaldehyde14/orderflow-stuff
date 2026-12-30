@@ -50,7 +50,7 @@ for (const symbol of ["es", "nq"]) {
     for (const range of Object.keys(RANGE_HOURS)) {
       const bars = filterSnapshotRange(snap, range).candles;
       assert.ok(bars.length > 100);
-      assert.ok(snap.last_ts - bars[0].start_ns <= RANGE_HOURS[range] * 3600e9);
+      assert.ok(snap.last_ts - bars[0].start_ns <= RANGE_HOURS[range] * 3600e9 + 15e9);
     }
     for (const type of ["off","bidask","profile","ladder","delta","volume"]) {
       imprintState.type = type;

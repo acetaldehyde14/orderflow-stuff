@@ -719,8 +719,12 @@ function toggleOrderflowPanel(open) {
 function syncWorkspaceTimeframeUi(ws) {
   const st = appState();
   if (st) {
-    st.barSecs = ws.barSecs;
-    st.range = ws.range;
+    const secs = typeof parseBarSecs === "function" ? parseBarSecs(ws.barSecs) : ws.barSecs;
+    st.barSecs = st.staticMode && typeof nativeBarSecs === "function" && nativeBarSecs(secs) !== 15 ? 15 : (secs || 15);
+    const hours = typeof parseLookbackHours === "function" ? parseLookbackHours(ws.range) : null;
+    st.range = hours && typeof lookbackLabel === "function" ? lookbackLabel(hours) : st.range;
+    ws.barSecs = st.barSecs;
+    ws.range = st.range;
   }
   const rangeBtn = document.querySelector(`.range-switch button[data-range="${ws.range}"]`);
   document.querySelectorAll(".range-switch button").forEach((btn) => {
@@ -879,7 +883,10 @@ function bindFeatureControls() {
     const sel = document.getElementById("ws-select");
     if (sel) sel.value = name;
     const switched = applyWorkspaceToUi(ws);
-    if (!switched && typeof loadHistory === "function") loadHistory(ws.range);
+    if (!switched && typeof loadHistory === "function") {
+      if (typeof releaseSnapshotMemory === "function") releaseSnapshotMemory();
+      loadHistory(ws.range);
+    }
     pushNotification(`Loaded workspace “${ws.name}”`);
   });
   document.getElementById("ws-select")?.addEventListener("change", (ev) => {

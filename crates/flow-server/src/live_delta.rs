@@ -154,6 +154,7 @@ impl LiveCursor {
         ];
         self.generation != meta.generation
             || self.contract != head.symbol
+            || (self.candle_start.is_none() && head.candle_count > head.candles.len())
             || self
                 .candle_start
                 .is_some_and(|ts| !head.candles.iter().any(|c| c.start_ns == ts))

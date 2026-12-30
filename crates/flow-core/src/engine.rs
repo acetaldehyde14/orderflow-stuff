@@ -599,22 +599,33 @@ impl AnalyticsEngine {
     }
 
     fn front_month_id(&self, root: &str) -> Option<u32> {
-        self.futures
-            .values()
-            .filter(|fut| fut.def.root == root && !fut.def.symbol.contains('-'))
-            .max_by(|a, b| {
-                a.candles
-                    .total_volume()
-                    .cmp(&b.candles.total_volume())
-                    .then_with(|| {
-                        b.def
+        let pick = |require_live: bool| {
+            self.futures
+                .values()
+                .filter(|fut| fut.def.root == root && !fut.def.symbol.contains('-'))
+                .filter(|fut| {
+                    !require_live
+                        || fut
+                            .def
                             .expiration_ns
-                            .unwrap_or(u64::MAX)
-                            .cmp(&a.def.expiration_ns.unwrap_or(u64::MAX))
-                    })
-                    .then_with(|| b.def.instrument_id.cmp(&a.def.instrument_id))
-            })
-            .map(|fut| fut.def.instrument_id)
+                            .is_none_or(|exp| self.last_ts == 0 || exp > self.last_ts)
+                })
+                .max_by(|a, b| {
+                    a.candles
+                        .total_volume()
+                        .cmp(&b.candles.total_volume())
+                        .then_with(|| {
+                            b.def
+                                .expiration_ns
+                                .unwrap_or(u64::MAX)
+                                .cmp(&a.def.expiration_ns.unwrap_or(u64::MAX))
+                        })
+                        .then_with(|| b.def.instrument_id.cmp(&a.def.instrument_id))
+                })
+                .map(|fut| fut.def.instrument_id)
+        };
+        pick(true)
+            .or_else(|| pick(false))
             .or_else(|| self.root_to_future.get(root).copied())
     }
 

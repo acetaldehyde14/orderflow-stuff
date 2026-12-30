@@ -53,7 +53,10 @@ struct AppliedMark {
     ts: u64,
     count: u32,
     skip_remaining: u32,
+    replaying: bool,
 }
+
+const STALE_MARK_NS: u64 = 6 * 3_600 * 1_000_000_000;
 
 /// Remembers the last applied live record per instrument and record type.
 /// The watermark is consulted only while a reconnect replay overlaps records
@@ -61,8 +64,6 @@ struct AppliedMark {
 #[derive(Default)]
 pub struct LiveWatermark {
     marks: HashMap<(u32, u8), AppliedMark>,
-    replaying: bool,
-    replay_from: u64,
 }
 
 impl LiveWatermark {
@@ -71,30 +72,31 @@ impl LiveWatermark {
     }
 
     pub fn replay_start(&self) -> Option<u64> {
-        self.marks.values().map(|mark| mark.ts).min()
+        self.marks
+            .iter()
+            .filter(|((_, kind), _)| *kind != 4)
+            .map(|(_, mark)| mark.ts)
+            .min()
     }
 
     pub fn begin_replay(&mut self) {
-        if self.marks.is_empty() {
-            return;
-        }
-        self.replaying = true;
-        self.replay_from = self.replay_start().unwrap_or(0);
+        self.drop_stale_marks();
         for mark in self.marks.values_mut() {
+            mark.replaying = true;
             mark.skip_remaining = mark.count;
         }
     }
 
     pub fn should_skip(&mut self, event: &MarketEvent) -> bool {
-        if !self.replaying {
-            return false;
-        }
         let Some(key) = record_key(event) else {
             return false;
         };
         let Some(mark) = self.marks.get_mut(&key) else {
             return false;
         };
+        if !mark.replaying {
+            return false;
+        }
         let ts = event.ts_event();
         if ts < mark.ts {
             return true;
@@ -112,15 +114,29 @@ impl LiveWatermark {
         };
         let ts = event.ts_event();
         let mark = self.marks.entry(key).or_default();
+        if mark.replaying && ts > mark.ts {
+            mark.replaying = false;
+        }
         if ts > mark.ts {
             mark.ts = ts;
             mark.count = 1;
         } else if ts == mark.ts {
             mark.count = mark.count.saturating_add(1);
         }
-        if self.replaying && ts > self.replay_from {
-            self.replaying = false;
-        }
+    }
+
+    fn drop_stale_marks(&mut self) {
+        let Some(newest) = self
+            .marks
+            .iter()
+            .filter(|((_, kind), _)| *kind != 4)
+            .map(|(_, mark)| mark.ts)
+            .max()
+        else {
+            return;
+        };
+        self.marks
+            .retain(|_, mark| newest.saturating_sub(mark.ts) <= STALE_MARK_NS);
     }
 }
 
@@ -160,6 +176,41 @@ mod tests {
         j.record(&[first.clone(), first.clone()]);
         j.replay(&mut engine, first.ts_event()).unwrap();
         assert_eq!(engine.snapshot("NQ", 1).unwrap().candles[0].volume, 50);
+    }
+
+    fn trade(instrument_id: u32, ts: u64) -> MarketEvent {
+        MarketEvent::Trade(flow_core::types::Trade {
+            ts_event: ts,
+            ts_recv: ts,
+            instrument_id,
+            price: 1,
+            size: 1,
+            side: flow_core::types::Side::Buy,
+            flags: 0,
+            sequence: 0,
+            bid_px: None,
+            ask_px: None,
+            bid_sz: None,
+            ask_sz: None,
+        })
+    }
+
+    #[test]
+    fn replay_stays_per_instrument_and_ignores_open_interest() {
+        let mut marks = LiveWatermark::default();
+        marks.observe(&trade(1, 100));
+        marks.observe(&trade(2, 40));
+        marks.observe(&MarketEvent::OpenInterest(flow_core::types::OpenInterest {
+            ts_event: 1,
+            instrument_id: 9,
+            quantity: 10,
+        }));
+        assert_eq!(marks.replay_start(), Some(40));
+        marks.begin_replay();
+        marks.observe(&trade(1, 101));
+        assert!(marks.should_skip(&trade(2, 40)));
+        marks.observe(&trade(2, 41));
+        assert!(!marks.should_skip(&trade(2, 41)));
     }
 
     #[test]

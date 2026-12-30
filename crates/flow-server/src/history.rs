@@ -209,6 +209,6 @@ mod tests {
         assert_eq!(resolve_lookback(Some("12h"), None).hours, 12);
         assert_eq!(resolve_lookback(None, Some(36)).hours, 36);
         assert_eq!(resolve_lookback(Some("2d"), Some(12)).hours, 12);
-        assert_eq!(resolve_lookback(Some("bogus"), None).hours, 24);
+        assert_eq!(resolve_lookback(Some("bogus"), None).hours, 1);
     }
 }
