@@ -3,6 +3,15 @@
 use flow_core::{engine::AnalyticsEngine, types::MarketEvent};
 use std::collections::{HashMap, VecDeque};
 
+// Historical TBBO uses an exclusive receipt-time end. Candle bucketing
+// and the per-instrument execution ordering still use exchange time.
+pub fn history_timestamp(event: &MarketEvent) -> u64 {
+    match event {
+        MarketEvent::Trade(t) if t.ts_recv != 0 && t.ts_recv != u64::MAX => t.ts_recv,
+        _ => event.ts_event(),
+    }
+}
+
 #[derive(Default)]
 pub struct Journal {
     definitions: HashMap<u32, MarketEvent>,
@@ -19,7 +28,7 @@ impl Journal {
             }
             self.events.push_back(event.clone());
             if self.events.len() > 250_000 {
-                let ts = self.events.pop_front().unwrap().ts_event();
+                let ts = history_timestamp(&self.events.pop_front().unwrap());
                 self.evicted_through = Some(self.evicted_through.unwrap_or(0).max(ts));
             }
         }
@@ -36,7 +45,7 @@ impl Journal {
             engine.on_event(def);
         }
         for e in &self.events {
-            if matches!(e, MarketEvent::DefinitionDelete { .. }) || e.ts_event() >= end {
+            if matches!(e, MarketEvent::DefinitionDelete { .. }) || history_timestamp(e) >= end {
                 engine.on_event(e);
             }
         }
@@ -44,7 +53,9 @@ impl Journal {
     }
 
     pub fn events_since(&self, end: u64) -> impl Iterator<Item = &MarketEvent> {
-        self.events.iter().filter(move |event| event.ts_event() >= end)
+        self.events
+            .iter()
+            .filter(move |event| history_timestamp(event) >= end)
     }
 }
 
@@ -55,8 +66,6 @@ struct AppliedMark {
     skip_remaining: u32,
     replaying: bool,
 }
-
-const STALE_MARK_NS: u64 = 6 * 3_600 * 1_000_000_000;
 
 /// Remembers the last applied live record per instrument and record type.
 /// The watermark is consulted only while a reconnect replay overlaps records
@@ -80,7 +89,8 @@ impl LiveWatermark {
     }
 
     pub fn begin_replay(&mut self) {
-        self.drop_stale_marks();
+        // replay_start includes illiquid contracts. Keep their skip counts
+        // for the whole replay, even when a busier contract is hours ahead.
         for mark in self.marks.values_mut() {
             mark.replaying = true;
             mark.skip_remaining = mark.count;
@@ -123,20 +133,6 @@ impl LiveWatermark {
         } else if ts == mark.ts {
             mark.count = mark.count.saturating_add(1);
         }
-    }
-
-    fn drop_stale_marks(&mut self) {
-        let Some(newest) = self
-            .marks
-            .iter()
-            .filter(|((_, kind), _)| *kind != 4)
-            .map(|(_, mark)| mark.ts)
-            .max()
-        else {
-            return;
-        };
-        self.marks
-            .retain(|_, mark| newest.saturating_sub(mark.ts) <= STALE_MARK_NS);
     }
 }
 
@@ -211,6 +207,18 @@ mod tests {
         assert!(marks.should_skip(&trade(2, 40)));
         marks.observe(&trade(2, 41));
         assert!(!marks.should_skip(&trade(2, 41)));
+    }
+
+    #[test]
+    fn inclusive_replay_keeps_illiquid_marks() {
+        let mut marks = LiveWatermark::default();
+        let earlier = trade(1, 100);
+        marks.observe(&earlier);
+        marks.observe(&trade(2, 100 + 7 * 3600 * 1_000_000_000));
+        assert_eq!(marks.replay_start(), Some(100));
+        marks.begin_replay();
+        assert!(marks.should_skip(&earlier));
+        assert!(!marks.should_skip(&earlier));
     }
 
     #[test]

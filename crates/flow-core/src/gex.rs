@@ -583,6 +583,7 @@ mod tests {
 
     fn opt(id: u32, kind: InstrumentKind, strike: f64, exp: u64) -> Instrument {
         Instrument {
+            ts_event: 0,
             instrument_id: id,
             symbol: format!("T{id}"),
             root: "ES".into(),

@@ -23,6 +23,8 @@ const state = {
   staticMode: false,
   loading: false,
   historyLoadInFlight: false,
+  historyFailed: false,
+  historyError: null,
   cacheEnabled: true,
   cacheHit: false,
   progress: null,
@@ -321,37 +323,24 @@ function fmt(n, d = 2) {
   return Number(n).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
 }
 
-function displayTimeZone() {
-  return state.displayTz === "local" ? undefined : NY_TZ;
-}
-
 function fmtTs(ns) {
   if (!ns) return "—";
-  return `${fmtNyTime(ns, true)} ${nyZoneLabel(ns)}`;
+  return `${fmtDisplayTime(ns, true)} ${displayZoneLabel(ns)}`;
 }
 
-const nyPartsFormatter = new Intl.DateTimeFormat("en-US", {
-    timeZone: NY_TZ,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-function nyParts(ns) {
-  const formatter = state.displayTz === "local"
-    ? new Intl.DateTimeFormat("en-US", {
-        hourCycle: "h23",
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      })
-    : nyPartsFormatter;
+function makeTimeFormatters(timeZone) {
+  return {
+    parts: new Intl.DateTimeFormat("en-US", {
+      timeZone, hourCycle: "h23", year: "numeric", month: "short", day: "numeric",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    }),
+    zone: new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "short" }),
+  };
+}
+const timeFormatters = { et: makeTimeFormatters(NY_TZ), local: makeTimeFormatters(undefined) };
+
+function displayParts(ns) {
+  const formatter = timeFormatters[state.displayTz].parts;
   const parts = formatter.formatToParts(new Date(ns / 1e6));
   const get = (type) => parts.find((p) => p.type === type)?.value || "";
   return {
@@ -365,29 +354,23 @@ function nyParts(ns) {
   };
 }
 
-function fmtNyTime(ns, withSeconds) {
-  const p = nyParts(ns);
+function fmtDisplayTime(ns, withSeconds) {
+  const p = displayParts(ns);
   return withSeconds ? `${p.hour}:${p.minute}:${p.second}` : `${p.hour}:${p.minute}`;
 }
 
-function fmtNyDate(ns) {
-  const p = nyParts(ns);
+function fmtDisplayDate(ns) {
+  const p = displayParts(ns);
   return `${p.month} ${p.day}`;
 }
 
 function fmtExpiry(ns) {
   if (!ns) return "—";
-  return `${fmtNyDate(ns)} ${nyZoneLabel(ns)}`;
+  return `${fmtDisplayDate(ns)} ${displayZoneLabel(ns)}`;
 }
 
-const nyZoneLabelFormatter = new Intl.DateTimeFormat("en-US", {
-    timeZone: NY_TZ,
-    timeZoneName: "short",
-  });
-function nyZoneLabel(ns) {
-  const formatter = state.displayTz === "local"
-    ? new Intl.DateTimeFormat("en-US", { timeZoneName: "short" })
-    : nyZoneLabelFormatter;
+function displayZoneLabel(ns) {
+  const formatter = timeFormatters[state.displayTz].zone;
   const parts = formatter.formatToParts(new Date((ns || Date.now() * 1e6) / 1e6));
   return parts.find((p) => p.type === "timeZoneName")?.value || "ET";
 }
@@ -533,21 +516,46 @@ function prepareCanvas(canvas, cssHeight) {
 let historyAbort = null;
 let pollBackoffMs = 1000;
 let nextPollAt = 0;
-let wsResyncPending = false;
+let wsResyncUntil = 0;
+let previousView = null;
+
+function rememberView() {
+  if (previousView || !state.baseSnapshot || state.baseSnapshot.root !== state.symbol) return;
+  const { range, barSecs, nativeBarSecs, baseSnapshot, generation, source, view } = state;
+  previousView = { range, barSecs, nativeBarSecs, baseSnapshot, generation, source, view };
+}
+
+function restoreView() {
+  if (!previousView || previousView.baseSnapshot.root !== state.symbol) return false;
+  Object.assign(state, previousView);
+  previousView = null;
+  aggregateCache = null;
+  persistPrefs();
+  applySnapshot(state.baseSnapshot, state.historyError, { forcePanels: true });
+  return true;
+}
 
 async function readJson(url, options = {}) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), options.timeoutMs || 20000);
-  const parent = options.signal;
-  if (parent) {
-    if (parent.aborted) ctrl.abort();
-    else parent.addEventListener("abort", () => ctrl.abort(), { once: true });
-  }
+  const { timeoutMs = 20000, signal: parent, ...init } = options;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const cancel = () => ctrl.abort();
+  if (parent?.aborted) cancel();
+  else parent?.addEventListener("abort", cancel, { once: true });
   try {
-    const res = await fetch(url, { ...options, signal: ctrl.signal });
-    if (!res.ok) { const body = await res.json().catch(() => ({})); throw new Error(body.error || `${url} ${res.status}`); }
-    return res.json();
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      const error = new Error(body.error || `${url} ${res.status}`);
+      error.status = res.status;
+      throw error;
+    }
+    return await res.json();
+  } catch (err) {
+    if (ctrl.signal.aborted && !parent?.aborted) throw new Error("Request timed out");
+    throw err;
   } finally {
+    parent?.removeEventListener("abort", cancel);
     clearTimeout(timer);
   }
 }
@@ -650,6 +658,7 @@ function updateCacheUi(body) {
 }
 
 function releaseSnapshotMemory() {
+  previousView = null;
   aggregateCache = null;
   if (typeof releaseChartCaches === "function") releaseChartCaches();
   state.streamReady = false;
@@ -665,6 +674,8 @@ function acceptEnvelope(body, snap) {
   if (body.loading || !snap || snap.root !== state.symbol ||
       body.range !== state.range || body.native_bar_secs !== nativeBarSecs() ||
       body.generation < state.generation) return false;
+  previousView = null;
+  state.historyFailed = false;
   state.generation = body.generation;
   state.mode = body.mode;
   state.source = body.source;
@@ -679,19 +690,22 @@ function acceptEnvelope(body, snap) {
 function requestStream() {
   state.streamReady = false;
   if (liveSocket?.readyState === 1) {
-    wsResyncPending = true;
+    wsResyncUntil = Date.now() + 5000;
     liveSocket.send(JSON.stringify({
       symbol: state.symbol, range: state.range, bar_secs: String(nativeBarSecs()), resync: true,
     }));
   } else {
-    wsResyncPending = false;
+    wsResyncUntil = 0;
   }
 }
 
 async function loadHistory(range, refresh = false, poll = false) {
-  if (poll && (pollInFlight || state.historyLoadInFlight || modePending || wsResyncPending)) return;
+  if (poll && (pollInFlight || state.historyLoadInFlight || modePending || state.historyFailed || Date.now() < wsResyncUntil)) return;
   if (poll && Date.now() < nextPollAt) return;
   if (!poll) {
+    if (range !== state.range) rememberView();
+    state.historyError = null;
+    state.historyFailed = false;
     historyAbort?.abort();
     historyAbort = new AbortController();
   }
@@ -701,6 +715,7 @@ async function loadHistory(range, refresh = false, poll = false) {
   const current = () => seq === snapshotSeq && symbol === state.symbol &&
     range === state.range && width === nativeBarSecs();
   state.range = range;
+  if (!poll) syncRangeUi();
   state.historyLoadInFlight = !poll;
   if (poll) pollInFlight = true;
   if (!poll) {
@@ -716,12 +731,15 @@ async function loadHistory(range, refresh = false, poll = false) {
       if (!current() || body.snapshot?.root !== symbol) return;
       state.source = "sample";
       const snap = state.mode === "live" ? (state.liveSnap ??= structuredClone(body.snapshot)) : body.snapshot;
+      previousView = null;
       applySnapshot(snap, staticNote(), { forcePanels: true });
       return;
     }
     const url = snapshotUrl(symbol, rangeCandleLimit(range), range);
     const signal = poll ? undefined : historyAbort?.signal;
-    let body = await readJson(refresh ? url.replace("/snapshot?", "/history?") + "&refresh=true" : url, { signal });
+    const initialUrl = refresh ? url.replace("/snapshot?", "/history?") + "&refresh=true"
+      : poll ? url : url + "&retry=true";
+    let body = await readJson(initialUrl, { signal });
     if (!current()) return;
     if (body.loading) {
       setLoading(true, progressMessage(body));
@@ -740,12 +758,7 @@ async function loadHistory(range, refresh = false, poll = false) {
         }
         await new Promise((resolve) => setTimeout(resolve, 500));
         if (!current()) return;
-        try {
-          body = await readJson(url, { signal });
-        } catch (err) {
-          if (!current() || err?.name === "AbortError") return;
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-        }
+        body = await readJson(url, { signal });
       }
       if (!current()) return;
     }
@@ -755,12 +768,17 @@ async function loadHistory(range, refresh = false, poll = false) {
       if (!poll) requestStream();
     }
   } catch (err) {
-    if (err?.name === "AbortError") return;
     if (current()) {
       pollBackoffMs = Math.min(8000, pollBackoffMs * 2);
       nextPollAt = Date.now() + pollBackoffMs;
-      $("banner").textContent = String(err);
-      if (refresh) requestStream();
+      const message = `Could not load ${symbol} ${range.toUpperCase()} at ${barLabel()}. ${err.message || err}`;
+      const restored = restoreView();
+      if (restored || !poll) {
+        state.historyError = restored ? `${message} Showing ${state.range.toUpperCase()} at ${barLabel()}.` : message;
+      }
+      state.historyFailed = !restored && !refresh && err.status === 502;
+      $("banner").textContent = state.historyError || message;
+      if (refresh || restored) requestStream();
     }
   } finally {
     if (poll) pollInFlight = false;
@@ -847,7 +865,7 @@ function applySnapshot(snap, note, opts = {}) {
   $("cvd").style.color = snap.cvd >= 0 ? "var(--green)" : "var(--red)";
   setText("poc", fmt(snap.volume_profile?.poc));
   setText("source", liveStatusText());
-  const banner = state.loadError || note || bannerText();
+  const banner = state.historyError || state.loadError || note || bannerText();
   if ($("banner").textContent !== banner) $("banner").textContent = banner;
   $("mode-hist").classList.toggle("active", state.mode === "historical");
   $("mode-live").classList.toggle("active", state.mode === "live");
@@ -1502,14 +1520,14 @@ function drawCrosshairOverlay(ctx, snap, geom) {
   ctx.restore();
   const price = geom.hi - (my - top) / (bottom - top) * (geom.hi - geom.lo);
   drawAxisPill(ctx, fmt(price), (geom.axisX || right + 4), my, "#1f6feb", "#e7eef7", "left");
-  const timeLabel = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}`;
+  const timeLabel = `${fmtDisplayDate(candle.start_ns)} ${fmtDisplayTime(candle.start_ns, true)} ${displayZoneLabel(candle.start_ns)}`;
   const axisY = (geom.h || bottom + 28) - 14;
   drawAxisPill(ctx, timeLabel, x, axisY, "#1f6feb", "#e7eef7", "center");
   const ohlc = $("chart-ohlc");
   if (ohlc) {
     ohlc.replaceChildren();
     const head = document.createElement("b");
-    head.textContent = `${fmtNyDate(candle.start_ns)} ${fmtNyTime(candle.start_ns, true)} ${nyZoneLabel(candle.start_ns)}`;
+    head.textContent = `${fmtDisplayDate(candle.start_ns)} ${fmtDisplayTime(candle.start_ns, true)} ${displayZoneLabel(candle.start_ns)}`;
     ohlc.appendChild(head);
     ohlc.appendChild(document.createTextNode(
       ` · O ${fmt(candle.open)} H ${fmt(candle.high)} L ${fmt(candle.low)} C ${fmt(candle.close)} · Vol ${candle.volume} · Δ ${candle.delta}`,
@@ -1589,18 +1607,18 @@ function buildTimeTicks(candles, geom) {
   let prevDate = null;
   for (let i = i0; i <= i1; i++) {
     const ts = candles[i].start_ns;
-    const parts = nyParts(ts);
+    const parts = displayParts(ts);
     const secOfDay = Number(parts.hour) * 3600 + Number(parts.minute) * 60 + Number(parts.second);
     const dateChanged = prevDate && parts.dateKey !== prevDate;
     prevDate = parts.dateKey;
     const onStep = secOfDay % stepSec < state.barSecs;
     if (!onStep && !dateChanged && i !== i0) continue;
     const x = left + (i - start + 0.5) * slot;
-    const zone = nyZoneLabel(ts);
+    const zone = displayZoneLabel(ts);
     const showZone = Boolean(dateChanged || ticks.length === 0);
     const label = dateChanged || (i === i0 && ticks.length === 0 && slot < 8)
-      ? `${fmtNyDate(ts)} ${fmtNyTime(ts, withSeconds)}${showZone ? ` ${zone}` : ""}`
-      : `${fmtNyTime(ts, withSeconds)}${showZone ? ` ${zone}` : ""}`;
+      ? `${fmtDisplayDate(ts)} ${fmtDisplayTime(ts, withSeconds)}${showZone ? ` ${zone}` : ""}`
+      : `${fmtDisplayTime(ts, withSeconds)}${showZone ? ` ${zone}` : ""}`;
     const width = Math.max(36, label.length * 6.4);
     if (x - lastLabelX < (lastWidth + width) / 2 + 10 && !dateChanged) continue;
     ticks.push({ i, x, ts, label, dateChanged: Boolean(dateChanged || (i === i0 && slot < 8)), withSeconds, width });
@@ -2071,7 +2089,7 @@ function drawOptionsLayer(ctx, snap, geom) {
       lines: [
         `${fmt(p.strike, 0)}${cp} · ${fmtExpiry(p.expiration_ns)} · ${p.size} lots`,
         `${p.aggressor} · ${p.classification} · prem ${fmt(p.premium, 0)}`,
-        `Underlying ${fmt(px)} · ${fmtNyDate(p.ts_event)} ${fmtNyTime(p.ts_event, true)} ${nyZoneLabel(p.ts_event)}`,
+        `Underlying ${fmt(px)} · ${fmtDisplayDate(p.ts_event)} ${fmtDisplayTime(p.ts_event, true)} ${displayZoneLabel(p.ts_event)}`,
       ],
     });
   });
@@ -2737,7 +2755,7 @@ async function setMode(mode) {
         else stopStaticLive();
       }
       if (typeof refreshOrderflowOnSymbolChange === "function") refreshOrderflowOnSymbolChange();
-      if (!state.snapshot) await loadHistory(state.range);
+      if (state.staticMode || !state.snapshot) await loadHistory(state.range);
     }
   } catch (err) {
     setLoading(false);
@@ -2783,13 +2801,14 @@ function connectWs() {
       snapshotSeq++;
       state.wsSeq = msg.seq;
       state.streamReady = true;
-      wsResyncPending = false;
+      wsResyncUntil = 0;
     }
   };
   ws.onclose = () => {
     if (liveSocket !== ws) return;
     state.streamReady = false;
     state.wsOpen = false;
+    wsResyncUntil = 0;
     liveSocket = null;
     if (!state.staticMode) {
       state.wsBackoffMs = Math.min(15000, (state.wsBackoffMs || 1500) * 2);
@@ -2818,6 +2837,28 @@ function refreshPanelsIfVisible() {
     pollOrderflow(state.symbol, state.staticMode, snap);
   }
   scheduleDraw();
+}
+
+function syncRangeUi() {
+  document.querySelectorAll(".range-switch button").forEach((btn) => {
+    const custom = btn.dataset.range === "custom";
+    btn.classList.toggle("active", custom ? !RANGE_HOURS[state.range] : btn.dataset.range === state.range);
+  });
+}
+
+function bindCustomInput(input, apply) {
+  if (!input) return;
+  let committed = null;
+  input.addEventListener("input", () => { committed = null; });
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    committed = input.value;
+    apply(input.value);
+  });
+  input.addEventListener("change", () => {
+    if (committed !== input.value) apply(input.value);
+    committed = null;
+  });
 }
 
 $("symbol").onchange = async (e) => {
@@ -2908,12 +2949,7 @@ if ($("invert-scroll")) {
     syncInvertScrollUi();
   };
 }
-function syncRangeUi() {
-  document.querySelectorAll(".range-switch button").forEach((btn) => {
-    const custom = btn.dataset.range === "custom";
-    btn.classList.toggle("active", custom ? !RANGE_HOURS[state.range] : btn.dataset.range === state.range);
-  });
-}
+
 document.querySelectorAll(".range-switch button").forEach((btn) => {
   btn.onclick = () => {
     if (btn.dataset.range === "custom") {
@@ -2924,8 +2960,6 @@ document.querySelectorAll(".range-switch button").forEach((btn) => {
       }
       return;
     }
-    state.range = btn.dataset.range;
-    syncRangeUi();
     loadHistory(btn.dataset.range);
   };
 });
@@ -2935,21 +2969,10 @@ function applyCustomRange(value) {
     $("banner").textContent = "Enter a lookback such as 2h, 12h, 36h, 2d, or 5d.";
     return;
   }
-  releaseSnapshotMemory();
   loadHistory(lookbackLabel(hours));
 }
-if ($("range-custom-input")) {
-  $("range-custom-input").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.target.dataset.committed = ev.target.value;
-      applyCustomRange(ev.target.value);
-    }
-  });
-  $("range-custom-input").addEventListener("change", (ev) => {
-    if (ev.target.dataset.committed === ev.target.value) return;
-    applyCustomRange(ev.target.value);
-  });
-}
+
+bindCustomInput($("range-custom-input"), applyCustomRange);
 async function applyBarSecs(secs) {
   const next = parseBarSecs(secs);
   if (!next) {
@@ -2962,12 +2985,12 @@ async function applyBarSecs(secs) {
     return;
   }
   const prevNative = nativeBarSecs();
+  if (nativeBarSecs(next) !== prevNative) rememberView();
   state.barSecs = next;
   persistPrefs();
   syncTimeframeUi();
   state.view = defaultView();
   if (nativeBarSecs() !== prevNative || nativeBarSecs() !== (state.nativeBarSecs || BASE_BAR_SECS)) {
-    releaseSnapshotMemory();
     await loadHistory(state.range);
   } else if (state.baseSnapshot) {
     applySnapshot(state.baseSnapshot, $("banner").textContent, { forcePanels: true });
@@ -2985,18 +3008,7 @@ if ($("bar-tf")) {
     applyBarSecs($("bar-tf").value);
   };
 }
-if ($("bar-tf-custom")) {
-  $("bar-tf-custom").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.target.dataset.committed = ev.target.value;
-      applyBarSecs(ev.target.value);
-    }
-  });
-  $("bar-tf-custom").addEventListener("change", (ev) => {
-    if (ev.target.dataset.committed === ev.target.value) return;
-    applyBarSecs(ev.target.value);
-  });
-}
+bindCustomInput($("bar-tf-custom"), applyBarSecs);
 if ($("cache-toggle")) {
   $("cache-toggle").onclick = async () => {
     const next = !state.cacheEnabled;
@@ -3069,7 +3081,7 @@ if ($("tz-toggle")) {
     state.displayTz = state.displayTz === "local" ? "et" : "local";
     try { localStorage.setItem("flowline.displayTz", state.displayTz); } catch {}
     syncTz();
-    if (state.snapshot) scheduleDraw();
+    refreshPanelsIfVisible();
   };
 }
 syncTimeframeUi();

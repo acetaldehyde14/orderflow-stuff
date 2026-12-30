@@ -476,11 +476,6 @@ function drawVolumePane(canvas, candles, geom) {
   }
 }
 
-function fmtNyTapeTs(tsNs) {
-  if (typeof fmtNyTime === "function") return `${fmtNyTime(tsNs, true)} ET`;
-  return String(tsNs);
-}
-
 function snapshotOffsets(snap) {
   if (Array.isArray(snap?.offsets) && snap.offsets.length >= 4) return snap.offsets;
   return [
@@ -567,7 +562,7 @@ function renderStaticOrderflowFallback(host, snap) {
   (snap?.big_trades || []).slice(-40).reverse().forEach((t) => {
     const row = document.createElement("div");
     row.className = `of-row ${t.side === "buy" ? "buy" : t.side === "sell" ? "sell" : ""}`;
-    row.textContent = `${fmtNyTapeTs(t.ts_event)} ${Number(t.price).toFixed(2)} · ${t.size} ${t.side || ""}`;
+    row.textContent = `${fmtTs(t.ts_event)} ${Number(t.price).toFixed(2)} · ${t.size} ${t.side || ""}`;
     tape.appendChild(row);
   });
   host.appendChild(tape);
@@ -626,7 +621,8 @@ function updateOrderflowRows(container, rows) {
 }
 
 function renderOrderflow(host, data) {
-    const digest = JSON.stringify({
+  const digest = JSON.stringify({
+    displayTz: appState()?.displayTz,
     root: data.root,
     last: data.last_price,
     asks: data.asks,
@@ -670,7 +666,7 @@ function renderOrderflow(host, data) {
   updateOrderflowRows(grid.querySelector(".of-bids"), (data.bids || [])
     .map(([price, size]) => ["of-row bid", `${Number(price).toFixed(2)} · ${size}`]));
   updateOrderflowRows(grid.querySelector(".of-trades"), (data.trades || [])
-    .map((t) => [`of-row ${t.side || "none"}`, `${fmtNyTapeTs(Number(t.ts))} ${Number(t.price).toFixed(2)} · ${t.size}`]));
+    .map((t) => [`of-row ${t.side || "none"}`, `${fmtTs(Number(t.ts))} ${Number(t.price).toFixed(2)} · ${t.size}`]));
   if (initial) {
     const ladder = grid.querySelector(".of-ladder");
     ladder.scrollTop = Math.max(0, mid.offsetTop - ladder.clientHeight / 2 + mid.clientHeight / 2);

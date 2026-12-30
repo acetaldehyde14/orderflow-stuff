@@ -146,24 +146,14 @@ impl DiskCache {
         let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
         safe_path(&path)?;
         if path.exists() {
-            let prior = fs::read(&path).ok().and_then(|bytes| decode_cache_bytes(&bytes).ok());
+            let prior = fs::read(&path)
+                .ok()
+                .and_then(|bytes| decode_cache_bytes(&bytes).ok());
             if let Some(prior) = prior {
                 anyhow::ensure!(prior.key == key, "cache key mismatch");
             }
         }
-        let id = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
-        let mut file = fs::File::create_new(&tmp)?;
-        let result = std::io::Write::write_all(&mut file, &out);
-        drop(file);
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
-        if let Err(err) = result.and_then(|_| fs::rename(&tmp, &path)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(())
+        replace_chunk(&path, |file| std::io::Write::write_all(file, &out))
     }
 
     pub fn clear(&self) -> Result<usize> {
@@ -255,6 +245,24 @@ pub fn align_day_secs(unix_secs: i64) -> i64 {
 
 pub fn chunk_is_complete_hour(end_unix_secs: i64, now_unix_secs: i64) -> bool {
     end_unix_secs <= align_hour_secs(now_unix_secs)
+}
+
+// Same-directory rename replaces the destination only after the new file
+// is complete. Never unlink a working cache entry on a failed refresh.
+fn replace_chunk(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let id = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = write(&mut file);
+    drop(file);
+    if let Err(err) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn decode_cache_bytes(bytes: &[u8]) -> Result<CacheFile> {
@@ -412,6 +420,27 @@ mod tests {
         assert!(recording.exists() && fake.exists());
         assert!(chunk_is_complete_day(86400, 90000));
         assert!(cache.read_chunk("demo", false).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_refresh_preserves_previous_chunk() {
+        let cache = DiskCache::new(CacheConfig {
+            enabled: true,
+            dir: tempdir(),
+            ttl_secs: 300,
+        });
+        cache
+            .write_chunk("original", &sample_events(), true)
+            .unwrap();
+        let path = cache.chunk_path("original");
+        let original = fs::read(&path).unwrap();
+        let result = replace_chunk(&path, |file| {
+            std::io::Write::write_all(file, b"partial")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(cache.read_chunk("original", false).unwrap().is_some());
     }
 
     #[test]

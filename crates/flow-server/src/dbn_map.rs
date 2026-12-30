@@ -46,6 +46,7 @@ fn map_raw(rec: RecordRef<'_>, schema: Option<Schema>) -> Option<MarketEvent> {
     if let Some(msg) = rec.get::<InstrumentDefMsg>() {
         if action_char(msg.security_update_action) == 'D' {
             return Some(MarketEvent::DefinitionDelete {
+                ts_event: msg.hd.ts_event,
                 instrument_id: msg.hd.instrument_id,
             });
         }
@@ -259,6 +260,7 @@ fn map_definition(msg: &InstrumentDefMsg) -> Instrument {
         .map(str::to_string)
         .unwrap_or(raw_root);
     Instrument {
+        ts_event: if msg.hd.ts_event == u64::MAX { 0 } else { msg.hd.ts_event },
         instrument_id: msg.hd.instrument_id,
         symbol,
         root,

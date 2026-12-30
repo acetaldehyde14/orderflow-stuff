@@ -99,6 +99,8 @@ pub enum PricingModel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instrument {
+    #[serde(default)]
+    pub ts_event: u64,
     pub instrument_id: u32,
     pub symbol: String,
     pub root: String,
@@ -120,6 +122,7 @@ impl Instrument {
         multiplier: f64,
     ) -> Self {
         Self {
+            ts_event: 0,
             instrument_id,
             symbol: symbol.to_string(),
             root: root.to_string(),
@@ -232,18 +235,21 @@ pub enum MarketEvent {
         quote: Quote,
     },
     OpenInterest(OpenInterest),
-    DefinitionDelete { instrument_id: u32 },
+    DefinitionDelete {
+        instrument_id: u32,
+        ts_event: u64,
+    },
 }
 
 impl MarketEvent {
     pub fn ts_event(&self) -> u64 {
         match self {
-            MarketEvent::Definition(d) => d.expiration_ns.unwrap_or(0),
+            MarketEvent::Definition(d) => d.ts_event,
             MarketEvent::Trade(t) => t.ts_event,
             MarketEvent::Book(b) => b.ts_event,
             MarketEvent::Quote { ts_event, .. } => *ts_event,
             MarketEvent::OpenInterest(o) => o.ts_event,
-            MarketEvent::DefinitionDelete { .. } => 0,
+            MarketEvent::DefinitionDelete { ts_event, .. } => *ts_event,
         }
     }
 }

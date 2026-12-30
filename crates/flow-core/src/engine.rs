@@ -251,10 +251,15 @@ impl AnalyticsEngine {
     pub fn on_event(&mut self, event: &MarketEvent) {
         match event {
             MarketEvent::Definition(def) => self.on_definition(def.clone()),
-            MarketEvent::DefinitionDelete { instrument_id } => self.on_definition_delete(*instrument_id),
+            MarketEvent::DefinitionDelete { instrument_id, .. } => {
+                self.on_definition_delete(*instrument_id)
+            }
             MarketEvent::Trade(trade) => self.on_trade(trade),
             MarketEvent::Book(book) => {
                 self.last_ts = self.last_ts.max(book.ts_event);
+                if !self.instruments.contains_key(&book.instrument_id) {
+                    return;
+                }
                 if let Some(fut) = self.futures.get_mut(&book.instrument_id) {
                     fut.book.apply(book);
                     fut.last_ts = fut.last_ts.max(book.ts_event);
@@ -274,6 +279,9 @@ impl AnalyticsEngine {
                 quote,
             } => {
                 self.last_ts = self.last_ts.max(*ts_event);
+                if !self.instruments.contains_key(instrument_id) {
+                    return;
+                }
                 if let Some(fut) = self.futures.get_mut(instrument_id) {
                     fut.quote = Some(quote.clone());
                     fut.book.apply_quote(quote);
@@ -305,9 +313,14 @@ impl AnalyticsEngine {
 
     fn on_definition_delete(&mut self, instrument_id: u32) {
         self.instruments.remove(&instrument_id);
-        self.futures.remove(&instrument_id);
+        // Retain traded candles for historical queries, but retire the contract
+        // from live selection and stop accepting further executions.
+        self.option_quotes.remove(&instrument_id);
+        if let Some(fut) = self.futures.get_mut(&instrument_id) {
+            fut.book = Default::default();
+            fut.quote = None;
+        }
         self.gex.remove_definition(instrument_id);
-        self.root_to_future.retain(|_, id| *id != instrument_id);
     }
 
     fn on_definition(&mut self, def: Instrument) {
@@ -612,6 +625,10 @@ impl AnalyticsEngine {
                 .values()
                 .filter(|fut| fut.def.root == root && !fut.def.symbol.contains('-'))
                 .filter(|fut| {
+                    let active = self.instruments.contains_key(&fut.def.instrument_id);
+                    if !active {
+                        return !require_live && fut.last_price.is_some();
+                    }
                     !require_live
                         || fut
                             .def
@@ -632,14 +649,18 @@ impl AnalyticsEngine {
                 })
                 .map(|fut| fut.def.instrument_id)
         };
-        pick(true)
-            .or_else(|| pick(false))
-            .or_else(|| self.root_to_future.get(root).copied())
+        pick(true).or_else(|| pick(false)).or_else(|| {
+            self.root_to_future
+                .get(root)
+                .copied()
+                .filter(|id| self.instruments.contains_key(id))
+        })
     }
 
     fn resolve_underlying_price(&self, def: &Instrument) -> Option<f64> {
         if let Some(px) = def
             .underlying_id
+            .filter(|id| self.instruments.contains_key(id))
             .and_then(|id| self.futures.get(&id))
             .and_then(|f| f.last_price)
             .map(price_to_f64)
@@ -650,7 +671,11 @@ impl AnalyticsEngine {
             if let Some(px) = self
                 .futures
                 .values()
-                .find(|f| f.def.symbol.eq_ignore_ascii_case(sym) && f.last_price.is_some())
+                .find(|f| {
+                    f.def.symbol.eq_ignore_ascii_case(sym)
+                        && f.last_price.is_some()
+                        && self.instruments.contains_key(&f.def.instrument_id)
+                })
                 .and_then(|f| f.last_price.map(price_to_f64))
             {
                 return Some(px);

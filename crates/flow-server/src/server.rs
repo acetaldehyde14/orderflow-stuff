@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +32,7 @@ use crate::ingest::{
     stream_historical_bundle, LiveFeed,
 };
 use crate::live_delta::{init_cursor, snapshot_message, EnvelopeMeta, LiveCursor};
-use crate::live_merge::{Journal, LiveWatermark};
+use crate::live_merge::{history_timestamp, Journal, LiveWatermark};
 use crate::loader::{LoadCoordinator, LoadProgress, RangeLru};
 
 const RANGE_LRU_CAP: usize = 2;
@@ -75,6 +76,9 @@ impl LoadedRange {
 
 struct Runtime {
     ranges: RangeLru<LoadedRange>,
+    // Terminal errors for (native bar seconds, lookback hours). Passive REST
+    // polls and WebSocket wake-ups must not initiate another paid fetch.
+    failed_ranges: HashMap<(u32, u32), String>,
     journal: Journal,
     generation: u64,
     mode: String,
@@ -112,6 +116,10 @@ impl Runtime {
             .peek(native)
             .filter(|v| v.complete && v.lookback.hours >= range.hours)
     }
+    fn has_complete_history(&self) -> bool {
+        self.ranges.values().any(|view| view.complete)
+    }
+
     fn update_feed(&mut self) {
         self.live_error = None;
         self.last_live_recv = None;
@@ -157,6 +165,7 @@ struct SnapshotQuery {
     lookback_hours: Option<u32>,
     bar_secs: Option<String>,
     refresh: Option<bool>,
+    retry: Option<bool>,
     cache: Option<bool>,
 }
 
@@ -221,6 +230,7 @@ pub async fn serve(addr: SocketAddr, opts: ServeOptions) -> Result<()> {
 fn empty_runtime(opts: &ServeOptions) -> Runtime {
     Runtime {
         ranges: RangeLru::new(RANGE_LRU_CAP),
+        failed_ranges: HashMap::new(),
         journal: Journal::default(),
         generation: 0,
         mode: "live".into(),
@@ -314,7 +324,10 @@ fn snapshot_for(
     if factor == 0 || bar_secs % native != 0 {
         return None;
     }
-    let fetch = limit.saturating_mul(factor).saturating_add(factor).min(MAX_CANDLES);
+    let fetch = limit
+        .saturating_mul(factor)
+        .saturating_add(factor)
+        .min(MAX_CANDLES);
     let mut snap = engine.snapshot(symbol, fetch)?;
     let raw_start = lookback_start_ns(snap.last_ts, range);
     let bar_ns = u64::from(bar_secs.max(1)) * 1_000_000_000;
@@ -658,7 +671,7 @@ fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
             accepted[index] = true;
             continue;
         }
-        if event.ts_event() < min_end || rt.live_watermark.should_skip(event) {
+        if history_timestamp(event) < min_end || rt.live_watermark.should_skip(event) {
             continue;
         }
         accepted[index] = true;
@@ -678,7 +691,7 @@ fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
                     && (matches!(
                         event,
                         MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. }
-                    ) || event.ts_event() >= view.end)
+                    ) || history_timestamp(event) >= view.end)
                 {
                     engine.on_event(event);
                 }
@@ -698,7 +711,8 @@ fn refresh_prices(rt: &mut Runtime) {
 
 fn envelope_meta(rt: &Runtime, native: u32, range: Lookback) -> EnvelopeMeta {
     let view = rt.ready(native, range);
-    let loading = rt.loading || (view.is_none() && rt.progress.error.is_none() && rt.staging.is_some());
+    let failure = rt.failed_ranges.get(&(native, range.hours));
+    let loading = failure.is_none() && (rt.loading || (view.is_none() && rt.staging.is_some()));
     let note = if loading {
         rt.progress.progress_stage.clone()
     } else if rt.mode == "live" && rt.source != "dbn" {
@@ -719,10 +733,8 @@ fn envelope_meta(rt: &Runtime, native: u32, range: Lookback) -> EnvelopeMeta {
         chunks_total: rt.progress.chunks_total,
         cache_hit: view.is_some_and(|v| v.cache_hit),
         cache_enabled: rt.cache.enabled(),
-        error: rt
-            .progress
-            .error
-            .clone()
+        error: failure
+            .cloned()
             .or_else(|| view.and_then(|v| v.warning.clone())),
         visible_bars: DEFAULT_VISIBLE_BARS,
         live_feed: rt.live_feed.clone(),
@@ -801,6 +813,14 @@ async fn request_view(state: &AppState, q: SnapshotQuery, wait: bool) -> axum::r
     let width = parse_requested_bar_secs(q.bar_secs.as_deref()).unwrap_or(DEFAULT_BAR_SECS);
     let refresh = q.refresh.unwrap_or(false) || q.cache == Some(false);
     let native = native_bar_secs(width);
+    if refresh || wait || q.retry.unwrap_or(false) {
+        state
+            .inner
+            .write()
+            .await
+            .failed_ranges
+            .remove(&(native, range.hours));
+    }
     if let Err(e) = ensure_range(state, &symbol, range, native, refresh, wait || refresh).await {
         return failure(e);
     }
@@ -978,7 +998,9 @@ async fn ensure_range(
     wait: bool,
 ) -> Result<()> {
     let range = range.clamp();
-    {
+    let key = format!("{}-{native}-{refresh}", range.label());
+    let initial = LoadProgress::loading(symbol, &range.label(), "queued", 0, 1);
+    let (mut rx, started) = {
         let mut rt = state.inner.write().await;
         if !refresh && rt.ready(native, range).is_some() {
             rt.ranges.touch_if_present(native);
@@ -986,18 +1008,16 @@ async fn ensure_range(
             rt.bar_secs = native;
             return Ok(());
         }
-    }
-    let key = format!("{}-{native}-{refresh}", range.label());
-    let initial = LoadProgress::loading(symbol, &range.label(), "queued", 0, 1);
-    {
-        let mut rt = state.inner.write().await;
-        if !refresh && rt.ready(native, range).is_none() {
-            rt.loading = true;
-            rt.progress = initial.clone();
-            rt.progress.error = None;
+        if let Some(error) = rt.failed_ranges.get(&(native, range.hours)) {
+            anyhow::bail!("{error}");
         }
-    }
-    let (mut rx, started) = state.loads.join_or_start("*", &key, initial).await;
+        let joined = state.loads.join_or_start("*", &key, initial.clone()).await;
+        if joined.1 && !rt.loading {
+            rt.loading = true;
+            rt.progress = initial;
+        }
+        joined
+    };
     if started {
         let state = state.clone();
         let symbol = symbol.to_owned();
@@ -1009,21 +1029,25 @@ async fn ensure_range(
             } else {
                 load_range(&state, &symbol, range, native, refresh, &key).await
             };
-            let progress = {
+            {
                 let mut rt = state.inner.write().await;
                 rt.loading = false;
                 rt.staging = None;
                 rt.staging_published_at = None;
                 if let Err(e) = result {
                     rt.progress = LoadProgress::idle(&symbol, &range.label(), &rt.source);
-                    rt.progress.error = Some(format!("{e:#}"));
-                    if rt.current().is_none() {
+                    let message = format!("{e:#}");
+                    rt.progress.error = Some(message.clone());
+                    if rt.ready(native, range).is_none() {
+                        rt.failed_ranges.insert((native, range.hours), message);
+                    }
+                    if !rt.has_complete_history() {
                         rt.source = "error".into();
                     }
                 }
-                rt.progress.clone()
+                let progress = rt.progress.clone();
+                state.loads.finish("*", &key, progress).await;
             };
-            state.loads.finish("*", &key, progress).await;
             let _ = state.tx.send(());
         });
     }
@@ -1067,13 +1091,7 @@ async fn load_range(
     let mut end = 0;
     let mut history = AnalyticsEngine::new(engine_config(native));
     let mut coverage_range = range;
-    let had_complete = state
-        .inner
-        .read()
-        .await
-        .ranges
-        .peek(native)
-        .is_some_and(|view| view.complete);
+    let had_complete = state.inner.read().await.has_complete_history();
     if !dbn.is_empty() {
         source = "dbn";
         note = format!("Replayed {} local DBN file(s).", dbn.len());
@@ -1138,7 +1156,6 @@ async fn load_range(
                             },
                         ));
                         rt.staging_published_at = Some(Instant::now());
-                        rt.lookback = range;
                     }
                 }
                 let loads = state.loads.clone();
@@ -1160,15 +1177,17 @@ async fn load_range(
         match result {
             Ok(mut c) => {
                 end = u64::try_from(c.end.unix_timestamp_nanos())?;
+                let mut incomplete = c.end < b || c.fetch_failed;
                 for root in ["NQ", "ES"] {
                     if history.last_price_for(root).is_none() {
+                        incomplete = true;
                         c.warnings.push(format!("{root} history unavailable"));
                     }
                 }
                 if !c.warnings.is_empty() {
                     warning = Some(c.warnings.join(". "));
                     anyhow::ensure!(
-                        !had_complete,
+                        !had_complete || !incomplete,
                         "Incomplete reload. Keeping previous data. {}",
                         warning.as_deref().unwrap_or_default()
                     );
@@ -1255,6 +1274,8 @@ async fn load_range(
     }
     rt.staging = None;
     rt.staging_published_at = None;
+    rt.failed_ranges
+        .retain(|&(bar, hours), _| bar != native || hours > coverage_range.hours);
     rt.generation += 1;
     let generation = rt.generation;
     rt.ranges.insert(
@@ -1271,7 +1292,7 @@ async fn load_range(
             end,
             complete: true,
         },
-        );
+    );
     rt.bar_secs = native;
     rt.lookback = range;
     rt.source = source.into();
@@ -1325,9 +1346,13 @@ async fn client_ws(socket: WebSocket, state: AppState) {
                 }
             }
         }
-        if state.inner.read().await.ready(native, range).is_none()
-            && state.inner.read().await.staging.is_none()
-        {
+        let needs_load = {
+            let rt = state.inner.read().await;
+            rt.ready(native, range).is_none()
+                && rt.staging.is_none()
+                && !rt.failed_ranges.contains_key(&(native, range.hours))
+        };
+        if needs_load {
             let _ = ensure_range(&state, &symbol, range, native, false, false).await;
         }
         let rt = state.inner.read().await;
@@ -1388,7 +1413,11 @@ async fn client_ws(socket: WebSocket, state: AppState) {
             body["data"] = serde_json::Value::Null;
             body["error"] = format!("unknown symbol {symbol}").into();
             drop(rt);
-            if sink.send(Message::Text(body.to_string().into())).await.is_err() {
+            if sink
+                .send(Message::Text(body.to_string().into()))
+                .await
+                .is_err()
+            {
                 break;
             }
             full = false;
@@ -1619,8 +1648,50 @@ mod live_watermark_tests {
         rt.current()
             .and_then(|view| view.live.as_ref())
             .and_then(|engine| engine.snapshot("NQ", 20))
-            .map(|snap| snap.candles.iter().map(|candle| u64::from(candle.trade_count)).sum())
+            .map(|snap| {
+                snap.candles
+                    .iter()
+                    .map(|candle| u64::from(candle.trade_count))
+                    .sum()
+            })
             .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn failed_expansion_stays_failed_until_explicit_retry() {
+        let mut rt = runtime_with_live();
+        rt.loading = false;
+        rt.dbn = vec![PathBuf::from("missing-flowline-test-file.dbn")];
+        assert!(rt.has_complete_history());
+        assert!(rt.ranges.peek(5).is_none());
+        let state = AppState {
+            inner: Arc::new(RwLock::new(rt)),
+            tx: broadcast::channel(8).0,
+            control: Arc::new(Mutex::new(())),
+            loads: Arc::new(LoadCoordinator::new()),
+        };
+        let mut notifications = state.tx.subscribe();
+        let range = Lookback::days(3);
+        assert!(ensure_range(&state, "NQ", range, 15, false, true)
+            .await
+            .is_err());
+        notifications.recv().await.unwrap();
+        for _ in 0..3 {
+            assert!(ensure_range(&state, "NQ", range, 15, false, false)
+                .await
+                .is_err());
+        }
+        assert!(notifications.try_recv().is_err());
+        {
+            let rt = state.inner.read().await;
+            let meta = envelope_meta(&rt, 15, range);
+            assert!(!meta.loading && meta.error.is_some());
+            assert!(rt.ready(15, Lookback::days(1)).is_some());
+            assert!(envelope_meta(&rt, 15, Lookback::days(1)).error.is_none());
+        }
+        let query = serde_json::from_str(r#"{"range":"3d","retry":true}"#).unwrap();
+        request_view(&state, query, false).await;
+        notifications.recv().await.unwrap();
     }
 
     #[test]
@@ -1660,6 +1731,23 @@ mod live_watermark_tests {
         rt.mode = "live".into();
         apply_live_batch(&mut rt, &[trade(8_100, 2), trade(8_100, 3)]);
         assert_eq!(applied_trades(&rt), 2);
+    }
+
+    #[test]
+    fn receipt_boundary_keeps_late_print_once_across_replay() {
+        let mut rt = runtime_with_live();
+        let mut late = trade(999, 1);
+        if let MarketEvent::Trade(t) = &mut late {
+            t.ts_recv = 1000;
+        }
+        apply_live_batch(&mut rt, &[trade(998, 0), late.clone()]);
+        assert_eq!(applied_trades(&rt), 1);
+        rt.live_watermark.begin_replay();
+        apply_live_batch(&mut rt, &[late, trade(1001, 2)]);
+        assert_eq!(applied_trades(&rt), 2);
+        let snap = rt.current().unwrap().view().snapshot("NQ", 10).unwrap();
+        assert_eq!(snap.candles[0].volume, 2);
+        assert_eq!(snap.cvd, 2);
     }
 
     #[test]
