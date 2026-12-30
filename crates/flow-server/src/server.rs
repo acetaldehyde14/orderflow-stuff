@@ -651,7 +651,10 @@ fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
         .unwrap_or(0);
     let mut accepted = vec![false; events.len()];
     for (index, event) in events.iter().enumerate() {
-        if matches!(event, MarketEvent::Definition(_)) {
+        if matches!(
+            event,
+            MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. }
+        ) {
             accepted[index] = true;
             continue;
         }
@@ -671,7 +674,11 @@ fn apply_live_batch(rt: &mut Runtime, events: &[MarketEvent]) {
     for view in rt.ranges.values_mut() {
         if let Some(engine) = &mut view.live {
             for (event, keep) in events.iter().zip(accepted.iter()) {
-                if *keep && (matches!(event, MarketEvent::Definition(_)) || event.ts_event() >= view.end)
+                if *keep
+                    && (matches!(
+                        event,
+                        MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. }
+                    ) || event.ts_event() >= view.end)
                 {
                     engine.on_event(event);
                 }

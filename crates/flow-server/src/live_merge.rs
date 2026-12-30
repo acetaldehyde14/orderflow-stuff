@@ -36,7 +36,7 @@ impl Journal {
             engine.on_event(def);
         }
         for e in &self.events {
-            if e.ts_event() >= end {
+            if matches!(e, MarketEvent::DefinitionDelete { .. }) || e.ts_event() >= end {
                 engine.on_event(e);
             }
         }
@@ -142,7 +142,7 @@ impl LiveWatermark {
 
 fn record_key(event: &MarketEvent) -> Option<(u32, u8)> {
     match event {
-        MarketEvent::Definition(_) => None,
+        MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. } => None,
         MarketEvent::Trade(trade) => Some((trade.instrument_id, 1)),
         MarketEvent::Book(book) => Some((book.instrument_id, 2)),
         MarketEvent::Quote { instrument_id, .. } => Some((*instrument_id, 3)),

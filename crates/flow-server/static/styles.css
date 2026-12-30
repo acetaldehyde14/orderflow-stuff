@@ -57,7 +57,7 @@ body.header-collapsed .header-mini[hidden] { display: flex; }
 .controls label, .stats span { color: var(--muted); }
 .stats div { min-width: 72px; }
 .stats b { display: block; font-size: 15px; }
-select, .mode-switch button, .tab {
+select, .mode-switch button, .tab, #tz-toggle {
   background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px;
 }
 .mode-switch { display: flex; gap: 4px; }

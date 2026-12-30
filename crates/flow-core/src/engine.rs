@@ -251,6 +251,7 @@ impl AnalyticsEngine {
     pub fn on_event(&mut self, event: &MarketEvent) {
         match event {
             MarketEvent::Definition(def) => self.on_definition(def.clone()),
+            MarketEvent::DefinitionDelete { instrument_id } => self.on_definition_delete(*instrument_id),
             MarketEvent::Trade(trade) => self.on_trade(trade),
             MarketEvent::Book(book) => {
                 self.last_ts = self.last_ts.max(book.ts_event);
@@ -300,6 +301,13 @@ impl AnalyticsEngine {
         for event in events {
             self.on_event(event);
         }
+    }
+
+    fn on_definition_delete(&mut self, instrument_id: u32) {
+        self.instruments.remove(&instrument_id);
+        self.futures.remove(&instrument_id);
+        self.gex.remove_definition(instrument_id);
+        self.root_to_future.retain(|_, id| *id != instrument_id);
     }
 
     fn on_definition(&mut self, def: Instrument) {
