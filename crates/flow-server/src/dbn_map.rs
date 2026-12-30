@@ -35,7 +35,7 @@ fn map_raw(rec: RecordRef<'_>, schema: Option<Schema>) -> Option<MarketEvent> {
         return Some(MarketEvent::Trade(trade_from_trade(msg)));
     }
     if let Some(msg) = rec.get::<Mbp1Msg>() {
-        return Some(map_mbp1(msg, mbp1_emits_trade(schema, msg.hd.rtype)));
+        return map_mbp1(msg, mbp1_emits_trade(schema, msg.hd.rtype));
     }
     if let Some(msg) = rec.get::<Mbp10Msg>() {
         return map_mbp10(msg);
@@ -44,6 +44,11 @@ fn map_raw(rec: RecordRef<'_>, schema: Option<Schema>) -> Option<MarketEvent> {
         return Some(map_mbo(msg));
     }
     if let Some(msg) = rec.get::<InstrumentDefMsg>() {
+        if action_char(msg.security_update_action) == 'D' {
+            return Some(MarketEvent::DefinitionDelete {
+                instrument_id: msg.hd.instrument_id,
+            });
+        }
         return Some(MarketEvent::Definition(map_definition(msg)));
     }
     if let Some(msg) = rec.get::<StatMsg>() {
@@ -110,7 +115,11 @@ mod tests {
     }
 }
 
-fn map_mbp1(msg: &Mbp1Msg, emit_trade: bool) -> MarketEvent {
+fn map_mbp1(msg: &Mbp1Msg, emit_trade: bool) -> Option<MarketEvent> {
+    let is_trade = emit_trade && action_char(msg.action) == 'T';
+    if !is_trade && book_flags_unusable(msg.flags) {
+        return None;
+    }
     let level = &msg.levels[0];
     let quote = Quote {
         bid_px: level.bid_px,
@@ -119,7 +128,7 @@ fn map_mbp1(msg: &Mbp1Msg, emit_trade: bool) -> MarketEvent {
         ask_sz: level.ask_sz,
     };
     if emit_trade && action_char(msg.action) == 'T' {
-        MarketEvent::Trade(Trade {
+        Some(MarketEvent::Trade(Trade {
             ts_event: msg.hd.ts_event,
             ts_recv: msg.ts_recv,
             instrument_id: msg.hd.instrument_id,
@@ -132,18 +141,22 @@ fn map_mbp1(msg: &Mbp1Msg, emit_trade: bool) -> MarketEvent {
             ask_px: Some(level.ask_px),
             bid_sz: Some(level.bid_sz),
             ask_sz: Some(level.ask_sz),
-        })
+        }))
     } else {
-        MarketEvent::Quote {
+        Some(MarketEvent::Quote {
             ts_event: msg.hd.ts_event,
             instrument_id: msg.hd.instrument_id,
             quote,
-        }
+        })
     }
 }
 
+fn book_flags_unusable(flags: databento::dbn::FlagSet) -> bool {
+    flags.is_maybe_bad_book() || flags.is_bad_ts_recv()
+}
+
 fn map_mbp10(msg: &Mbp10Msg) -> Option<MarketEvent> {
-    if action_char(msg.action) == 'T' {
+    if action_char(msg.action) == 'T' || book_flags_unusable(msg.flags) {
         return None;
     }
     Some(MarketEvent::Book(BookUpdate {
@@ -279,7 +292,7 @@ fn map_stat(msg: &StatMsg) -> Option<MarketEvent> {
     if msg.stat_type != STAT_OPEN_INTEREST {
         return None;
     }
-    if msg.quantity == i64::MAX {
+    if msg.update_action == 2 || msg.quantity == i64::MAX {
         return None;
     }
     Some(MarketEvent::OpenInterest(OpenInterest {

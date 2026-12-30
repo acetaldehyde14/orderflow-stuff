@@ -232,6 +232,7 @@ pub enum MarketEvent {
         quote: Quote,
     },
     OpenInterest(OpenInterest),
+    DefinitionDelete { instrument_id: u32 },
 }
 
 impl MarketEvent {
@@ -242,6 +243,7 @@ impl MarketEvent {
             MarketEvent::Book(b) => b.ts_event,
             MarketEvent::Quote { ts_event, .. } => *ts_event,
             MarketEvent::OpenInterest(o) => o.ts_event,
+            MarketEvent::DefinitionDelete { .. } => 0,
         }
     }
 }

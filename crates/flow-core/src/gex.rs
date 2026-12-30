@@ -147,6 +147,11 @@ impl GexEngine {
         }
     }
 
+    pub fn remove_definition(&mut self, instrument_id: u32) {
+        self.options.remove(&instrument_id);
+        self.drop_iv_cache(instrument_id);
+    }
+
     pub fn upsert_definition(&mut self, def: Instrument) {
         if !def.kind.is_option() {
             return;

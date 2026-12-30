@@ -713,7 +713,7 @@ fn round_tick(px: f64, tick: f64) -> f64 {
 
 fn event_sort_key(event: &MarketEvent) -> (u64, u8) {
     match event {
-        MarketEvent::Definition(_) => (0, 0),
+        MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. } => (0, 0),
         MarketEvent::OpenInterest(o) => (o.ts_event, 1),
         MarketEvent::Book(b) => (b.ts_event, 2),
         MarketEvent::Quote { ts_event, .. } => (*ts_event, 3),

@@ -111,7 +111,19 @@ pub fn snap_globex_end(end: OffsetDateTime) -> OffsetDateTime {
         _ => false,
     };
     if !in_weekend {
-        return end;
+        let in_daily_halt = matches!(
+            weekday,
+            Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu
+        ) && minutes >= close_minutes
+            && minutes < open_minutes;
+        if !in_daily_halt {
+            return end;
+        }
+        let snapped = New_York
+            .from_local_datetime(&ny.date_naive().and_hms_opt(17, 0, 0).expect("17:00"))
+            .single()
+            .expect("17:00 New York is unambiguous");
+        return utc_to_offset(snapped.with_timezone(&Utc));
     }
     let friday = match weekday {
         Weekday::Fri => ny.date_naive(),
@@ -179,6 +191,13 @@ mod tests {
         let now = datetime!(2026-12-18 20:00:00 UTC); // Friday 15:00 New York
         let end = snap_globex_end(now);
         assert_eq!(end, now);
+    }
+
+    #[test]
+    fn daily_maintenance_halt_rewinds_to_seventeen_hundred() {
+        let now = datetime!(2026-12-16 22:55:00 UTC); // Wednesday 17:55 New York
+        let end = snap_globex_end(now);
+        assert_eq!(end, datetime!(2026-12-16 22:00:00 UTC));
     }
 
     #[test]

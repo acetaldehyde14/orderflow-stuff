@@ -398,9 +398,9 @@ function computeSummaryLevels(snap, candles, geom, interval) {
   let from = i0;
   let to = i1;
   if (imprintState.summarySpan === "session" && candles.length) {
-    const lastKey = nyParts(candles[i1].start_ns).dateKey;
+    const lastKey = typeof nySessionKey === "function" ? nySessionKey(candles[i1].start_ns) : nyParts(candles[i1].start_ns).dateKey;
     from = i1;
-    while (from > 0 && nyParts(candles[from - 1].start_ns).dateKey === lastKey) from -= 1;
+    while (from > 0 && (typeof nySessionKey === "function" ? nySessionKey(candles[from - 1].start_ns) : nyParts(candles[from - 1].start_ns).dateKey) === lastKey) from -= 1;
     to = i1;
   }
   const acc = new Map();

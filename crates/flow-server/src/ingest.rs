@@ -19,6 +19,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, Weekday};
 
 const DATASET_RANGE_TTL: Duration = Duration::from_secs(45);
+#[allow(dead_code)]
 pub(crate) const HISTORY_SCHEMAS: [Schema; 4] = [
     Schema::Definition,
     Schema::Tbbo,
@@ -73,7 +74,7 @@ pub fn load_dbn_files(paths: &[PathBuf]) -> Result<Vec<MarketEvent>> {
         events.extend(file);
     }
     events.sort_by_key(|e| match e {
-        MarketEvent::Definition(_) => 0,
+        MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. } => 0,
         other => other.ts_event(),
     });
     Ok(events)
@@ -308,7 +309,7 @@ pub async fn clamp_historical_window(
     let Some(range) = cached_dataset_range(dataset) else {
         return (start, end);
     };
-    let available = available_end_for_schemas(&range, &HISTORY_SCHEMAS);
+    let available = available_end_for_schemas(&range, &[Schema::Tbbo, Schema::Mbp10]);
     let clamped = clamp_history_window(start, end, available);
     if clamped.1 != end {
         tracing::info!(
@@ -404,11 +405,6 @@ pub struct Coverage {
     pub cache_hit: bool,
     pub end: OffsetDateTime,
     pub warnings: Vec<String>,
-}
-
-fn within_window(event: &MarketEvent, start: OffsetDateTime, end: OffsetDateTime) -> bool {
-    let ts = i128::from(event.ts_event());
-    (start.unix_timestamp_nanos()..end.unix_timestamp_nanos()).contains(&ts)
 }
 
 async fn schema_chunk(
@@ -601,12 +597,9 @@ where
             }
         }
         if i != 0 {
-            let keep_end = b.min(coverage.end);
-            if a < keep_end {
-                chunk.retain(|e| within_window(e, a, keep_end));
-            } else {
-                chunk.clear();
-            }
+            // Databento already filtered this chunk on ts_recv. Clipping again
+            // by ts_event drops prints whose receipt time landed in the next hour
+            // and open-interest rows whose ts_event is earlier than the chunk.
             chunk.sort_by_key(MarketEvent::ts_event);
         }
         on_chunk(chunk, i as u32 + 1, total)?;
@@ -631,24 +624,53 @@ impl LiveFeed {
             .dataset(dataset)
             .build()
             .await?;
-        for schema in schemas {
-            let mut subscription = Subscription::builder()
-                .symbols(symbols.to_vec())
-                .schema(*schema)
-                .stype_in(SType::Parent)
-                .build();
-            if *schema == Schema::Definition {
-                subscription.start = Some(OffsetDateTime::UNIX_EPOCH);
-            } else if let Some(start) = replay_start {
-                // Inclusive replay from the historical coverage boundary. The
-                // engine drops records already covered by history.
-                subscription.start = Some(start);
-            }
-            client.subscribe(subscription).await?;
+        let futures: Vec<String> = symbols
+            .iter()
+            .filter(|symbol| symbol.ends_with(".FUT") || !symbol.ends_with(".OPT"))
+            .cloned()
+            .collect();
+        let options: Vec<String> = symbols
+            .iter()
+            .filter(|symbol| symbol.ends_with(".OPT"))
+            .cloned()
+            .collect();
+        let future_symbols = if futures.is_empty() {
+            symbols.to_vec()
+        } else {
+            futures
+        };
+        subscribe_live(&mut client, &future_symbols, schemas, replay_start).await?;
+        if !options.is_empty() {
+            subscribe_live(&mut client, &options, &live_option_schemas(), replay_start).await?;
         }
         client.start().await?;
         Ok(Self { client })
     }
+}
+
+async fn subscribe_live(
+    client: &mut LiveClient,
+    symbols: &[String],
+    schemas: &[Schema],
+    replay_start: Option<OffsetDateTime>,
+) -> Result<()> {
+    for schema in schemas {
+        let mut subscription = Subscription::builder()
+            .symbols(symbols.to_vec())
+            .schema(*schema)
+            .stype_in(SType::Parent)
+            .build();
+        if *schema == Schema::Definition {
+            subscription.start = Some(OffsetDateTime::UNIX_EPOCH);
+        } else if let Some(start) = replay_start {
+            subscription.start = clamp_live_replay_start(start, OffsetDateTime::now_utc());
+        }
+        client.subscribe(subscription).await?;
+    }
+    Ok(())
+}
+
+impl LiveFeed {
 
     pub async fn next_event(&mut self) -> Result<Option<MarketEvent>> {
         loop {
@@ -756,13 +778,33 @@ pub fn live_depth_schema(use_mbp1: bool) -> Schema {
     }
 }
 
+pub fn clamp_live_replay_start(
+    start: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let floor = now - time::Duration::minutes(23 * 60 + 55);
+    if start >= now {
+        None
+    } else {
+        Some(start.max(floor))
+    }
+}
+
 pub fn live_schemas(depth: Schema) -> Vec<Schema> {
+    live_future_schemas(depth)
+}
+
+pub fn live_future_schemas(depth: Schema) -> Vec<Schema> {
     // MBP-1 already carries executions. Its wire records overlap TBBO.
     let mut schemas = vec![Schema::Definition, depth, Schema::Statistics];
     if depth != Schema::Mbp1 {
         schemas.push(Schema::Tbbo);
     }
     schemas
+}
+
+pub fn live_option_schemas() -> Vec<Schema> {
+    vec![Schema::Definition, Schema::Tbbo, Schema::Statistics]
 }
 
 /// Exponential reconnect delay: 2s, 4s, 8s, then capped at 15s.
@@ -882,8 +924,8 @@ mod tests {
             range_by_schema,
         };
         assert_eq!(
-            available_end_for_schemas(&range, &[Schema::Tbbo, Schema::Mbp10, Schema::Statistics]),
-            datetime!(2026-12-21 07:08:00 UTC)
+            available_end_for_schemas(&range, &[Schema::Tbbo, Schema::Mbp10]),
+            datetime!(2026-12-21 07:09:00 UTC)
         );
     }
 
@@ -1008,6 +1050,18 @@ mod tests {
         assert_eq!(
             definition_fetch_start(datetime!(2026-12-18 02:00 +08)),
             datetime!(2026-12-17 00:00 UTC)
+        );
+    }
+
+    #[test]
+    fn live_replay_start_stays_inside_the_last_day() {
+        let now = datetime!(2026-12-20 18:00:00 UTC);
+        let stale = datetime!(2026-12-18 22:00:00 UTC);
+        let clamped = super::clamp_live_replay_start(stale, now).unwrap();
+        assert_eq!(clamped, datetime!(2026-12-19 18:05:00 UTC));
+        assert_eq!(
+            super::clamp_live_replay_start(datetime!(2026-12-20 17:00:00 UTC), now),
+            Some(datetime!(2026-12-20 17:00:00 UTC))
         );
     }
 

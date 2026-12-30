@@ -42,6 +42,7 @@ const state = {
   streamReady: false,
   wsSeq: 0,
   wsOpen: false,
+  displayTz: "et",
   liveFeed: "idle",
   liveError: null,
   lastLiveAgeMs: null,
@@ -120,6 +121,7 @@ function loadPrefs() {
     if (hours) state.range = lookbackLabel(hours);
     const bar = parseBarSecs(localStorage.getItem("flowline.barSecs"));
     if (bar) state.barSecs = bar;
+    if (localStorage.getItem("flowline.displayTz") === "local") state.displayTz = "local";
   } catch {}
 }
 
@@ -319,9 +321,13 @@ function fmt(n, d = 2) {
   return Number(n).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
 }
 
+function displayTimeZone() {
+  return state.displayTz === "local" ? undefined : NY_TZ;
+}
+
 function fmtTs(ns) {
   if (!ns) return "—";
-  return `${fmtNyTime(ns, true)} ET`;
+  return `${fmtNyTime(ns, true)} ${nyZoneLabel(ns)}`;
 }
 
 const nyPartsFormatter = new Intl.DateTimeFormat("en-US", {
@@ -335,7 +341,18 @@ const nyPartsFormatter = new Intl.DateTimeFormat("en-US", {
     second: "2-digit",
   });
 function nyParts(ns) {
-  const parts = nyPartsFormatter.formatToParts(new Date(ns / 1e6));
+  const formatter = state.displayTz === "local"
+    ? new Intl.DateTimeFormat("en-US", {
+        hourCycle: "h23",
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      })
+    : nyPartsFormatter;
+  const parts = formatter.formatToParts(new Date(ns / 1e6));
   const get = (type) => parts.find((p) => p.type === type)?.value || "";
   return {
     year: get("year"),
@@ -360,7 +377,7 @@ function fmtNyDate(ns) {
 
 function fmtExpiry(ns) {
   if (!ns) return "—";
-  return `${fmtNyDate(ns)} ET`;
+  return `${fmtNyDate(ns)} ${nyZoneLabel(ns)}`;
 }
 
 const nyZoneLabelFormatter = new Intl.DateTimeFormat("en-US", {
@@ -368,7 +385,10 @@ const nyZoneLabelFormatter = new Intl.DateTimeFormat("en-US", {
     timeZoneName: "short",
   });
 function nyZoneLabel(ns) {
-  const parts = nyZoneLabelFormatter.formatToParts(new Date((ns || Date.now() * 1e6) / 1e6));
+  const formatter = state.displayTz === "local"
+    ? new Intl.DateTimeFormat("en-US", { timeZoneName: "short" })
+    : nyZoneLabelFormatter;
+  const parts = formatter.formatToParts(new Date((ns || Date.now() * 1e6) / 1e6));
   return parts.find((p) => p.type === "timeZoneName")?.value || "ET";
 }
 
@@ -3040,6 +3060,18 @@ window.addEventListener("resize", () => {
 
 if (typeof bindImprintControls === "function") bindImprintControls();
 loadPrefs();
+if ($("tz-toggle")) {
+  const syncTz = () => {
+    $("tz-toggle").textContent = state.displayTz === "local" ? "Local" : "ET";
+  };
+  syncTz();
+  $("tz-toggle").onclick = () => {
+    state.displayTz = state.displayTz === "local" ? "et" : "local";
+    try { localStorage.setItem("flowline.displayTz", state.displayTz); } catch {}
+    syncTz();
+    if (state.snapshot) scheduleDraw();
+  };
+}
 syncTimeframeUi();
 syncRangeUi();
 if ($("symbol")) $("symbol").value = state.symbol;
