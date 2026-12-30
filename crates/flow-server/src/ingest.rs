@@ -424,7 +424,6 @@ pub struct Coverage {
     pub cache_hit: bool,
     pub end: OffsetDateTime,
     pub warnings: Vec<String>,
-    pub fetch_failed: bool,
 }
 
 impl Coverage {
@@ -584,7 +583,6 @@ where
         cache_hit: cache.is_some_and(|c| c.enabled()),
         end,
         warnings: vec![],
-        fetch_failed: false,
     };
     // Cache independent, exact schema intervals. A partial result never commits
     // an entry for a longer request. Release each sorted chunk after ingestion.
@@ -630,7 +628,6 @@ where
                         let side = if futures_side { "Futures" } else { "Options" };
                         let msg = format!("{side} {schema} unavailable for {a}..{chunk_end} ({e})");
                         tracing::warn!("{msg}");
-                        coverage.fetch_failed = true;
                         coverage.warnings.push(msg);
                     }
                     Err(e) => return Err(e),
@@ -883,7 +880,6 @@ mod tests {
             cache_hit: false,
             end,
             warnings: vec![],
-            fetch_failed: false,
         };
         for minutes in [30, 90] {
             let early = end - time::Duration::minutes(minutes);

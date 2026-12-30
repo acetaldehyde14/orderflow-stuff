@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 pub fn history_timestamp(event: &MarketEvent) -> u64 {
     match event {
         MarketEvent::Trade(t) if t.ts_recv != 0 && t.ts_recv != u64::MAX => t.ts_recv,
+        MarketEvent::Book(b) if b.ts_recv != 0 && b.ts_recv != u64::MAX => b.ts_recv,
         _ => event.ts_event(),
     }
 }
@@ -25,6 +26,9 @@ impl Journal {
             if let MarketEvent::Definition(d) = event {
                 self.definitions.insert(d.instrument_id, event.clone());
                 continue;
+            }
+            if let MarketEvent::DefinitionDelete { instrument_id, .. } = event {
+                self.definitions.remove(instrument_id);
             }
             self.events.push_back(event.clone());
             if self.events.len() > 250_000 {
@@ -45,7 +49,7 @@ impl Journal {
             engine.on_event(def);
         }
         for e in &self.events {
-            if matches!(e, MarketEvent::DefinitionDelete { .. }) || history_timestamp(e) >= end {
+            if history_timestamp(e) >= end {
                 engine.on_event(e);
             }
         }
@@ -172,6 +176,27 @@ mod tests {
         j.record(&[first.clone(), first.clone()]);
         j.replay(&mut engine, first.ts_event()).unwrap();
         assert_eq!(engine.snapshot("NQ", 1).unwrap().candles[0].volume, 50);
+    }
+
+    #[test]
+    fn replay_keeps_a_contract_redefined_after_an_earlier_delete() {
+        let mut journal = Journal::default();
+        let def = MarketEvent::Definition(Instrument::future(1002, "NQZ6", "NQ", 0.25, 20.));
+        journal.record(&[def.clone()]);
+        journal.record(&[MarketEvent::DefinitionDelete {
+            instrument_id: 1002,
+            ts_event: 100,
+        }]);
+        journal.record(&[def]);
+        let print = live_tick(1, 200, 6100., 22000.)
+            .into_iter()
+            .find(|event| matches!(event, MarketEvent::Trade(t) if t.instrument_id == 1002))
+            .unwrap();
+        journal.record(std::slice::from_ref(&print));
+        let mut engine = AnalyticsEngine::new(EngineConfig::default());
+        journal.replay(&mut engine, 150).unwrap();
+        let snap = engine.snapshot("NQ", 1).unwrap();
+        assert_eq!(snap.candles[0].trade_count, 1);
     }
 
     fn trade(instrument_id: u32, ts: u64) -> MarketEvent {

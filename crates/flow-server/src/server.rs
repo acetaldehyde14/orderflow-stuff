@@ -1000,7 +1000,7 @@ async fn ensure_range(
     let range = range.clamp();
     let key = format!("{}-{native}-{refresh}", range.label());
     let initial = LoadProgress::loading(symbol, &range.label(), "queued", 0, 1);
-    let (mut rx, started) = {
+    {
         let mut rt = state.inner.write().await;
         if !refresh && rt.ready(native, range).is_some() {
             rt.ranges.touch_if_present(native);
@@ -1011,13 +1011,15 @@ async fn ensure_range(
         if let Some(error) = rt.failed_ranges.get(&(native, range.hours)) {
             anyhow::bail!("{error}");
         }
-        let joined = state.loads.join_or_start("*", &key, initial.clone()).await;
-        if joined.1 && !rt.loading {
+    }
+    let (mut rx, started) = state.loads.join_or_start("*", &key, initial.clone()).await;
+    if started {
+        let mut rt = state.inner.write().await;
+        if !rt.loading {
             rt.loading = true;
             rt.progress = initial;
         }
-        joined
-    };
+    }
     if started {
         let state = state.clone();
         let symbol = symbol.to_owned();
@@ -1177,7 +1179,7 @@ async fn load_range(
         match result {
             Ok(mut c) => {
                 end = u64::try_from(c.end.unix_timestamp_nanos())?;
-                let mut incomplete = c.end < b || c.fetch_failed;
+                let mut incomplete = c.end < b;
                 for root in ["NQ", "ES"] {
                     if history.last_price_for(root).is_none() {
                         incomplete = true;
