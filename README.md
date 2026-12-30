@@ -32,7 +32,7 @@ export DATABENTO_API_KEY=db-...
 cargo run -p flow-server -- serve --port 8080
 ```
 
-When the key is set, `flowline serve` still binds immediately and then downloads recent `GLBX.MDP3` data (`ES.FUT`, `NQ.FUT`, `ES.OPT`, `NQ.OPT`) for the selected lookback (`1H` / `6H` / `1D` / `3D` / `7D`, default `1D`) in the background. The UI shows chunk progress and refreshes when the snapshot is ready. Live mode opens a Databento Live session. Weekend requests snap back to Friday's Globex close so the window is not empty. Initial history failure switches to isolated sample data and reports the cause. A failed refresh keeps the existing view. DBN replay never adds synthetic ticks. Use one execution stream per contract and time interval. Overlapping DBN trade files produce an error.
+When the key is set, `flowline serve` still binds immediately and then downloads recent `GLBX.MDP3` data (`ES.FUT`, `NQ.FUT`, `ES.OPT`, `NQ.OPT`) for the selected lookback (`1H` / `6H` / `1D` / `3D` / `7D`, default `1H`) in the background. The UI shows chunk progress and refreshes when the snapshot is ready. Live mode opens a Databento Live session. Weekend requests snap back to Friday's Globex close so the window is not empty. Initial history failure switches to isolated sample data and reports the cause. A failed refresh or range change keeps the existing view. Select the range or timeframe again to retry. DBN replay never adds synthetic ticks. Use one execution stream per contract and time interval. Overlapping DBN trade files produce an error.
 
 ### Disk cache
 
@@ -78,7 +78,7 @@ cargo run -p flow-server -- historical --symbol ES --dataset GLBX.MDP3 \
 
 - `GET /api/health`
 - `GET /api/status`
-- `GET /api/snapshot?symbol=ES&candles=8000&range=1d`
+- `GET /api/snapshot?symbol=ES&candles=8000&range=1d` returns a saved load error for a failed range and native interval. Add `retry=true` once to retry, then omit it while polling. WebSocket updates and ordinary polls do not restart failed loads.
 - `GET /api/history?symbol=ES&range=7d` (`refresh=true` or `cache=false` bypasses disk cache)
 - `GET /api/orderflow?symbol=NQ&depth=10&trades=100` returns the front-month order book (best bids and asks first) and recent trades (newest first). `depth` is limited to 1–50 and `trades` to 0–200.
 - `GET /api/cache` and `POST /api/cache` with `{"enabled":true}` or `{"clear":true}`

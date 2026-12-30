@@ -358,6 +358,7 @@ fn emit_options_day(
         for (j, kind) in [InstrumentKind::Call, InstrumentKind::Put].iter().enumerate() {
             let id = option_id(*strike, *kind, chain.id_base);
             out.push(MarketEvent::Definition(Instrument {
+                ts_event: 0,
                 instrument_id: id,
                 symbol: format!(
                     "{} {}{:.0}",
@@ -713,7 +714,7 @@ fn round_tick(px: f64, tick: f64) -> f64 {
 
 fn event_sort_key(event: &MarketEvent) -> (u64, u8) {
     match event {
-        MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. } => (0, 0),
+        MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. } => (event.ts_event(), 0),
         MarketEvent::OpenInterest(o) => (o.ts_event, 1),
         MarketEvent::Book(b) => (b.ts_event, 2),
         MarketEvent::Quote { ts_event, .. } => (*ts_event, 3),

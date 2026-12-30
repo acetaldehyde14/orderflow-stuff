@@ -282,6 +282,7 @@ mod tests {
 
     fn def() -> Instrument {
         Instrument {
+            ts_event: 0,
             instrument_id: 9,
             symbol: "ESZ6 C6100".into(),
             root: "ES".into(),

@@ -73,11 +73,30 @@ pub fn load_dbn_files(paths: &[PathBuf]) -> Result<Vec<MarketEvent>> {
         }
         events.extend(file);
     }
-    events.sort_by_key(|e| match e {
-        MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. } => 0,
-        other => other.ts_event(),
-    });
+    sort_history(&mut events);
     Ok(events)
+}
+
+// A lifecycle update takes effect before executions at the same timestamp.
+// Stable sorting preserves feed order among same-time executions.
+fn sort_history(events: &mut [MarketEvent]) {
+    events.sort_by_key(|e| {
+        let lifecycle = matches!(
+            e,
+            MarketEvent::Definition(_) | MarketEvent::DefinitionDelete { .. }
+        );
+        (e.ts_event(), !lifecycle)
+    });
+}
+
+fn merge_definitions(
+    pending: &mut std::collections::VecDeque<MarketEvent>,
+    chunk: &mut Vec<MarketEvent>,
+    end: OffsetDateTime,
+) {
+    let count = pending.partition_point(|e| i128::from(e.ts_event()) < end.unix_timestamp_nanos());
+    chunk.extend(pending.drain(..count));
+    sort_history(chunk);
 }
 
 fn read_dbn(path: &Path) -> Result<Vec<MarketEvent>> {
@@ -405,6 +424,38 @@ pub struct Coverage {
     pub cache_hit: bool,
     pub end: OffsetDateTime,
     pub warnings: Vec<String>,
+    pub fetch_failed: bool,
+}
+
+impl Coverage {
+    fn record_limit(&mut self, schema: Schema, futures_side: bool, actual_end: OffsetDateTime) {
+        // Optional feeds have independent publication delays. They must never
+        // rewind the exclusive boundary used to replay futures executions.
+        if futures_side && matches!(schema, Schema::Tbbo | Schema::Mbp10) {
+            self.end = self.end.min(actual_end);
+        }
+        let side = if futures_side { "Futures" } else { "Options" };
+        let warning = format!("{side} {schema} limited to {actual_end}");
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+}
+
+fn history_cache_key(
+    dataset: &str,
+    symbols: &[String],
+    schema: Schema,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+) -> String {
+    crate::cache::chunk_key(
+        dataset,
+        &schema.to_string(),
+        symbols,
+        &start.unix_timestamp_nanos().to_string(),
+        &end.unix_timestamp_nanos().to_string(),
+    )
 }
 
 async fn schema_chunk(
@@ -416,7 +467,7 @@ async fn schema_chunk(
     cache: Option<&crate::cache::DiskCache>,
     coverage: &mut Coverage,
     client: &mut HistoricalClient,
-    shrink_coverage: bool,
+    futures_side: bool,
 ) -> Result<Vec<MarketEvent>> {
     if start >= end {
         return Ok(Vec::new());
@@ -427,18 +478,7 @@ async fn schema_chunk(
         start.unix_timestamp() == crate::cache::align_hour_secs(start.unix_timestamp())
             && end.unix_timestamp() == crate::cache::align_hour_secs(end.unix_timestamp())
     };
-    let (key_start, key_end) = if schema == Schema::Definition {
-        (
-            start.date().to_string(),
-            end.date().to_string(),
-        )
-    } else {
-        (
-            start.unix_timestamp_nanos().to_string(),
-            end.unix_timestamp_nanos().to_string(),
-        )
-    };
-    let key = crate::cache::chunk_key(dataset, &schema.to_string(), symbols, &key_start, &key_end);
+    let key = history_cache_key(dataset, symbols, schema, start, end);
     if cacheable {
         if let Some(cache) = cache.cloned() {
             let read_key = key.clone();
@@ -453,17 +493,16 @@ async fn schema_chunk(
     coverage.cache_hit = false;
     refresh_dataset_range(client, dataset).await;
     let Some((req_start, req_end)) = clamp_request_to_available(dataset, schema, start, end) else {
+        if futures_side && matches!(schema, Schema::Tbbo | Schema::Mbp10) {
+            anyhow::bail!("No {schema} coverage for {start}..{end}");
+        }
+        coverage.record_limit(schema, futures_side, start);
         return Ok(Vec::new());
     };
     let (events, actual_end) =
         fetch_historical_with_retry(client, dataset, symbols, req_start, req_end, schema).await?;
     if actual_end < end {
-        if shrink_coverage {
-            coverage.end = coverage.end.min(actual_end);
-        }
-        coverage
-            .warnings
-            .push(format!("{schema} limited to {actual_end}"));
+        coverage.record_limit(schema, futures_side, actual_end);
     } else if cacheable {
         if let Some(cache) = cache.cloned() {
             let now = OffsetDateTime::now_utc().unix_timestamp();
@@ -515,7 +554,7 @@ pub fn history_chunk_count(start: OffsetDateTime, end: OffsetDateTime) -> u32 {
     (chunks.len() as u32).saturating_add(1)
 }
 
-/// Stream Databento history one definition snapshot plus day-sized chunks.
+/// Stream Databento history one definition snapshot plus hour-sized chunks.
 /// Each callback receives a compact event vec that the caller should ingest
 /// immediately; raw buffers are dropped after the callback returns.
 pub async fn stream_historical_bundle<F>(
@@ -538,31 +577,30 @@ where
     let futures: Vec<_> = roots.iter().map(|r| format!("{r}.FUT")).collect();
     let options: Vec<_> = roots.iter().map(|r| format!("{r}.OPT")).collect();
     // Hour chunks keep a day of MBP-10 from being decoded into one giant buffer.
-    let days = hour_chunks(start, end);
-    let total = days.len() as u32 + 1;
+    let hours = hour_chunks(start, end);
+    let mut pending = std::collections::VecDeque::new();
+    let total = hours.len() as u32 + 1;
     let mut coverage = Coverage {
         cache_hit: cache.is_some_and(|c| c.enabled()),
         end,
         warnings: vec![],
+        fetch_failed: false,
     };
     // Cache independent, exact schema intervals. A partial result never commits
     // an entry for a longer request. Release each sorted chunk after ingestion.
     for (i, (a, b)) in std::iter::once((definition_fetch_start(start), end))
-        .chain(days)
+        .chain(hours)
         .enumerate()
     {
         if i != 0 && a >= coverage.end {
-            break;
-        }
-        let chunk_end = b.min(coverage.end);
-        if i != 0 && a >= chunk_end {
             break;
         }
         let mut chunk = Vec::new();
         for (symbols, schemas, futures_side) in [
             (
                 &futures,
-                &[Schema::Tbbo, Schema::Mbp10, Schema::Statistics][..],
+                // Fetch depth first so an earlier MBP end limits TBBO before decoding prints.
+                &[Schema::Mbp10, Schema::Tbbo, Schema::Statistics][..],
                 true,
             ),
             (&options, &[Schema::Tbbo, Schema::Statistics][..], false),
@@ -573,6 +611,7 @@ where
                 schemas
             };
             for &schema in schemas {
+                let chunk_end = b.min(coverage.end);
                 match schema_chunk(
                     dataset,
                     symbols,
@@ -582,25 +621,31 @@ where
                     cache,
                     &mut coverage,
                     &mut client,
-                    futures_side || i == 0,
+                    futures_side,
                 )
                 .await
                 {
                     Ok(mut events) => chunk.append(&mut events),
-                    Err(e) if symbols == &options => {
-                        let msg = format!("Options {schema} unavailable for {a}..{chunk_end} ({e})");
+                    Err(e) if !futures_side || schema == Schema::Statistics => {
+                        let side = if futures_side { "Futures" } else { "Options" };
+                        let msg = format!("{side} {schema} unavailable for {a}..{chunk_end} ({e})");
                         tracing::warn!("{msg}");
+                        coverage.fetch_failed = true;
                         coverage.warnings.push(msg);
                     }
                     Err(e) => return Err(e),
                 }
             }
         }
-        if i != 0 {
-            // Databento already filtered this chunk on ts_recv. Clipping again
-            // by ts_event drops prints whose receipt time landed in the next hour
-            // and open-interest rows whose ts_event is earlier than the chunk.
-            chunk.sort_by_key(MarketEvent::ts_event);
+        if i == 0 {
+            sort_history(&mut chunk);
+            pending = chunk.into();
+            chunk = Vec::new();
+            merge_definitions(&mut pending, &mut chunk, start);
+        } else {
+            // Received trades are already bounded by ts_recv. Only partition
+            // the definition stream, never re-clip prints by event time.
+            merge_definitions(&mut pending, &mut chunk, b.min(coverage.end));
         }
         on_chunk(chunk, i as u32 + 1, total)?;
     }
@@ -671,7 +716,6 @@ async fn subscribe_live(
 }
 
 impl LiveFeed {
-
     pub async fn next_event(&mut self) -> Result<Option<MarketEvent>> {
         loop {
             match self.client.next_record().await? {
@@ -831,6 +875,78 @@ mod tests {
     use time::macros::datetime;
 
     const DATABENTO_422: &str = "Databento historical fetch failed (API error: 422 Unprocessable Entity The dataset GLBX.MDP3 has data available up to '2026-12-21 07:10:00+00:00'. The 'end' in the query ('2026-12-21 07:23:17.149208+00:00') is after the available range. Try requesting with an earlier 'end'. (case: data_end_after_available_end)); using sample data.";
+
+    #[test]
+    fn optional_limits_do_not_rewind_candle_replay() {
+        let end = datetime!(2026-12-21 13:00 UTC);
+        let mut coverage = super::Coverage {
+            cache_hit: false,
+            end,
+            warnings: vec![],
+            fetch_failed: false,
+        };
+        for minutes in [30, 90] {
+            let early = end - time::Duration::minutes(minutes);
+            coverage.record_limit(Schema::Statistics, true, early);
+            coverage.record_limit(Schema::Definition, true, early);
+            coverage.record_limit(Schema::Tbbo, false, early);
+            assert_eq!(coverage.end, end);
+        }
+        assert!(!coverage.warnings.is_empty());
+        let earlier = end - time::Duration::minutes(1);
+        coverage.record_limit(Schema::Mbp10, true, earlier);
+        assert_eq!(coverage.end, earlier);
+    }
+
+    #[test]
+    fn same_day_definition_windows_have_distinct_keys() {
+        let key = |hour| {
+            super::history_cache_key(
+                "GLBX.MDP3",
+                &["NQ.FUT".into()],
+                Schema::Definition,
+                datetime!(2026-12-21 0:00 UTC),
+                datetime!(2026-12-21 0:00 UTC) + time::Duration::hours(hour),
+            )
+        };
+        assert_ne!(key(10), key(16));
+    }
+
+    #[test]
+    fn deletion_preserves_prior_prints_in_dbn_and_hourly_history() {
+        use flow_core::types::{Instrument, MarketEvent};
+        use flow_core::{AnalyticsEngine, EngineConfig};
+        let def = MarketEvent::Definition(Instrument::future(1002, "NQZ6", "NQ", 0.25, 20.0));
+        let deleted = MarketEvent::DefinitionDelete {
+            instrument_id: 1002,
+            ts_event: 2_000_000_000,
+        };
+        let print = |ts: u64| {
+            flow_core::sample::live_tick(1, ts * 1_000_000_000, 6100., 22000.)
+                .into_iter()
+                .find(|e| matches!(e, MarketEvent::Trade(t) if t.instrument_id == 1002))
+                .unwrap()
+        };
+        let check = |events: &[MarketEvent]| {
+            let mut engine = AnalyticsEngine::new(EngineConfig::default());
+            engine.on_events(events);
+            let snap = engine.snapshot("NQ", 10).unwrap();
+            assert_eq!(snap.candles[0].trade_count, 1);
+            assert_eq!(snap.candles.len(), 1);
+        };
+        let mut dbn = vec![print(1), print(3), def.clone(), deleted.clone()];
+        super::sort_history(&mut dbn);
+        check(&dbn);
+        let mut pending = std::collections::VecDeque::from([def, deleted]);
+        let mut first = vec![print(1)];
+        let mut next = vec![print(3)];
+        let at = |ts| time::OffsetDateTime::from_unix_timestamp_nanos(ts).unwrap();
+        super::merge_definitions(&mut pending, &mut first, at(2_000_000_000));
+        assert_eq!(pending.len(), 1);
+        super::merge_definitions(&mut pending, &mut next, at(4_000_000_000));
+        first.extend(next);
+        check(&first);
+    }
 
     #[test]
     fn clamp_preserves_lookback_when_end_passes_available_end() {

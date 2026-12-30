@@ -18,6 +18,8 @@ function makeEl(tag) {
     className: "",
     style: {},
     checked: true,
+    dataset: {},
+    setAttribute() {},
     clientWidth: tag === "canvas" ? 1300 : 0,
     children: kids,
     childNodes: kids,
@@ -171,3 +173,105 @@ for (const symbol of ["es", "nq"]) {
   `, { document, window: { innerWidth: 1400 }, sample, assert });
   console.log(symbol, "passed");
 }
+
+// Exercise asynchronous state changes without a backend or a real-time feed.
+process.env.TZ = "Asia/Singapore";
+document.querySelectorAll = () => [];
+vm.runInNewContext(read("imprint.js") + "\n" + app + "\n" + `
+  (async () => {
+    const ts = Date.parse("2026-12-16T15:15:00Z") * 1e6;
+    const session = nySessionKey(ts);
+    state.displayTz = "local";
+    assert.match(fmtTs(ts), /^23:15:00 /);
+    assert.equal(nySessionKey(ts), session);
+    const tape = document.createElement("div");
+    renderStaticOrderflowFallback(tape, { big_trades: [{ ts_event: ts, price: 1 }] });
+    assert.ok(tape.children[1].children[0].textContent.startsWith(fmtTs(ts)));
+    state.displayTz = "et";
+    assert.match(fmtTs(ts), /^10:15:00 EST$/);
+
+    const handlers = {};
+    const input = { addEventListener: (event, fn) => { handlers[event] = fn; } };
+    for (const [first, second] of [["12h", "36h"], ["45s", "2m"]]) {
+      const seen = [];
+      bindCustomInput(input, (value) => seen.push(value));
+      input.value = first;
+      handlers.keydown({ key: "Enter" });
+      handlers.change();
+      input.value = second;
+      handlers.change();
+      input.value = first;
+      handlers.change();
+      assert.deepEqual(seen, [first, second, first]);
+    }
+
+    let tick;
+    globalThis.setInterval = (fn) => { tick = fn; return 1; };
+    globalThis.clearInterval = () => {};
+    state.staticMode = true;
+    state.bases.NQ = sample;
+    const original = sample.snapshot.last_ts;
+    await setMode("live");
+    tick();
+    assert.ok(state.snapshot.last_ts > original);
+    await setMode("historical");
+    assert.equal(state.snapshot.last_ts, original);
+    await setMode("live");
+    tick();
+    assert.ok(state.snapshot.last_ts > original);
+    assert.equal(sample.snapshot.last_ts, original);
+
+    state.staticMode = false;
+    state.mode = "historical";
+    globalThis.fetch = async (_, { signal }) => ({
+      ok: true,
+      json: () => new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason));
+      }),
+    });
+    await assert.rejects(readJson("stalled", { timeoutMs: 10 }), /timed out/);
+    const good = state.baseSnapshot;
+    const urls = [];
+    globalThis.fetch = async url => {
+      urls.push(url);
+      if (urls.length === 1) return { ok: true, json: async () => ({
+        loading: true, mode: "historical", native_bar_secs: 15,
+        snapshot: { ...good, candles: good.candles.slice(-20) },
+      }) };
+      return { ok: false, status: 502, json: async () => ({ error: "history unavailable" }) };
+    };
+    await loadHistory("7d");
+    assert.equal(state.range, "1h");
+    assert.equal(state.baseSnapshot, good);
+    assert.ok(state.snapshot.candles.length > 20);
+    assert.match($("banner").textContent, /history unavailable/);
+    assert.equal(urls.length, 2);
+    assert.match(urls[0], /retry=true/);
+    assert.doesNotMatch(urls[1], /retry=true/);
+
+    state.mode = "live";
+    nextPollAt = 0;
+    globalThis.WebSocket = class { readyState = 1; send() {} };
+    globalThis.setTimeout = () => {};
+    let polls = 0;
+    readJson = async () => { polls++; return {}; };
+    connectWs();
+    liveSocket.onopen();
+    await loadHistory("1h", false, true);
+    assert.equal(polls, 0);
+    wsResyncUntil = Date.now() - 1;
+    await loadHistory("1h", false, true);
+    assert.equal(polls, 1);
+    requestStream();
+    liveSocket.onclose();
+    await loadHistory("1h", false, true);
+    assert.equal(polls, 2);
+  })()
+`, {
+  document, window: {}, location: { protocol: "http:", host: "localhost" },
+  sample: JSON.parse(read("sample-nq.json")), assert, setTimeout, clearTimeout,
+  AbortController, structuredClone,
+}).then(() => console.log("UI state transitions passed")).catch(err => {
+  console.error(err);
+  process.exitCode = 1;
+});
