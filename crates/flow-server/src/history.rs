@@ -23,7 +23,7 @@ impl Lookback {
     }
 
     pub fn default_serve() -> Self {
-        Self::days(1)
+        Self::hours(1)
     }
 
     pub fn clamp(self) -> Self {

@@ -14,7 +14,7 @@ const BAR_PRESETS = [15, 30, 60, 300, 900];
 const state = {
   symbol: "NQ",
   mode: "live",
-  range: "1d",
+  range: "1h",
   barSecs: 15,
   nativeBarSecs: 15,
   baseSnapshot: null,
@@ -377,7 +377,7 @@ function liveStatusText() {
   if (state.liveFeed === "streaming" || state.liveFeed === "simulated") {
     const age = state.lastLiveAgeMs;
     const ageText = age == null ? "waiting for first tick" : `${(age / 1000).toFixed(1)}s ago`;
-    const kind = state.liveFeed === "simulated" || state.source === "sample" || state.staticMode ? "simulated" : "streaming";
+    const kind = state.liveFeed === "streaming" && !state.staticMode ? "streaming" : "simulated";
     if (state.liveError) return `LIVE · ${kind} (last tick ${ageText}) · ${state.liveError}`;
     return `LIVE · ${kind} (last tick ${ageText})`;
   }
@@ -791,10 +791,7 @@ function applySnapshot(snap, note, opts = {}) {
   if ($("banner").textContent !== banner) $("banner").textContent = banner;
   $("mode-hist").classList.toggle("active", state.mode === "historical");
   $("mode-live").classList.toggle("active", state.mode === "live");
-  document.querySelectorAll(".range-switch button").forEach((btn) => {
-    const custom = btn.dataset.range === "custom";
-    btn.classList.toggle("active", custom ? !RANGE_HOURS[state.range] : btn.dataset.range === state.range);
-  });
+  syncRangeUi();
   const autoY = $("zoom-autoy");
   if (autoY) autoY.classList.toggle("active", state.view.yAuto);
   syncScrollLockUi();
@@ -2833,6 +2830,12 @@ if ($("invert-scroll")) {
     syncInvertScrollUi();
   };
 }
+function syncRangeUi() {
+  document.querySelectorAll(".range-switch button").forEach((btn) => {
+    const custom = btn.dataset.range === "custom";
+    btn.classList.toggle("active", custom ? !RANGE_HOURS[state.range] : btn.dataset.range === state.range);
+  });
+}
 document.querySelectorAll(".range-switch button").forEach((btn) => {
   btn.onclick = () => {
     if (btn.dataset.range === "custom") {
@@ -2843,7 +2846,8 @@ document.querySelectorAll(".range-switch button").forEach((btn) => {
       }
       return;
     }
-    releaseSnapshotMemory();
+    state.range = btn.dataset.range;
+    syncRangeUi();
     loadHistory(btn.dataset.range);
   };
 });
@@ -2967,6 +2971,7 @@ window.addEventListener("resize", () => {
 if (typeof bindImprintControls === "function") bindImprintControls();
 loadPrefs();
 syncTimeframeUi();
+syncRangeUi();
 if ($("symbol")) $("symbol").value = state.symbol;
 
 detectBackend()
