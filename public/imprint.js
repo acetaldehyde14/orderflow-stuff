@@ -383,7 +383,15 @@ function drawStackedZones(ctx, bars, candles, geom) {
   });
 }
 
+let summaryCache = null;
 function summaryLevels(snap, candles, geom, interval) {
+  const key = `${geom.start}|${geom.count}|${interval}|${candles.length}|${candles.at(-1)?.start_ns}|${imprintState.summarySpan}|${state.dataRevision}`;
+  if (summaryCache?.key === key) return summaryCache.levels;
+  const levels = computeSummaryLevels(snap, candles, geom, interval);
+  summaryCache = { key, levels };
+  return levels;
+}
+function computeSummaryLevels(snap, candles, geom, interval) {
   const tick = imprintTickSize(snap);
   const i0 = Math.max(0, Math.floor(geom.start));
   const i1 = Math.min(candles.length - 1, Math.ceil(geom.start + geom.count) - 1);
@@ -627,7 +635,9 @@ function bindImprintControls() {
       const prev = imprintState.type;
       readImprintControls();
       maybeZoomForImprint(prev);
-      if (state.snapshot) applySnapshot(state.snapshot, $("banner").textContent);
+      if (id === "imprint-pct") aggregateCache = null;
+      if (state.snapshot && typeof scheduleDraw === "function") scheduleDraw();
+      else if (state.snapshot) applySnapshot(state.snapshot, $("banner").textContent);
     });
   });
   const btn = $("imprint-settings-btn");

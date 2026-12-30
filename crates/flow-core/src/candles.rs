@@ -355,7 +355,7 @@ pub fn aggregate_candles(candles: &[Candle], bar_secs: u32) -> Vec<Candle> {
         let start = bucket_start_ns(candle.start_ns, bar_ns);
         if let Some(last) = out.last_mut() {
             if last.start_ns == start {
-                merge_candle(last, candle);
+                merge_candle_deferred(last, candle);
                 continue;
             }
         }
@@ -364,10 +364,13 @@ pub fn aggregate_candles(candles: &[Candle], bar_secs: u32) -> Vec<Candle> {
         next.footprint.hydrate_from_rows();
         out.push(next);
     }
+    for candle in &mut out {
+        candle.footprint.rebuild_from_cells();
+    }
     out
 }
 
-fn merge_candle(into: &mut Candle, next: &Candle) {
+fn merge_candle_deferred(into: &mut Candle, next: &Candle) {
     let offset = into.delta;
     into.high = into.high.max(next.high);
     into.low = into.low.min(next.low);
@@ -380,7 +383,7 @@ fn merge_candle(into: &mut Candle, next: &Candle) {
     into.cvd = next.cvd;
     into.min_delta = into.min_delta.min(offset + next.min_delta);
     into.max_delta = into.max_delta.max(offset + next.max_delta);
-    into.footprint.absorb(&next.footprint);
+    into.footprint.absorb_cells(&next.footprint);
 }
 
 #[allow(dead_code)]

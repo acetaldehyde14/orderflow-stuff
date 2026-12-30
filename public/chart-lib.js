@@ -213,6 +213,21 @@ function xFromGeomTs(geom, ts) {
   return left + (idx - start + frac + 0.5) * slot;
 }
 
+function normalizeBarSecs(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 15;
+  return Math.max(1, Math.round(n));
+}
+
+function normalizeRange(value) {
+  const raw = String(value || "1h").trim().toLowerCase();
+  const match = raw.match(/^(\d+)(h|d)$/);
+  if (!match) return "1h";
+  const hours = Number(match[1]) * (match[2] === "d" ? 24 : 1);
+  if (hours % 24 === 0 && hours >= 24) return `${hours / 24}d`;
+  return `${Math.max(1, hours)}h`;
+}
+
 function validateWorkspace(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const chartType = ["candle", "ohlc", "line", "heikin"].includes(raw.chartType) ? raw.chartType : "candle";
@@ -236,8 +251,8 @@ function validateWorkspace(raw) {
     indicators,
     layers,
     drawings,
-    barSecs: Number(raw.barSecs) || 15,
-    range: String(raw.range || "1d"),
+    barSecs: normalizeBarSecs(raw.barSecs),
+    range: normalizeRange(raw.range),
     imprintType: String(raw.imprintType || "off"),
   };
 }

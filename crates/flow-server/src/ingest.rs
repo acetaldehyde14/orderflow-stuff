@@ -121,6 +121,7 @@ async fn fetch_historical_with_client(
     Ok(events)
 }
 
+#[allow(dead_code)]
 pub async fn fetch_historical(
     dataset: &str,
     symbols: &[String],
@@ -331,10 +332,9 @@ fn clamp_request_to_available(
         return Some((start, end));
     };
     let available = schema_available_end(&range, schema);
-    if end <= available {
+    let end = if end <= available { end } else { available };
+    if start < end {
         Some((start, end))
-    } else if start < available {
-        Some((start, available))
     } else {
         None
     }
@@ -419,40 +419,98 @@ async fn schema_chunk(
     end: OffsetDateTime,
     cache: Option<&crate::cache::DiskCache>,
     coverage: &mut Coverage,
+    client: &mut HistoricalClient,
+    shrink_coverage: bool,
 ) -> Result<Vec<MarketEvent>> {
-    let key = crate::cache::chunk_key(
-        dataset,
-        &schema.to_string(),
-        symbols,
-        &start.unix_timestamp_nanos().to_string(),
-        &end.unix_timestamp_nanos().to_string(),
-    );
-    if let Some(cache) = cache {
-        match cache.read_chunk(&key, false) {
-            Ok(Some(events)) => return Ok(events),
-            Err(e) => tracing::warn!("cache read skipped: {e:#}"),
-            Ok(None) => {}
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let cacheable = if schema == Schema::Definition {
+        true
+    } else {
+        start.unix_timestamp() == crate::cache::align_hour_secs(start.unix_timestamp())
+            && end.unix_timestamp() == crate::cache::align_hour_secs(end.unix_timestamp())
+    };
+    let (key_start, key_end) = if schema == Schema::Definition {
+        (
+            start.date().to_string(),
+            end.date().to_string(),
+        )
+    } else {
+        (
+            start.unix_timestamp_nanos().to_string(),
+            end.unix_timestamp_nanos().to_string(),
+        )
+    };
+    let key = crate::cache::chunk_key(dataset, &schema.to_string(), symbols, &key_start, &key_end);
+    if cacheable {
+        if let Some(cache) = cache.cloned() {
+            let read_key = key.clone();
+            match tokio::task::spawn_blocking(move || cache.read_chunk(&read_key, false)).await {
+                Ok(Ok(Some(events))) => return Ok(events),
+                Ok(Err(e)) => tracing::warn!("cache read skipped: {e:#}"),
+                Err(e) => tracing::warn!("cache read skipped: {e}"),
+                Ok(Ok(None)) => {}
+            }
         }
     }
     coverage.cache_hit = false;
-    let (events, actual_end) = fetch_historical(dataset, symbols, start, end, schema).await?;
+    refresh_dataset_range(client, dataset).await;
+    let Some((req_start, req_end)) = clamp_request_to_available(dataset, schema, start, end) else {
+        return Ok(Vec::new());
+    };
+    let (events, actual_end) =
+        fetch_historical_with_retry(client, dataset, symbols, req_start, req_end, schema).await?;
     if actual_end < end {
-        coverage.end = coverage.end.min(actual_end);
+        if shrink_coverage {
+            coverage.end = coverage.end.min(actual_end);
+        }
         coverage
             .warnings
             .push(format!("{schema} limited to {actual_end}"));
-    } else if let Some(cache) = cache {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let complete = if end - start <= time::Duration::hours(1) {
-            crate::cache::chunk_is_complete_hour(end.unix_timestamp(), now)
-        } else {
-            crate::cache::chunk_is_complete_day(end.unix_timestamp(), now)
-        };
-        if let Err(e) = cache.write_chunk(&key, &events, complete) {
-            tracing::warn!("cache write skipped: {e:#}");
+    } else if cacheable {
+        if let Some(cache) = cache.cloned() {
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            let complete = crate::cache::chunk_is_complete_hour(end.unix_timestamp(), now);
+            let events_for_cache = events.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                cache.write_chunk(&key, &events_for_cache, complete)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+            {
+                tracing::warn!("cache write skipped: {e:#}");
+            }
         }
     }
     Ok(events)
+}
+
+async fn fetch_historical_with_retry(
+    client: &mut HistoricalClient,
+    dataset: &str,
+    symbols: &[String],
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    schema: Schema,
+) -> Result<(Vec<MarketEvent>, OffsetDateTime)> {
+    match fetch_historical_with_client(client, dataset, symbols, start, end, schema).await {
+        Ok(events) => Ok((events, end)),
+        Err(err) => {
+            let message = format!("{err:#}");
+            let Some(retry_end) = retry_end_after_available(start, end, &message) else {
+                return Err(err);
+            };
+            tracing::warn!(
+                "Databento {schema:?} end {end} is after available data; retrying once with end {retry_end}"
+            );
+            Ok((
+                fetch_historical_with_client(client, dataset, symbols, start, retry_end, schema)
+                    .await?,
+                retry_end,
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +534,11 @@ where
     F: FnMut(Vec<MarketEvent>, u32, u32) -> Result<()>,
 {
     anyhow::ensure!(start < end, "history start must precede end");
+    let mut client = HistoricalClient::builder()
+        .key_from_env()
+        .context("DATABENTO_API_KEY is required for Historical API access")?
+        .build()?;
+    refresh_dataset_range(&mut client, dataset).await;
     let futures: Vec<_> = roots.iter().map(|r| format!("{r}.FUT")).collect();
     let options: Vec<_> = roots.iter().map(|r| format!("{r}.OPT")).collect();
     // Hour chunks keep a day of MBP-10 from being decoded into one giant buffer.
@@ -492,13 +555,21 @@ where
         .chain(days)
         .enumerate()
     {
+        if i != 0 && a >= coverage.end {
+            break;
+        }
+        let chunk_end = b.min(coverage.end);
+        if i != 0 && a >= chunk_end {
+            break;
+        }
         let mut chunk = Vec::new();
-        for (symbols, schemas) in [
+        for (symbols, schemas, futures_side) in [
             (
                 &futures,
                 &[Schema::Tbbo, Schema::Mbp10, Schema::Statistics][..],
+                true,
             ),
-            (&options, &[Schema::Tbbo, Schema::Statistics][..]),
+            (&options, &[Schema::Tbbo, Schema::Statistics][..], false),
         ] {
             let schemas = if i == 0 {
                 &[Schema::Definition][..]
@@ -511,15 +582,17 @@ where
                     symbols,
                     schema,
                     a,
-                    b.min(coverage.end),
+                    chunk_end,
                     cache,
                     &mut coverage,
+                    &mut client,
+                    futures_side || i == 0,
                 )
                 .await
                 {
                     Ok(mut events) => chunk.append(&mut events),
                     Err(e) if symbols == &options => {
-                        let msg = format!("Options {schema} unavailable for {a}..{b} ({e})");
+                        let msg = format!("Options {schema} unavailable for {a}..{chunk_end} ({e})");
                         tracing::warn!("{msg}");
                         coverage.warnings.push(msg);
                     }
@@ -528,7 +601,12 @@ where
             }
         }
         if i != 0 {
-            chunk.retain(|e| within_window(e, a, b.min(coverage.end)));
+            let keep_end = b.min(coverage.end);
+            if a < keep_end {
+                chunk.retain(|e| within_window(e, a, keep_end));
+            } else {
+                chunk.clear();
+            }
             chunk.sort_by_key(MarketEvent::ts_event);
         }
         on_chunk(chunk, i as u32 + 1, total)?;
@@ -612,8 +690,6 @@ pub fn classify_live_record(rec: RecordRef<'_>) -> LiveRecordAction {
     }
     // Live TBBO historically shares rtype 1 with MBP-1. Treat L1 records as
     // TBBO so trades still emit; MBP-10 trades are dropped in `map_mbp10`.
-    // Duplicate L1 prints from a simultaneous mbp-1 subscription are removed
-    // later by sequence / (ts, price, size).
     let schema = rec.rtype().ok().and_then(|rtype| match rtype {
         databento::dbn::RType::Mbp10 => Some(Schema::Mbp10),
         databento::dbn::RType::Tbbo | databento::dbn::RType::Mbp1 => Some(Schema::Tbbo),

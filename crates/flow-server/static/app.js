@@ -241,8 +241,10 @@ function viewSnapshot(filtered = null) {
   const bucket = (c) => Math.floor(c.start_ns / width) * width;
   let candles;
   const stable = state.baseSnapshot;
+  const pct = typeof imprintState !== "undefined" ? imprintState.imbalancePct : 300;
   if (aggregateCache?.width === width && aggregateCache.base === stable && bars.length > 4 &&
-      aggregateCache.native === native && aggregateCache.first === bars[0] && aggregateCache.last <= bars.at(-1).start_ns) {
+      aggregateCache.native === native && aggregateCache.pct === pct && aggregateCache.last <= bars.at(-1).start_ns &&
+      aggregateCache.first === bars[0]) {
     const from = bucket(bars.at(-4));
     let i = bars.length - 4;
     while (i && bars[i - 1].start_ns >= from) i--;
@@ -252,7 +254,7 @@ function viewSnapshot(filtered = null) {
   } else {
     candles = aggregateCandles(bars, state.barSecs, native);
   }
-  aggregateCache = { base: stable, width, native, first: bars[0], last: bars.at(-1)?.start_ns, candles };
+  aggregateCache = { base: stable, width, native, pct, first: bars[0], last: bars.at(-1)?.start_ns, candles };
   return { ...ranged, candles };
 }
 
@@ -508,10 +510,26 @@ function prepareCanvas(canvas, cssHeight) {
   return { ctx, w: cssW, h: cssH };
 }
 
-async function readJson(url, options) {
-  const res = await fetch(url, options);
-  if (!res.ok) { const body = await res.json().catch(() => ({})); throw new Error(body.error || `${url} ${res.status}`); }
-  return res.json();
+let historyAbort = null;
+let pollBackoffMs = 1000;
+let nextPollAt = 0;
+let wsResyncPending = false;
+
+async function readJson(url, options = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), options.timeoutMs || 20000);
+  const parent = options.signal;
+  if (parent) {
+    if (parent.aborted) ctrl.abort();
+    else parent.addEventListener("abort", () => ctrl.abort(), { once: true });
+  }
+  try {
+    const res = await fetch(url, { ...options, signal: ctrl.signal });
+    if (!res.ok) { const body = await res.json().catch(() => ({})); throw new Error(body.error || `${url} ${res.status}`); }
+    return res.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function loadStaticBody(symbol) {
@@ -543,7 +561,8 @@ function filterSnapshotRange(snap, range = state.range) {
   if (!candles.length) return snap;
   const hours = RANGE_HOURS[range] || parseLookbackHours(range) || 24;
   const last = snap.last_ts || candles.at(-1).start_ns;
-  const startNs = last - hours * 3600e9;
+  const width = (state.barSecs || state.nativeBarSecs || BASE_BAR_SECS) * 1e9;
+  const startNs = Math.floor((last - hours * 3600e9) / width) * width;
   let first = Math.max(0, candles.length - rangeCandleLimit(range));
   while (first < candles.length && candles[first].start_ns < startNs) first++;
   const next = { ...snap, candles: first ? candles.slice(first) : candles };
@@ -640,14 +659,22 @@ function acceptEnvelope(body, snap) {
 function requestStream() {
   state.streamReady = false;
   if (liveSocket?.readyState === 1) {
+    wsResyncPending = true;
     liveSocket.send(JSON.stringify({
       symbol: state.symbol, range: state.range, bar_secs: String(nativeBarSecs()), resync: true,
     }));
+  } else {
+    wsResyncPending = false;
   }
 }
 
 async function loadHistory(range, refresh = false, poll = false) {
-  if (poll && (pollInFlight || state.historyLoadInFlight || modePending)) return;
+  if (poll && (pollInFlight || state.historyLoadInFlight || modePending || wsResyncPending)) return;
+  if (poll && Date.now() < nextPollAt) return;
+  if (!poll) {
+    historyAbort?.abort();
+    historyAbort = new AbortController();
+  }
   const seq = ++snapshotSeq;
   const symbol = state.symbol;
   const width = nativeBarSecs();
@@ -673,13 +700,17 @@ async function loadHistory(range, refresh = false, poll = false) {
       return;
     }
     const url = snapshotUrl(symbol, rangeCandleLimit(range), range);
-    let body = await readJson(refresh ? url.replace("/snapshot?", "/history?") + "&refresh=true" : url);
+    const signal = poll ? undefined : historyAbort?.signal;
+    let body = await readJson(refresh ? url.replace("/snapshot?", "/history?") + "&refresh=true" : url, { signal });
     if (!current()) return;
     if (body.loading) {
       setLoading(true, progressMessage(body));
+      let painted = "";
       // Paint whatever chunks have arrived instead of waiting for the full lookback.
       while (current() && body.loading) {
-        if (body.snapshot?.root === symbol) {
+        const stamp = `${body.chunks_completed}|${body.snapshot?.candles?.length || 0}|${body.snapshot?.last_ts || 0}`;
+        if (body.snapshot?.root === symbol && stamp !== painted) {
+          painted = stamp;
           state.mode = body.mode;
           state.source = body.source;
           state.nativeBarSecs = body.native_bar_secs;
@@ -689,16 +720,25 @@ async function loadHistory(range, refresh = false, poll = false) {
         }
         await new Promise((resolve) => setTimeout(resolve, 500));
         if (!current()) return;
-        body = await readJson(url);
+        try {
+          body = await readJson(url, { signal });
+        } catch (err) {
+          if (!current() || err?.name === "AbortError") return;
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
       }
       if (!current()) return;
     }
     if (acceptEnvelope(body, body.snapshot)) {
-      if (!poll && typeof ensureImprintViewport === "function") ensureImprintViewport();
-      requestStream();
+      pollBackoffMs = 1000;
+      if (!poll && !refresh && state.view.count == null && typeof ensureImprintViewport === "function") ensureImprintViewport();
+      if (!poll) requestStream();
     }
   } catch (err) {
+    if (err?.name === "AbortError") return;
     if (current()) {
+      pollBackoffMs = Math.min(8000, pollBackoffMs * 2);
+      nextPollAt = Date.now() + pollBackoffMs;
       $("banner").textContent = String(err);
       if (refresh) requestStream();
     }
@@ -772,7 +812,7 @@ function applySnapshot(snap, note, opts = {}) {
   if (prevRoot && snap.root && prevRoot !== snap.root) {
     resetPriceScale();
   }
-  state.nativeBarSecs = state.staticMode ? BASE_BAR_SECS : nativeBarSecs();
+  if (state.staticMode) state.nativeBarSecs = BASE_BAR_SECS;
   state.baseSnapshot = snap;
   bumpDataRevision(opts.changedFrom ?? null);
   const view = viewSnapshot(opts.ranged);
@@ -809,8 +849,8 @@ function applySnapshot(snap, note, opts = {}) {
   const now = Date.now();
   if (liveTick && now - lastPanelMs < 1000) return;
   lastPanelMs = now;
-  if (layerOn("show-vp")) drawProfile(snap);
   if (!document.hidden) {
+    if (layerOn("show-vp")) drawProfile(snap);
     if (layerOn("show-tpo")) drawTpo(snap);
     renderFeeds(snap);
     renderOptions(snap);
@@ -913,7 +953,6 @@ function reanchorView(prevCandles, nextCandles) {
   const n = nextCandles.length;
   if (!n) return;
   const count = visibleCount(nextCandles);
-  state.view.count = count;
   if (state.view.autoFollow || state.view.startNs == null || !prevCandles.length) {
     state.view.start = Math.max(0, n - count);
     state.view.startNs = nextCandles[Math.floor(state.view.start)]?.start_ns ?? nextCandles[0].start_ns;
@@ -921,8 +960,14 @@ function reanchorView(prevCandles, nextCandles) {
     return;
   }
   const frac = state.view.start - Math.floor(state.view.start);
-  let idx = nextCandles.findIndex((c) => c.start_ns === state.view.startNs);
-  if (idx < 0) idx = nextCandles.findIndex((c) => c.start_ns >= state.view.startNs);
+  let lo = 0;
+  let hi = nextCandles.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (nextCandles[mid].start_ns < state.view.startNs) lo = mid + 1;
+    else hi = mid;
+  }
+  let idx = lo < nextCandles.length ? lo : -1;
   if (idx < 0) idx = Math.max(0, n - count);
   state.view.start = clamp(idx + frac, 0, Math.max(0, n - count));
   const edge = nextCandles[Math.floor(state.view.start)];
@@ -2645,36 +2690,41 @@ function startStaticLive() {
   }, 400);
 }
 
+let desiredMode = null;
 async function setMode(mode) {
+  desiredMode = mode;
   if (modePending) return;
-  const seq = ++snapshotSeq;
-  state.historyLoadInFlight = false;
   modePending = true;
   try {
-    if (!state.staticMode) {
-      const body = await readJson("/api/mode", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, symbol: state.symbol }),
-      });
-      if (seq !== snapshotSeq) return;
-      mode = body.mode;
-    } else {
-      state.liveSnap = null;
-      state.liveStep = 0;
-      if (mode === "live") startStaticLive();
-      else stopStaticLive();
+    while (desiredMode) {
+      const next = desiredMode;
+      desiredMode = null;
+      const seq = ++snapshotSeq;
+      state.historyLoadInFlight = false;
+      if (!state.staticMode) {
+        const body = await readJson("/api/mode", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: next, symbol: state.symbol }),
+        });
+        if (seq !== snapshotSeq && !desiredMode) return;
+        state.mode = body.mode || next;
+        if (body.snapshot) acceptEnvelope(body, body.snapshot);
+      } else {
+        state.liveSnap = null;
+        state.liveStep = 0;
+        state.mode = next;
+        if (next === "live") startStaticLive();
+        else stopStaticLive();
+      }
+      if (typeof refreshOrderflowOnSymbolChange === "function") refreshOrderflowOnSymbolChange();
+      if (!state.snapshot) await loadHistory(state.range);
     }
-    state.mode = mode;
-    if (typeof refreshOrderflowOnSymbolChange === "function") refreshOrderflowOnSymbolChange();
-    await loadHistory(state.range);
   } catch (err) {
-    if (seq === snapshotSeq) {
-      setLoading(false);
-      $("banner").textContent = `Mode change failed. ${err}`;
-      requestStream();
-    }
+    setLoading(false);
+    $("banner").textContent = `Mode change failed. ${err}`;
   } finally {
     modePending = false;
+    if (!state.staticMode) requestStream();
   }
 }
 
@@ -2687,12 +2737,14 @@ function connectWs() {
     if (liveSocket !== ws) return;
     state.wsOpen = true;
     state.wsSeq = 0;
+    state.wsBackoffMs = 1500;
     state.generation = 0;
     requestStream();
   };
   ws.onmessage = (ev) => {
     if (ws !== liveSocket || state.staticMode || state.historyLoadInFlight || modePending) return;
-    const msg = JSON.parse(ev.data);
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.symbol !== state.symbol || msg.range !== state.range ||
         msg.native_bar_secs !== nativeBarSecs() || msg.generation < state.generation ||
         (msg.seq != null && msg.seq <= state.wsSeq)) return;
@@ -2711,6 +2763,7 @@ function connectWs() {
       snapshotSeq++;
       state.wsSeq = msg.seq;
       state.streamReady = true;
+      wsResyncPending = false;
     }
   };
   ws.onclose = () => {
@@ -2718,7 +2771,10 @@ function connectWs() {
     state.streamReady = false;
     state.wsOpen = false;
     liveSocket = null;
-    if (!state.staticMode) setTimeout(connectWs, 1500);
+    if (!state.staticMode) {
+      state.wsBackoffMs = Math.min(15000, (state.wsBackoffMs || 1500) * 2);
+      setTimeout(connectWs, state.wsBackoffMs);
+    }
   };
   ws.onerror = () => ws.close();
 }
@@ -2746,8 +2802,9 @@ function refreshPanelsIfVisible() {
 
 $("symbol").onchange = async (e) => {
   snapshotSeq += 1;
-  releaseSnapshotMemory();
   state.symbol = e.target.value;
+  state.chartGeom = null;
+  releaseSnapshotMemory();
   if (typeof loadDrawings === "function") loadDrawings(state.symbol);
   chartFeat.drag = null;
   chartFeat.selectedId = null;
@@ -2757,7 +2814,6 @@ $("symbol").onchange = async (e) => {
   syncHeaderMini();
   state.liveSnap = null;
   state.liveStep = 0;
-  state.wsSeq = 0;
   state.view = defaultView();
   resetPriceScale();
   await loadHistory(state.range);
@@ -2766,7 +2822,9 @@ $("symbol").onchange = async (e) => {
   if (state.staticMode && state.mode === "live") startStaticLive();
 };
 setInterval(() => {
-  if (!state.staticMode && !state.streamReady) loadHistory(state.range, false, true);
+  if (!state.staticMode && !state.streamReady && !(state.mode === "historical" && state.snapshot && !state.loading)) {
+    loadHistory(state.range, false, true);
+  }
 }, 1000);
 setInterval(() => {
   if (state.mode !== "live") return;
@@ -2862,9 +2920,15 @@ function applyCustomRange(value) {
 }
 if ($("range-custom-input")) {
   $("range-custom-input").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") applyCustomRange(ev.target.value);
+    if (ev.key === "Enter") {
+      ev.target.dataset.committed = ev.target.value;
+      applyCustomRange(ev.target.value);
+    }
   });
-  $("range-custom-input").addEventListener("change", (ev) => applyCustomRange(ev.target.value));
+  $("range-custom-input").addEventListener("change", (ev) => {
+    if (ev.target.dataset.committed === ev.target.value) return;
+    applyCustomRange(ev.target.value);
+  });
 }
 async function applyBarSecs(secs) {
   const next = parseBarSecs(secs);
@@ -2903,9 +2967,15 @@ if ($("bar-tf")) {
 }
 if ($("bar-tf-custom")) {
   $("bar-tf-custom").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") applyBarSecs(ev.target.value);
+    if (ev.key === "Enter") {
+      ev.target.dataset.committed = ev.target.value;
+      applyBarSecs(ev.target.value);
+    }
   });
-  $("bar-tf-custom").addEventListener("change", (ev) => applyBarSecs(ev.target.value));
+  $("bar-tf-custom").addEventListener("change", (ev) => {
+    if (ev.target.dataset.committed === ev.target.value) return;
+    applyBarSecs(ev.target.value);
+  });
 }
 if ($("cache-toggle")) {
   $("cache-toggle").onclick = async () => {

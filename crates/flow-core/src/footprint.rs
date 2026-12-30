@@ -173,6 +173,27 @@ impl FootprintBar {
         self.rebuild_from_cells();
     }
 
+    /// Merge cells without recomputing imbalances. Call `rebuild_from_cells` once after a batch.
+    pub fn absorb_cells(&mut self, other: &FootprintBar) {
+        self.hydrate_from_rows();
+        let mut other_cells = other.cells.clone();
+        if other_cells.is_empty() {
+            let mut hydrated = other.clone();
+            hydrated.hydrate_from_rows();
+            other_cells = hydrated.cells;
+        }
+        if other_cells.is_empty() {
+            return;
+        }
+        self.cells = merge_footprint_cells(std::mem::take(&mut self.cells), other_cells);
+        self.raw.clear();
+        self.stacked_derived = false;
+    }
+
+    pub fn rebuild_from_cells(&mut self) {
+        self.rebuild_derived();
+    }
+
     /// Add another bar's bid/ask cells into this bar and recompute imbalances.
     pub fn absorb(&mut self, other: &FootprintBar) {
         self.hydrate_from_rows();
@@ -218,7 +239,7 @@ impl FootprintBar {
             .collect()
     }
 
-    fn rebuild_from_cells(&mut self) {
+    fn rebuild_derived(&mut self) {
         let levels = self.materialize_levels();
         if let (Some(low), Some(high)) = (levels.first(), levels.last()) {
             self.unfinished_low = low.bid_volume > 0 && low.ask_volume > 0;

@@ -37,7 +37,8 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-const HOUR_NS: i64 = 3_600;
+const HOUR_SECS: i64 = 3_600;
+#[allow(dead_code)]
 const DAY_SECS: i64 = 86_400;
 
 #[derive(Debug, Clone)]
@@ -105,7 +106,9 @@ impl DiskCache {
             return Ok(None);
         }
         let bytes = fs::read(&path).with_context(|| format!("reading cache {}", path.display()))?;
-        let decoded = decode_cache_bytes(&bytes)?;
+        let Ok(decoded) = decode_cache_bytes(&bytes) else {
+            return Ok(None);
+        };
         if decoded.key != key || decoded.schema_version != CACHE_SCHEMA_VERSION {
             return Ok(None);
         }
@@ -143,17 +146,19 @@ impl DiskCache {
         let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
         safe_path(&path)?;
         if path.exists() {
-            let prior = decode_cache_bytes(&fs::read(&path)?)?;
-            anyhow::ensure!(
-                prior.schema_version == CACHE_SCHEMA_VERSION && prior.key == key,
-                "unrecognized cache file"
-            );
+            let prior = fs::read(&path).ok().and_then(|bytes| decode_cache_bytes(&bytes).ok());
+            if let Some(prior) = prior {
+                anyhow::ensure!(prior.key == key, "cache key mismatch");
+            }
         }
         let id = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
         let mut file = fs::File::create_new(&tmp)?;
         let result = std::io::Write::write_all(&mut file, &out);
         drop(file);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
         if let Err(err) = result.and_then(|_| fs::rename(&tmp, &path)) {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
@@ -175,7 +180,7 @@ impl DiskCache {
             if !entry.file_type()?.is_file() {
                 continue;
             }
-            let Some(key) = path
+            let Some(_key) = path
                 .file_name()
                 .and_then(|f| f.to_str())
                 .and_then(|n| n.strip_suffix(".json.zst"))
@@ -186,12 +191,6 @@ impl DiskCache {
             safe_path(&path)?;
             let bytes = fs::read(&path)?;
             if !bytes.starts_with(CACHE_MAGIC) {
-                continue;
-            }
-            let Ok(file) = decode_cache_bytes(&bytes) else {
-                continue;
-            };
-            if file.schema_version != CACHE_SCHEMA_VERSION || file.key != key {
                 continue;
             }
             fs::remove_file(&path).with_context(|| {
@@ -245,10 +244,11 @@ pub fn chunk_key(
 
 /// Align a UTC timestamp down to the containing hour boundary.
 pub fn align_hour_secs(unix_secs: i64) -> i64 {
-    unix_secs.div_euclid(HOUR_NS) * HOUR_NS
+    unix_secs.div_euclid(HOUR_SECS) * HOUR_SECS
 }
 
 /// Align a UTC timestamp down to the containing UTC day boundary.
+#[allow(dead_code)]
 pub fn align_day_secs(unix_secs: i64) -> i64 {
     unix_secs.div_euclid(DAY_SECS) * DAY_SECS
 }
@@ -273,6 +273,7 @@ fn now_unix() -> u64 {
 }
 
 /// True when the chunk ends before the current UTC day, so it is a completed session slice.
+#[allow(dead_code)]
 pub fn chunk_is_complete_day(end_unix_secs: i64, now_unix_secs: i64) -> bool {
     end_unix_secs <= align_day_secs(now_unix_secs)
 }
@@ -411,5 +412,24 @@ mod tests {
         assert!(recording.exists() && fake.exists());
         assert!(chunk_is_complete_day(86400, 90000));
         assert!(cache.read_chunk("demo", false).unwrap().is_none());
+    }
+
+    #[test]
+    fn corrupt_and_stale_files_can_be_replaced_and_cleared() {
+        let dir = tempdir();
+        let cache = DiskCache::new(CacheConfig {
+            enabled: true,
+            dir: dir.clone(),
+            ttl_secs: 300,
+        });
+        cache.write_chunk("demo", &sample_events(), true).unwrap();
+        let path = cache.chunk_path("demo");
+        fs::write(&path, b"FLC1truncated").unwrap();
+        assert!(cache.read_chunk("demo", false).unwrap().is_none());
+        cache.write_chunk("demo", &sample_events(), true).unwrap();
+        assert!(cache.read_chunk("demo", false).unwrap().is_some());
+        fs::write(&path, b"FLC1truncated").unwrap();
+        assert_eq!(cache.clear().unwrap(), 1);
+        assert!(!path.exists());
     }
 }
